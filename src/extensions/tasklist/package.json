@@ -1,0 +1,37 @@
+{
+  "name": "tasklist",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "模型规划并追踪自己当前会话的多步骤执行进度；Web 客户端从扩展事件渲染会话工作步骤面板。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "tasklist",
+    "name": "会话工作步骤",
+    "category": "productivity",
+    "tags": [
+      "interactive-ui"
+    ],
+    "extensions": [
+      "./index.ts"
+    ],
+    "views": [
+      {
+        "id": "task-bar",
+        "slot": "chat-dock",
+        "order": 20,
+        "src": "./ui-src/task-bar.ts",
+        "entry": "./ui/task-bar.mjs"
+      },
+      {
+        "id": "settings",
+        "slot": "extension-settings",
+        "mode": "bundle",
+        "modalSize": "md",
+        "src": "./ui-src/settings.ts",
+        "entry": "./ui/settings.mjs"
+      }
+    ]
+  }
+}

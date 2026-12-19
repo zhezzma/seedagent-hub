@@ -1,0 +1,148 @@
+/**
+ * permission-gate 裁决管线单元测试（Task 3）。
+ *
+ * 三态（deny > ask > allow）+ last-match-wins + 会话批准升级 + 最严者胜。
+ */
+import { describe, expect, it } from "vitest";
+import { classifyToolCall, consultedEntries } from "@/extensions/permission-gate/classify.js";
+import { DEFAULT_POLICY, type AgentPolicy } from "@/extensions/permission-gate/policy.js";
+import { decide, evaluateSurface, type ConsultedEntry } from "@/extensions/permission-gate/decide.js";
+
+const policy = (patch: Partial<AgentPolicy["surfaces"]>): AgentPolicy => ({
+    version: 1,
+    surfaces: {
+        read: { default: "allow", rules: [] },
+        write: { default: "allow", rules: [] },
+        delete: { default: "allow", rules: [] },
+        execute: { default: "allow", rules: [] },
+        ...patch,
+    },
+});
+
+describe("evaluateSurface", () => {
+    it("空规则 → default", () => {
+        expect(evaluateSurface({ default: "deny", rules: [] }, "x")).toEqual({ action: "deny" });
+        expect(evaluateSurface({ default: "ask", rules: [] }, "x")).toEqual({ action: "ask" });
+    });
+
+    it("last-match-wins：后命中者覆盖先命中者", () => {
+        const rules = [
+            { pattern: "*.log", action: "ask" as const },
+            { pattern: "keep.log", action: "allow" as const },
+        ];
+        expect(evaluateSurface({ default: "deny", rules }, "keep.log")).toEqual({
+            action: "allow",
+            matchedRule: { pattern: "keep.log", action: "allow" },
+        });
+        expect(evaluateSurface({ default: "deny", rules }, "app.log")).toEqual({
+            action: "ask",
+            matchedRule: { pattern: "*.log", action: "ask" },
+        });
+        const reversed = [...rules].reverse();
+        expect(evaluateSurface({ default: "deny", rules: reversed }, "keep.log")).toEqual({
+            action: "ask",
+            matchedRule: { pattern: "*.log", action: "ask" },
+        });
+    });
+});
+
+describe("decide", () => {
+    it("三态矩阵：单面 default 即聚合值", () => {
+        const entry = (surface: ConsultedEntry["surface"]): ConsultedEntry[] => [{ surface, subject: "x" }];
+        expect(decide(policy({ read: { default: "allow", rules: [] } }), new Set(), entry("read")).action).toBe("allow");
+        expect(decide(policy({ read: { default: "ask", rules: [] } }), new Set(), entry("read")).action).toBe("ask");
+        expect(decide(policy({ read: { default: "deny", rules: [] } }), new Set(), entry("read")).action).toBe("deny");
+    });
+
+    it("最严者胜：ask > allow、deny > ask", () => {
+        const entries: ConsultedEntry[] = [
+            { surface: "read", subject: "a" },
+            { surface: "write", subject: "b" },
+        ];
+        const p1 = policy({ read: { default: "allow", rules: [] }, write: { default: "ask", rules: [] } });
+        expect(decide(p1, new Set(), entries).action).toBe("ask");
+        const p2 = policy({ read: { default: "ask", rules: [] }, write: { default: "deny", rules: [] } });
+        expect(decide(p2, new Set(), entries).action).toBe("deny");
+    });
+
+    it("verdicts/askVerdicts/denyVerdicts 分组正确", () => {
+        const entries: ConsultedEntry[] = [
+            { surface: "read", subject: "a" },
+            { surface: "write", subject: "b" },
+            { surface: "delete", subject: "c" },
+        ];
+        const p = policy({
+            read: { default: "allow", rules: [] },
+            write: { default: "ask", rules: [{ pattern: "b", action: "ask" }] },
+            delete: { default: "deny", rules: [] },
+        });
+        const d = decide(p, new Set(), entries);
+        expect(d.action).toBe("deny");
+        expect(d.verdicts).toHaveLength(3);
+        expect(d.askVerdicts.map(v => v.surface)).toEqual(["write"]);
+        expect(d.askVerdicts[0]!.matchedRule?.pattern).toBe("b");
+        expect(d.askVerdicts[0]!.approvalKey).toBe("write:b");
+        expect(d.denyVerdicts.map(v => v.surface)).toEqual(["delete"]);
+        expect(d.denyVerdicts[0]!.approvalKey).toBe("delete:c");
+    });
+
+    it("会话批准：走默认 → subject 键；命中规则 → 规则键", () => {
+        const entries: ConsultedEntry[] = [{ surface: "read", subject: "D:\\A.TS" }];
+        const p = policy({ read: { default: "ask", rules: [] } });
+        const upgraded = decide(p, new Set(["read:d:/a.ts"]), entries);
+        expect(upgraded.action).toBe("allow");
+        expect(upgraded.verdicts[0]!.approvedBySession).toBe(true);
+
+        const rp = policy({ read: { default: "allow", rules: [{ pattern: "*.ts", action: "ask" }] } });
+        const byRule = decide(rp, new Set(["read:*.ts"]), entries);
+        expect(byRule.action).toBe("allow");
+        expect(byRule.verdicts[0]!.approvedBySession).toBe(true);
+        // 规则命中时 subject 键不算数
+        const bySubject = decide(rp, new Set(["read:d:/a.ts"]), entries);
+        expect(bySubject.action).toBe("ask");
+        expect(bySubject.verdicts[0]!.approvedBySession).toBeUndefined();
+    });
+
+    it("deny 优先于批准：批准只升 ask，不赦免 deny", () => {
+        const entries: ConsultedEntry[] = [{ surface: "delete", subject: "rm x" }];
+        const p = policy({
+            delete: { default: "allow", rules: [{ pattern: "rm *", action: "deny" }] },
+        });
+        const d = decide(p, new Set(["delete:rm *"]), entries);
+        expect(d.action).toBe("deny");
+        expect(d.denyVerdicts).toHaveLength(1);
+        expect(d.denyVerdicts[0]!.approvedBySession).toBeUndefined();
+    });
+
+    it("默认策略 + sudo rm -rf x → ask，最后命中预填规则 sudo *", () => {
+        const cls = classifyToolCall("bash", { command: "sudo rm -rf x" })!;
+        const d = decide(DEFAULT_POLICY, new Set(), consultedEntries(cls));
+        expect(d.action).toBe("ask");
+        expect(d.askVerdicts).toHaveLength(1);
+        expect(d.askVerdicts[0]!.surface).toBe("delete");
+        expect(d.askVerdicts[0]!.matchedRule?.pattern).toBe("sudo *");
+        expect(d.askVerdicts[0]!.approvalKey).toBe("delete:sudo *");
+    });
+
+    it("默认策略 + PowerShell Remove-Item -Recurse → allow（递删不再默认拦截，可在面板自配）", () => {
+        const cls = classifyToolCall("powershell", { command: "Remove-Item -Recurse -Force build/" })!;
+        const d = decide(DEFAULT_POLICY, new Set(), consultedEntries(cls));
+        expect(d.action).toBe("allow");
+    });
+
+    it("空 consulted → allow（防御）", () => {
+        expect(decide(DEFAULT_POLICY, new Set(), []).action).toBe("allow");
+    });
+
+    it("同面多 entry 取最严代表（防御未来调用方）", () => {
+        const entries: ConsultedEntry[] = [
+            { surface: "read", subject: "safe" },
+            { surface: "read", subject: "secret" },
+        ];
+        const p = policy({ read: { default: "allow", rules: [{ pattern: "secret", action: "deny" }] } });
+        const d = decide(p, new Set(), entries);
+        expect(d.verdicts).toHaveLength(1);
+        expect(d.verdicts[0]!.action).toBe("deny");
+        expect(d.verdicts[0]!.approvalKey).toBe("read:secret"); // 严者代表
+    });
+});

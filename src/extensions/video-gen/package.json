@@ -1,0 +1,45 @@
+{
+  "name": "video-gen",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "通过视频生成提供商（当前：MiniMax 视频生成 V2）生成视频：文生视频、图生视频（首尾帧）与多模态参考生视频，后台任务完成后把 /assets 播放链接注入会话。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "video-gen",
+    "name": "视频生成",
+    "category": "media",
+    "extensions": [
+      "./index.ts"
+    ],
+    "views": [
+      {
+        "id": "video-bar",
+        "slot": "chat-dock",
+        "order": 15,
+        "entry": "./ui/video-bar.mjs",
+        "src": "./ui-src/video-bar.ts"
+      },
+      {
+        "id": "video-report",
+        "slot": "message-block",
+        "match": {
+          "customTypes": [
+            "video-gen:video-report"
+          ]
+        },
+        "entry": "./ui/video-report.mjs",
+        "src": "./ui-src/video-report.ts"
+      },
+      {
+        "id": "settings",
+        "slot": "extension-settings",
+        "mode": "bundle",
+        "modalSize": "lg",
+        "src": "./ui-src/settings.ts",
+        "entry": "./ui/settings.mjs"
+      }
+    ]
+  }
+}

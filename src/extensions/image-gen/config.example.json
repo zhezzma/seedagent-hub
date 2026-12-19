@@ -1,0 +1,57 @@
+{
+    "defaultModel": "vercel-ai-gateway/google/gemini-3-pro-image",
+    "defaultVisionModel": "vercel-ai-gateway/google/gemini-3-pro",
+    "defaultQuality": "high",
+    "defaultContextTurns": 1,
+    "imageModels": [
+        {
+            "model": "google/gemini-3-pro-image",
+            "provider": "vercel-ai-gateway",
+            "description": "支持文生图和图片编辑（修改、美化、风格转换等），可附带上下文",
+            "generateType": "gemini-chat",
+            "editable": true
+        },
+        {
+            "model": "google/imagen-4.0-fast-generate-001",
+            "provider": "vercel-ai-gateway",
+            "description": "快速文生图",
+            "generateType": "openai"
+        },
+        {
+            "model": "bfl/flux-pro-1.1",
+            "provider": "vercel-ai-gateway",
+            "description": "Black Forest Labs Flux Pro 1.1",
+            "generateType": "openai"
+        },
+        {
+            "model": "gpt-image-2.5",
+            "provider": "image-relay",
+            "description": "仅支持 URL 出图的中转站模型（responseFormat 必须配 url），支持图生图/编辑",
+            "generateType": "openai",
+            "editable": true,
+            "responseFormat": "url"
+        },
+        {
+            "model": "gpt-image-2.5",
+            "provider": "another-relay",
+            "description": "只认宽高比语法（如 16:9）、不认官方 WxH 的中转站；sizeFormat 配 ratio",
+            "generateType": "openai",
+            "editable": true,
+            "sizeFormat": "ratio"
+        },
+        {
+            "model": "gpt-image-2",
+            "provider": "image-relay",
+            "description": "临时禁用示例（额度用完暂不充值）：不注册、不出现在工具提示词、不参与随机选择，配置保留；重新启用删除 disabled 或改 false",
+            "generateType": "openai",
+            "disabled": true
+        }
+    ],
+    "visionModels": [
+        {
+            "model": "google/gemini-3-pro",
+            "provider": "vercel-ai-gateway",
+            "description": "用于图片识别，当主对话模型不支持识图时自动调用"
+        }
+    ]
+}

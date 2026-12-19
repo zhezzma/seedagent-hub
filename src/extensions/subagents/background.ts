@@ -1,0 +1,1112 @@
+/**
+ * 后台子代理（mode:"background"）——pi-durable 官方 example 23「subagent-background」
+ * 对位实现，融合本仓前台模式已有资产（SubagentProfile 身份文档/轨迹侧车/
+ * ext.subagent_trace 推送/看门狗）。
+ *
+ * 三件套（ex23 逐件对位）：
+ * - BackgroundAnchor：background 任务、创建即终态——后台子代理会话的生命周期
+ *   锚点。child 的 ownership 挂在 anchor 上而非任何一次消息投递上：主会话的
+ *   Esc（abort 普通遍历）与 idle 等待在 background 边界处停止，打不到 child；
+ *   只有 `abort({ background: true })` 或显式 stop 动作能停它。anchor 终态后
+ *   owner 边沿仍在（ConversationRecord.owner 记录），不随消息投递生灭。
+ * - BackgroundReporter：background 任务，deliver（投递消息 + driveChildToSettle
+ *   驱动子会话到 settle）→ report（答案作为 follow-up input 提交回主会话 +
+ *   投递确认/重投循环）两相持久化。requestId 幂等（bg:<taskId> /
+ *   bg-report:<taskId>，被撤回重投升位 :re<N>）：crash 后 resume 从 checkpoint
+ *   续跑，不重发消息、不重报答案（startup 缺省策略 resume）；主会话中止撤回
+ *   队列中的报告不再丢失（机器回执是既成事实，详见 report 相注释）。
+ * - BackgroundAgents doc（seed.subagent.background）：name → 注册表 +
+ *   工具任务幂等登记（reporters[taskId]，rerun 不重复投递）+ reported[] 答案
+ *   去重（多条消息经 steer 汇流到同一答案只报一次，ex23 对位）。
+ *
+ * 与前台（example 22）的核心差异：工具调用立即返回（spawn/send 只提交 commit，
+ * 不等待子会话）；答案回传走 follow-up input（新 run，异步），不经 tool result；
+ * 主会话 abort 不级联（background 边界）。
+ *
+ * 状态面（两仓契约 ext.subagent_state）：推送线（spawn/send/stop/settle 时
+ * emitExtensionEvent 瞬态扇出）+ 快照线（sharedExtensionEvents 注册 source，
+ * attach/刷新时经 withSessionDocs 只读缝重建——goal 扩展同模式）。
+ */
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import {
+    AgentDoc,
+    configure,
+    defineTask,
+    LiveDoc,
+    type ConversationId,
+    type Session,
+    type SubmissionRecord,
+    type TaskRuntime,
+    type ToolExecutionApi,
+    type Tx,
+} from "@earendil-works/pi-durable";
+import { encodeSessionId, type ExtensionEventSource } from "@seedagent/sdk";
+import { EXTENSION_EVENT_PREFIX, getSubagentContext } from "./ctx.js";
+import type { SubagentConfig } from "./subagent-config-loader.js";
+import { BackgroundAgents, SubagentProfile, type BackgroundAgentEntry, type BackgroundAgentsState } from "./subagent-docs.js";
+import { getSubagentBackgroundDeliveryMode } from "./extension-mounts.js";
+import {
+    applySubagentProfile,
+    buildSubagentAgentChange,
+    buildSubagentInstructions,
+    type ChildRunApi,
+    driveChildToSettle,
+    getStallTimeoutMs,
+    loadNoSubsessionExtensions,
+    loadSubagentSkills,
+    normalizeSubagentSkillsPolicy,
+    prefetchSubagentSkills,
+    type ParentSessionModel,
+    refreshSubagentInstructions,
+    resolveInstalledExtensions,
+    resolveSubagentRuntimeConfig,
+    type Skill,
+    type SubagentTracePushPayload,
+} from "./executor.js";
+import { createUsageStats, getFinalOutput } from "./utils.js";
+import type { SingleResult } from "./types.js";
+
+// ─── 事件契约（两仓：改名须与 seedcode 同步）──────────────────────────────
+
+/** 后台子代理状态事件名（ext. 前缀 = 两仓扩展事件契约，见 contracts/extension-events.ts）；
+ *  客户端 useBackgroundAgents 按同名字面量订阅。 */
+export const BACKGROUND_STATE_EVENT = `${EXTENSION_EVENT_PREFIX}subagent_state`;
+
+/** 后台子代理报告事件名（两仓契约）：报告已注入主会话并驱动新 run 时 WS 广播。
+ *  面板状态线（subagent_state）之外的消息面通知——客户端 useChatState 按字面量
+ *  旁路消费（拉 /messages + isStreaming 附着流），不进扩展事件总线。 */
+export const SUBAGENT_REPORT_EVENT = `${EXTENSION_EVENT_PREFIX}subagent_report`;
+
+/** 双面 InputEntry 的 kind：主模型读 user 文本，前端 message-block 槽按 kind 渲染报告卡。 */
+export const SUBAGENT_REPORT_KIND = "subagents:report";
+
+/** 后台子代理状态快照条目（事件载荷 / details.agents / status 清单共用形状）。 */
+export interface BackgroundAgentStatus {
+    /** 后台名（本主会话内唯一寻址键）。 */
+    name: string;
+    /** 子代理配置 id（展示/取证）。 */
+    subagentId: string;
+    /** 后台子代理会话 id（字符串化；轨迹查看/stop 的寻址键）。 */
+    conversationId: string;
+    /** working = 子会话有 run 在跑；idle = 空闲；completed/error/aborted = 最近一次
+     *  投递的终态（Reporter settle 时落 doc）。 */
+    status: "working" | "idle" | "completed" | "error" | "aborted";
+    /** 最近任务文本（spawn/send 时更新，截断 200；面板展示用）。 */
+    task?: string;
+    /** 最近活动时刻（ms）。 */
+    lastActivityAt?: number;
+}
+
+/** 状态快照读取器：工具执行面（ToolExecutionApi）与 Reporter 运行时（TaskRuntime）
+ *  都经 DocumentReader 结构性满足；快照线的 Harness 同。 */
+type StatusReader = Pick<Session, "snapshot">;
+
+/** agents 表按名查找：hasOwn 防原型链键——name 来自外部（LLM JSON 参数/
+ *  HTTP URL param），"__proto__"/"constructor" 等形态下 agents[name] 会命中
+ *  Object.prototype 的 truthy 值，后续解引用 NaN 会话 id。 */
+function lookupAgent(
+    state: { agents: Record<string, BackgroundAgentEntry> } | undefined,
+    name: string | undefined,
+): BackgroundAgentEntry | undefined {
+    if (!state || name === undefined) return undefined;
+    return Object.hasOwn(state.agents, name) ? state.agents[name] : undefined;
+}
+
+/** 读主会话的后台代理注册表 + 并发 LiveDoc busy 判定 → 状态快照列表。
+ *  只读（snapshot 不建草稿），无写入副作用，推送线/快照线/status 动作共用。 */
+async function collectBackgroundStatus(
+    reader: StatusReader,
+    conversationId: ConversationId,
+    ctx: Context,
+): Promise<BackgroundAgentStatus[]> {
+    const state = await reader.snapshot(BackgroundAgents, conversationId, ctx);
+    if (!state || !state.agents) return [];
+    return Promise.all(
+        Object.entries(state.agents).map(async ([name, entry]): Promise<BackgroundAgentStatus> => {
+            let status: BackgroundAgentStatus["status"] = "idle";
+            try {
+                const parsed = Number(entry.conversationId);
+                if (Number.isInteger(parsed) && parsed > 0) {
+                    const live = await reader.snapshot(LiveDoc, parsed as ConversationId, ctx);
+                    if (live?.run !== undefined) status = "working";
+                }
+            } catch { /* busy 判定失败按 idle 展示，不影响列表 */ }
+            if (status !== "working" && entry.lastStatus) status = entry.lastStatus;
+            return {
+                name,
+                subagentId: entry.subagentId,
+                conversationId: entry.conversationId,
+                status,
+                ...(entry.lastTask ? { task: entry.lastTask } : {}),
+                ...(entry.lastActivityAt !== undefined ? { lastActivityAt: entry.lastActivityAt } : {}),
+            };
+        }),
+    );
+}
+
+/** 状态推送（双线，两仓契约 ext.subagent_state）：
+ *  - 快线：SSE 订阅者（run 进行中流常开）实时收——spawn/send/stop 工具执行期命中；
+ *  - 慢线：常驻 WS 广播 ext_event（reply-prediction 同模式）——Reporter settle
+ *    恰恰发生在父会话 idle（SSE 已关）时，只靠快线永远丢完成态；客户端
+ *    onServerMessage 按幂等双线设计（快线先到时同值重复赋值无害）。
+ *  快线失败不影响慢线；均为展示面增强，绝不影响 run 主流程。 */
+/** reporters 无界增长防线：登记只服务于 rerun 幂等锚（crash 后立即重查），
+ *  远离窗口的老锚早已终态无用。超跟截旧，doc 增长有界（64 同 reported 截断口径）。 */
+function pruneReporters(state: BackgroundAgentsState): void {
+    const keys = Object.keys(state.reporters);
+    if (keys.length <= 64) return;
+    for (const key of keys.slice(0, keys.length - 64)) delete state.reporters[key];
+}
+
+function emitBackgroundState(parentSessionId: string, agents: BackgroundAgentStatus[]): void {
+    if (!parentSessionId) return;
+    const ctx = getSubagentContext();
+    try {
+        ctx.events.emit(parentSessionId, BACKGROUND_STATE_EVENT, { agents });
+    } catch (error) {
+        // 推送是展示面增强，绝不影响 run 主流程
+        ctx.log.warn(`[subagents] background state push failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    try {
+        ctx.events.broadcast({
+            sessionId: parentSessionId,
+            event: BACKGROUND_STATE_EVENT,
+            data: { agents },
+        });
+    } catch {
+        /* best effort：慢线失败由 attach 快照线兑底 */
+    }
+}
+
+/** 轨迹增量推送出口（与 index.ts emitSubagentTrace 同实现；独立定义避免循环依赖）。 */
+const emitSubagentTrace = (parentSessionId: string, payload: SubagentTracePushPayload): void => {
+    getSubagentContext().events.emit(parentSessionId, `${EXTENSION_EVENT_PREFIX}subagent_trace`, payload);
+};
+
+// ─── Anchor：后台子代理生命周期锚点（background 边界，创建即终态）──────────
+
+/** 后台子代理会话的生命周期锚点：background 任务，done 相立即 commit 终态。
+ *  child 的 ownership 挂在它名下——任何一次消息投递（Reporter）的生死都不牵连
+ *  child；主会话普通 Esc/idle 在此边界停止（spec §5.4）。 */
+export const BackgroundAnchor = defineTask<null, { phase: "done" }, null>({
+    name: "seed.subagent.bg-anchor",
+    version: 1,
+    initial: () => ({ phase: "done" }),
+    phases: {
+        done: async (_anchor, runtime, ctx) => {
+            await runtime.commit(
+                () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
+                ctx,
+            );
+        },
+    },
+    abort: async (_anchor, runtime, ctx) => {
+        await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx);
+    },
+});
+
+// ─── Reporter：一条后台消息的投递与回传（deliver → report 两相）────────────
+
+/** report 相投递确认的短睡间隔（主会话 busy 期报告在队，下一边界自会放置） */
+const REPORT_DELIVER_INTERVAL_MS = 5_000;
+/** 投递窗口上限（自最近一次锚点起算）：只兑底连续无法推进（会话句柄不可达
+ *  等真不可恢复）——queued 排队是健康等待，每周期重锚不烧窗口；被撤回重投
+ *  后落队同样重锚（同 music-task 生产回归 GYJClient-21925 的修复）。超窗
+ *  warn 日志收尾——子会话已 settle、注册表有记录，丢的只是交付通知 */
+const REPORT_DELIVER_WINDOW_MS = 2 * 60_000;
+/** 投递尝试上限（含重投）：queued 重锚使窗口对「反复撤回+保忙」模式不再
+ *  有界——attempt 触顶走超窗同款 warn 放弃（防无限重投与无限 submissions
+ *  记录；16 远超生产观察的 2 次中止） */
+const REPORT_DELIVER_MAX_ATTEMPTS = 16;
+
+/** Reporter 任务输入（创建时一次性落盘，resume 后仍可读）。 */
+export interface ReporterInput {
+    /** 后台名（注册表寻址 + 报告署名）。 */
+    name: string;
+    /** 投递来源动作（状态行 detailsAction 用；与工具参数面 action 对齐——
+     *  不能从 followUp 推导：send 缺省 steer(false) 会误标 spawn）。 */
+    action: "spawn" | "send";
+    /** 后台子代理会话 id（字符串化）。 */
+    conversationId: string;
+    /** 子代理配置 id（展示/留痕）。 */
+    subagentId: string;
+    /** 投递的消息文本（spawn = `Task: ...`；send = 原文）。 */
+    message: string;
+    /** send 语义：true = followUp（排在当前答案后），false = steer（加入当前工作）。
+     *  spawn 时子会话空闲，两种等价，统一按 false 传。 */
+    followUp: boolean;
+    /** 主会话对外 sessionId（事件推送线的锚）。 */
+    parentSessionId: string;
+    /** 首条任务文本（详情展示，截断 200）。 */
+    task: string;
+}
+
+/** Reporter 状态机：deliver（投递并驱动到 settle）→ report（回传主会话 +
+ *  投递确认）。report 相固定携带投递锚字段：requestId 当前投递幂等键（首投
+ *  bg-report:<taskId>，被撤回每重投一次升位 :re<N>）；attempt 升位计数（crash 后
+ *  据此重外推同一下一 id，admit 幂等防双投）；lastAttemptAt 投递窗口锚（queued
+ *  等待每周期重锚——窗口只兑底连续无法推进，见常量注释）。 */
+type ReporterState =
+    | { phase: "deliver" }
+    | {
+          phase: "report";
+          report: string;
+          reportBody: string;
+          status: "completed" | "error";
+          requestId: string;
+          attempt: number;
+          lastAttemptAt: number;
+      };
+
+/** 后台子代理消息回传格式（两仓契约：客户端按此前缀识别报告气泡，改名须两仓同步）：
+ *  `[bg-subagent-report] name=<name> status=<completed|error>\n（本轮输入：<摘要>）\n<答案全文>`。
+ *  模型同样可读；客户端渲染为专用报告卡（解析只认首行 name/status，标注行入正文原样展示）。
+ *  本轮输入标注：报告 submit 时定格，主会话 busy 期排队晚出队（followUp 语义）时，
+ *  主代理据此区分「哪轮输入的产出」——旧轮报告不含其后 send 消息的回答，
+ *  避免误判追问未落实而重复派活（窄时序竞态：spawn 轮报告在排队，用户新
+ *  追问已 send 并开新轮）。多行消息压成单行截断，防标注行数不定。 */
+export function buildReportText(
+    name: string,
+    status: "completed" | "error",
+    body: string,
+    inputMessage?: string,
+): string {
+    const tag = inputMessage !== undefined && inputMessage !== ""
+        ? `（本轮输入：${inputMessage.replace(/\s+/g, " ").slice(0, 100)}）\n`
+        : "";
+    return `[bg-subagent-report] name=${name} status=${status}\n${tag}${body}`;
+}
+
+/** TaskRuntime → ChildRunApi 适配器：Reporter 任务面复用 driveChildToSettle。
+ *  TaskRuntime.commit 的回调签名是 (tx, current) => NextTaskState（返回状态机
+ *  迁移而非任意值），经闭包捕获桥接为工具面的 (tx) => T 形状。 */
+function taskRuntimeAsChildRunApi<I, S extends { phase: string }, R>(
+    runtime: TaskRuntime<I, S, R, object>,
+): ChildRunApi {
+    return {
+        taskId: runtime.taskId,
+        conversationId: runtime.conversationId,
+        commit: async <T>(change: (tx: Tx) => T | Promise<T>, context: Context): Promise<T> => {
+            let out: { value: T } | undefined;
+            await runtime.commit(async (tx) => {
+                out = { value: await change(tx) };
+                return undefined; // 状态不变（读取型事务）
+            }, context);
+            if (out === undefined) throw new Error("commit callback did not run");
+            return out.value;
+        },
+        conversation: (id, context) => runtime.conversation(id, context),
+        // details/output 是工具执行面专属（UI 进度）；任务面缺省 → driveChildToSettle 跳过
+    };
+}
+
+/** 一条后台消息的投递与回传任务。 */
+export const BackgroundReporter = defineTask<ReporterInput, ReporterState, null>({
+    name: "seed.subagent.bg-reporter",
+    version: 1,
+    initial: () => ({ phase: "deliver" }),
+    phases: {
+        // 投递消息并驱动子会话到 settle（看门狗/轨迹侧车/增量推送与前台共用核心）。
+        // crash 后 resume 重进本相：requestId（bg:<taskId>）幂等找回同一 submission，
+        // driveChildToSettle 的轮询/收集自然续上。
+        deliver: async (reporter, runtime, ctx) => {
+            const input = reporter.input;
+            const api = taskRuntimeAsChildRunApi(runtime);
+            const childId = Number(input.conversationId) as ConversationId;
+
+            const result: SingleResult = {
+                agent: input.subagentId,
+                task: input.task,
+                exitCode: 0,
+                messages: [],
+                usage: createUsageStats(),
+                status: "initializing",
+                streamingText: "",
+                startedAt: Date.now(),
+                lastActivityAt: Date.now(),
+            };
+            const settledAnswer: { answer?: string } = {};
+
+            await driveChildToSettle({
+                api,
+                ctx,
+                childId,
+                agentId: input.subagentId,
+                configId: `bg:${input.subagentId}`,
+                task: input.task,
+                provider: undefined,
+                model: undefined,
+                detailsMode: "background",
+                detailsAction: input.action,
+                effectiveParentSessionId: input.parentSessionId,
+                stallTimeoutMs: getStallTimeoutMs(),
+                startedAt: Date.now(),
+                submissionContent: input.message,
+                requestId: `bg:${String(runtime.taskId)}`,
+                whenBusy: input.followUp ? "followUp" : "steer",
+                settledAnswer,
+                currentResult: result,
+                signal: runtime.signal,
+                onUpdate: undefined,
+                emitTrace: (payload) => emitSubagentTrace(input.parentSessionId, payload),
+            });
+
+            // 报告文本：completed/error 才回传；aborted（stop/withdraw）无报告（ex23 语义）
+            let report: string | undefined;
+            let reportBody: string | undefined;
+            let reportStatus: "completed" | "error" | undefined;
+            if (result.status === "completed") {
+                reportBody = getFinalOutput(result.messages) || "(无输出)";
+                report = buildReportText(input.name, "completed", reportBody, input.message);
+                reportStatus = "completed";
+            } else if (result.status === "error") {
+                reportBody = result.errorMessage || getFinalOutput(result.messages) || "(无输出)";
+                report = buildReportText(
+                    input.name,
+                    "error",
+                    reportBody,
+                    input.message,
+                );
+                reportStatus = "error";
+            }
+
+            // 一个 commit 决定 report 相 + 注册表更新（lastStatus/reported 去重）：
+            // crash 后重进本相也由此重判，不重报。
+            await runtime.commit(async (tx) => {
+                const state = await tx.doc(BackgroundAgents, runtime.conversationId);
+                // lookupAgent（hasOwn 读）："__proto__" 等键下裸索引会命中
+                // Object.prototype，被当作在册工人误写 lastActivityAt/lastStatus
+                const agent = lookupAgent(state, input.name);
+                if (agent) {
+                    agent.lastActivityAt = Date.now();
+                    if (result.status === "completed" || result.status === "error" || result.status === "aborted") {
+                        agent.lastStatus = result.status;
+                    }
+                }
+                const alreadyReported = report !== undefined
+                    && settledAnswer.answer !== undefined
+                    && agent?.reported.includes(settledAnswer.answer) === true;
+                if (report === undefined || reportBody === undefined || reportStatus === undefined || alreadyReported || !agent) {
+                    return { status: "terminal", outcome: { status: "completed", result: null } };
+                }
+                if (settledAnswer.answer !== undefined) agent.reported.push(settledAnswer.answer);
+                // 无界增长防线：去重窗口只需覆盖在飞 Reporter（同答案多路汇流发生在
+                // 同时在飞的轮次间；crash-rerun 立即重查不会遇到 64 条新报）。超限截旧
+                if (agent.reported.length > 64) agent.reported.splice(0, agent.reported.length - 64);
+                return {
+                    status: "running",
+                    checkpoint: {
+                        phase: "report",
+                        report,
+                        reportBody,
+                        status: reportStatus,
+                        requestId: `bg-report:${String(runtime.taskId)}`,
+                        attempt: 0,
+                        // 未尝试哨兵 0：避免 deliver→report 交界停机 ≥2 分钟后恢复直接超窗跳过首次投递
+                        lastAttemptAt: 0,
+                    },
+                };
+            }, ctx);
+
+            // settle 状态推送（best effort；快照线兜底）
+            try {
+                const agents = await collectBackgroundStatus(runtime, runtime.conversationId, ctx);
+                emitBackgroundState(input.parentSessionId, agents);
+            } catch { /* 展示面增强，不影响主流程 */ }
+        },
+
+        // 回传：报告按扩展设置（默认 steer 立即插入，可选 followUp 排队等待）提交回主会话
+        // （requestId 幂等防重启双发）。主会话空闲即驱动新 run（主代理立刻消化报告，业界 auto 语义）；
+        // busy 则入队下一边界（steer=postTools / followUp=final）。机器报告是既成事实：用户中止主会话
+        // （Esc/停止按钮 → withdrawQueuedInputs）连带撤回队列中的报告不再丢失——本相投递确认循环
+        // 检测撤回（unanswered 且无 entry）换新 requestId（:re<N> 升位，旧 id 随
+        // 撤回永久作废）重投；entry 非空 = 已进 transcript = 已送达即收尾；
+        // 连续 2 分钟无法推进才超窗放弃（queued 排队重锚不烧窗口；warn 日志，
+        // 子会话已 settle、注册表有记录）。
+        report: async (reporter, runtime, ctx) => {
+            const checkpoint = reporter.state.checkpoint;
+            const { report, requestId, attempt, lastAttemptAt } = checkpoint;
+            // 未尝试哨兵（lastAttemptAt <= 0）按当前时刻起锚，确保 deliver→report 间停机超窗后仍至少尝试首次投递一次
+            const windowAnchor = lastAttemptAt > 0 ? lastAttemptAt : runtime.now();
+
+            // 查当前 requestId 的投递状态（读取型事务，闭包捕获——TaskRuntime.commit
+            // 返回 void，与工具面 api.commit 不同）
+            let record: SubmissionRecord | undefined;
+            await runtime.commit(async (tx) => {
+                record = await tx.submissionByRequest(runtime.conversationId, requestId);
+                return undefined; // 读取型事务：状态不变
+            }, ctx);
+
+            // 已送达：entry 已进 transcript（placed/done/unanswered 带 entry——
+            // run 被中止的 placed input 也结算 unanswered 带 entry，条目仍在）
+            if (record !== undefined && record.entry !== undefined) {
+                await runtime.commit(
+                    () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
+                    ctx,
+                );
+                return;
+            }
+
+            // 主会话忙：报告仍在队列（下一边界自会放置并驱动消化），短睡再查。
+            // 排队是健康等待——重锚投递窗口（窗口只兑底连续无法推进，见常量注释）
+            if (record !== undefined && record.status === "queued") {
+                await runtime.commit(
+                    () => ({
+                        status: "sleeping",
+                        until: runtime.now() + REPORT_DELIVER_INTERVAL_MS,
+                        checkpoint: { ...checkpoint, requestId, attempt, lastAttemptAt: runtime.now() },
+                    }),
+                    ctx,
+                );
+                return;
+            }
+
+            // 触顶放弃：queued 重锚使窗口对「反复撤回+保忙」模式不再有界——
+            // attempt 上限兜底（触顶走超窗同款 warn 放弃）
+            if (attempt >= REPORT_DELIVER_MAX_ATTEMPTS) {
+                getSubagentContext().log.warn(
+                    `[subagents] 后台报告投递重试触顶放弃（name: ${reporter.input.name}；requestId: ${requestId}；attempt: ${attempt}）`,
+                );
+                await runtime.commit(
+                    () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
+                    ctx,
+                );
+                return;
+            }
+
+            // 超窗放弃：连续无法推进（会话句柄不可达等真不可恢复）超窗口才
+            // 放弃——queued 已在上面重锚短路，被撤回重投后落队同样重锚（含
+            // crash 停机：唤醒时若仍 queued，停机时间不烧窗口）；窗口按墙钟
+            // 计、含停机时间只对非 queued 路径成立（无记录/被撤回/句柄不可达
+            // + >2 分钟停机 → 唤醒即超窗，报告可从子会话 transcript 追溯）；
+            // 丢的只是交付通知
+            if (runtime.now() - windowAnchor >= REPORT_DELIVER_WINDOW_MS) {
+                getSubagentContext().log.warn(
+                    `[subagents] 后台报告投递超窗放弃（name: ${reporter.input.name}；requestId: ${requestId}；attempt: ${attempt}）`,
+                );
+                await runtime.commit(
+                    () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
+                    ctx,
+                );
+                return;
+            }
+
+            // 无记录（首投/crash 前未落）→ 按当前 requestId 投（幂等安全）；
+            // unanswered 且无 entry（被撤回）→ 升位重投：旧 id 已永久作废，
+            // 下一 id 由 attempt 确定（crash 后重进本相重外推同一 id，admit
+            // 幂等防双投）
+            const isResubmit = record !== undefined;
+            const nextRequest = isResubmit
+                ? `bg-report:${String(runtime.taskId)}:re${attempt + 1}`
+                : requestId;
+            const main = await runtime.conversation(runtime.conversationId, ctx);
+            if (!main) {
+                // 句柄不可达：短睡重试（以 windowAnchor 落盘钉住窗口起点，后续不重锚——连续无法推进烧窗口，超窗兑底放弃）
+                await runtime.commit(
+                    () => ({
+                        status: "sleeping",
+                        until: runtime.now() + REPORT_DELIVER_INTERVAL_MS,
+                        checkpoint: { ...checkpoint, requestId, attempt, lastAttemptAt: windowAnchor },
+                    }),
+                    ctx,
+                );
+                return;
+            }
+            // 按扩展设置「后台交付模式」投递（默认 steer 立即插入：主会话当前工具轮结束后
+            // postTools 边界即注入，不打断正在执行的工具；可选 followUp 排队等待：主会话本轮
+            // 全结束后 final 边界交付）。投递时刻实时读取，改设置即刻对后续交付生效。
+            const deliveryMode = getSubagentBackgroundDeliveryMode();
+            const statusValue: "completed" | "error" = checkpoint.status;
+            const inputSummary = reporter.input.message
+                ? reporter.input.message.replace(/\s+/g, " ").slice(0, 100)
+                : "";
+            const entryData: Record<string, unknown> = {
+                name: reporter.input.name,
+                subagentId: reporter.input.subagentId,
+                conversationId: reporter.input.conversationId,
+                status: statusValue,
+                inputSummary,
+                body: checkpoint.reportBody,
+                placement: "standalone",
+                queuePreview: `[子代理回报] ${reporter.input.name}（${statusValue === "completed" ? "已完成" : "失败"}）`,
+            };
+            const submission = await main.submit(
+                {
+                    type: "input",
+                    content: report,
+                    entry: { kind: SUBAGENT_REPORT_KIND, data: entryData as any },
+                    whenBusy: deliveryMode,
+                    requestId: nextRequest,
+                },
+                ctx,
+            );
+            try {
+                getSubagentContext().events.broadcast(
+                    {
+                        sessionId: reporter.input.parentSessionId,
+                        event: SUBAGENT_REPORT_EVENT,
+                        data: { name: reporter.input.name, status: checkpoint.status },
+                        refreshMessages: "when-idle",
+                    },
+                );
+            } catch { /* best effort：刷新页面 attach 快照线兑底 */ }
+            // 投出即查：idle 落位（entry 已进 transcript）当场终态，不空等一拍
+            const submitted = await submission.status(ctx);
+            if (submitted.entry !== undefined) {
+                await runtime.commit(
+                    () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
+                    ctx,
+                );
+                return;
+            }
+            // queued（主会话忙，下一拍经 queued 分支重锚）：短睡再查，窗口兑底；投出即重锚 lastAttemptAt
+            await runtime.commit(
+                () => ({
+                    status: "sleeping",
+                    until: runtime.now() + REPORT_DELIVER_INTERVAL_MS,
+                    checkpoint: isResubmit
+                        ? { ...checkpoint, requestId: nextRequest, attempt: attempt + 1, lastAttemptAt: runtime.now() }
+                        : { ...checkpoint, requestId, attempt, lastAttemptAt: runtime.now() },
+                }),
+                ctx,
+            );
+        },
+    },
+    abort: async (_reporter, runtime, ctx) => {
+        await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx);
+    },
+});
+
+// ─── 工具动作面（index.ts execute 的 background 分支转调）──────────────────
+
+type BackgroundTraceResult = {
+    agent: string;
+    subagentSessionId: string;
+    task?: string;
+    status?: BackgroundAgentStatus["status"];
+    bgName?: string;
+    lastActivityAt?: number;
+};
+
+/** 后台动作结果（工具 output 文本 + details.agents 快照）。 */
+export interface BackgroundActionResult {
+    text: string;
+    isError?: boolean;
+    /** 状态快照（details.agents + 前端面板种子）。 */
+    agents?: BackgroundAgentStatus[];
+    /** 工具卡轨迹入口（details.results 种子）：spawn/send/stop 指向的后台子会话；
+     *  status 清单带上全部工人。前台 ToolInvocation 卡按 results[].subagentSessionId
+     *  判定可开抽屉（canViewTrace），后台卡同链路——点击工具卡直接打开该子会话的轨迹抽屉。
+     *  status 动作额外携带工人现态（客户端卡片状态图标/抽屉 tab 徽标消费；
+     *  与面板合成 result 同形状）。 */
+    traceResults?: BackgroundTraceResult[];
+}
+
+function toBgTraceResult(item: {
+    name: string;
+    subagentId: string;
+    conversationId: string;
+    task?: string;
+    status?: BackgroundAgentStatus["status"];
+    lastActivityAt?: number;
+}): BackgroundTraceResult {
+    return {
+        agent: item.subagentId,
+        subagentSessionId: item.conversationId,
+        task: item.task,
+        status: item.status,
+        bgName: item.name,
+        ...(item.lastActivityAt !== undefined ? { lastActivityAt: item.lastActivityAt } : {}),
+    };
+}
+
+/** 收集后台状态快照、覆写目标工人的即时状态（消除登记/中止竞态）并双线推送。 */
+async function collectAndEmitStatus(
+    reader: StatusReader,
+    conversationId: ConversationId,
+    ctx: Context,
+    parentSessionId: string,
+    overrideName: string,
+    overrideStatus: BackgroundAgentStatus["status"],
+): Promise<{ agents: BackgroundAgentStatus[]; target: BackgroundAgentStatus | undefined }> {
+    const agents = (await collectBackgroundStatus(reader, conversationId, ctx))
+        .map((a) => (a.name === overrideName ? { ...a, status: overrideStatus } : a));
+    emitBackgroundState(parentSessionId, agents);
+    return { agents, target: agents.find((a) => a.name === overrideName) };
+}
+
+/** 后台动作执行（spawn/send/stop/status）。
+ *  前三个只提交 commit（立即返回，不等待子会话）；status 只读。 */
+export async function runBackgroundAction(
+    api: ToolExecutionApi,
+    ctx: Context,
+    opts: {
+        parentAgentId: string;
+        parentSession: ParentSessionModel | undefined;
+        subagents: SubagentConfig[];
+        action: "spawn" | "send" | "stop" | "status";
+        /** spawn：已解析的子代理配置 id（预设或动态 ephemeral）。 */
+        agentId?: string;
+        name?: string;
+        message?: string;
+        /** send：true = followUp（排当前答案后）；缺省 steer。 */
+        followUp?: boolean;
+        parentSessionId: string;
+    },
+): Promise<BackgroundActionResult> {
+    const { action, parentAgentId, parentSession, parentSessionId } = opts;
+    const name = opts.name?.trim();
+
+    // ── status：只读清单（无 name = 全部）──
+    if (action === "status") {
+        // 精确查询：带 name 只看该工人（用户问某个工人状态时模型应带 name，
+        // 不再整墙刷全会话历史工人）；不存在时报现有名单（同 stop 语义）
+        if (name) {
+            const state = await api.snapshot(BackgroundAgents, api.conversationId, ctx);
+            const entry = lookupAgent(state, name);
+            if (!entry) {
+                const names = Object.keys(state?.agents ?? {}).join(", ") || "none";
+                return { text: `没有名为 "${name}" 的后台子代理。现有：${names}`, isError: true };
+            }
+            const agents = await collectBackgroundStatus(api, api.conversationId, ctx);
+            const one = agents.find((a) => a.name === name) ?? {
+                // 防御：注册表有但状态收集缺失（busy 判定异常等）——按条目静态信息兜底
+                name, subagentId: entry.subagentId, conversationId: entry.conversationId,
+                status: entry.lastStatus ?? "idle",
+                ...(entry.lastTask ? { task: entry.lastTask } : {}),
+                ...(entry.lastActivityAt !== undefined ? { lastActivityAt: entry.lastActivityAt } : {}),
+            };
+            const label = one.status === "working" ? "运行中" : one.status === "idle" ? "空闲" : one.status;
+            const task = one.task ? `，任务=${one.task}` : "";
+            return {
+                text: `- ${one.name}（agent="${one.subagentId}"）：${label}${task}`,
+                agents,
+                traceResults: [toBgTraceResult(one)],
+            };
+        }
+        const agents = await collectBackgroundStatus(api, api.conversationId, ctx);
+        if (agents.length === 0) return { text: "当前主会话没有后台子代理。", agents };
+        const lines = agents.map((a) => {
+            const label = a.status === "working" ? "运行中" : a.status === "idle" ? "空闲" : a.status;
+            const task = a.task ? `，任务=${a.task}` : "";
+            return `- ${a.name}（agent="${a.subagentId}"）：${label}${task}`;
+        });
+        // traceResults：status 清单也带全部工人的轨迹入口（details.results 种子）——
+        // 客户端工具卡 canViewTrace 依赖 results[].subagentSessionId，漏填即无入口；
+        // bgName/lastActivityAt 随行：行展示 bg-N 名 + 客户端运行中置顶排序
+        return {
+            text: ["后台子代理（可用 send 追加消息 / stop 停止；带 name 只查一个）：", ...lines].join("\n"),
+            agents,
+            traceResults: agents.map(toBgTraceResult),
+        };
+    }
+
+    // spawn 的 name 可选（缺省自动 bg-N）；send/stop 的 name 必填
+    if (!name && action !== "spawn") {
+        return { text: `${action} 需要提供 name。`, isError: true };
+    }
+
+    // ── stop：中止该后台子代理的当前工作（会话保留，仍可 send）──
+    if (action === "stop" && name) {
+        const state = await api.snapshot(BackgroundAgents, api.conversationId, ctx);
+        const agent = lookupAgent(state, name);
+        if (!agent) {
+            const names = Object.keys(state?.agents ?? {}).join(", ") || "none";
+            return { text: `没有名为 "${name}" 的后台子代理。现有：${names}`, isError: true };
+        }
+        const childId = Number(agent.conversationId) as ConversationId;
+        const handle = await api.conversation(childId, ctx);
+        if (!handle) return { text: `后台子代理 "${name}" 的会话句柄获取失败。`, isError: true };
+        await handle.abort(ctx);
+        // 状态推送（Reporter settle 时还会再推一次带终态的快照）
+        try {
+            // 停止即 aborted（与 send 登记即 working 同构）：abort 后 collect 有竞态
+            //（LiveDoc 清理中→working；已清而 lastStatus 旧值→completed），覆写目标
+            // 工人终态——否则卡片对、状态条错（emit 与返回体同一份快照）。
+            // 注：对空闲工人同样标 aborted 是既有产品语义（停止操作反馈），由
+            // background.test.ts「生命周期」用例锁定；idle 停止的终态漂移（下次
+            // attach 快照回落旧终态）为已知权衡，不在此处收口
+            const { agents, target } = await collectAndEmitStatus(api, api.conversationId, ctx, parentSessionId, name, "aborted");
+            return {
+                text: `已停止 "${name}" 的当前工作（会话保留，仍可继续 send 消息）。`,
+                agents,
+                // status 显式 aborted：刚中止，不取收集值（此时 lastStatus 可能还是上一次
+                // 的终态如 completed，卡片会误显示已完成）；bgName 随行（卡片 bg-N 徽标）
+                traceResults: [toBgTraceResult({
+                    name, subagentId: agent.subagentId, conversationId: agent.conversationId,
+                    task: agent.lastTask, status: "aborted", lastActivityAt: target?.lastActivityAt,
+                })],
+            };
+        } catch {
+            return { text: `已停止 "${name}" 的当前工作（会话保留，仍可继续 send 消息）。` };
+        }
+    }
+
+    // ── spawn / send：需要一个 message ──
+    const message = opts.message;
+    if (!message || message.trim() === "") {
+        return { text: `${action} 需要提供 message。`, isError: true };
+    }
+
+    // ── spawn：name 可选（任务优先语义）──
+    // 缺省 = 自动命名 bg-1/bg-2/…（会话内递增，跳过冲突编号）：每次 spawn 一个新工人
+    // 新任务，重复执行同一 prompt 不报错（对齐前台「调用即任务」直觉）。
+    // 显式传 name 且已存在 = 幂等复用：消息投给那个工人（有记忆，沿用其原配置，
+    // spawn 携带的 agent 配置被忽略——文案明示）；想全新实例请换 name 或不传。
+
+    // ── send：现有后台子代理追加消息（幂等锚：reporters[taskId] 已登记则不重复投递）──
+    if (action === "send" && name) {
+        const followUp = opts.followUp === true;
+        // send 边界技能快照事务外预取（conversationId 从事务外 BackgroundAgents
+        // snapshot 取；agents 表仅在停/建工人时变更，同会话内串行无并发漂移）。
+        // 幂等锚（already）/工人不存在分支用不上预取结果，自然浪费一次读
+        const sendSkills = await (async (): Promise<readonly Skill[]> => {
+            const snap = await api.snapshot(BackgroundAgents, api.conversationId, ctx);
+            const agentSnap = lookupAgent(snap, name);
+            if (!agentSnap) return [];
+            return prefetchSubagentSkills(api, Number(agentSnap.conversationId) as ConversationId, ctx);
+        })();
+        const installedExtensions = resolveInstalledExtensions(api);
+        const excludedExtensions = await loadNoSubsessionExtensions();
+        const sent = await api.commit(async (tx) => {
+            const state = await tx.doc(BackgroundAgents, api.conversationId);
+            if (state.reporters[String(api.taskId)] !== undefined) {
+                return { kind: "already" as const };
+            }
+            const agent = lookupAgent(state, name);
+            if (!agent) {
+                const names = Object.keys(state.agents).join(", ") || "none";
+                return { kind: "missing" as const, names };
+            }
+            agent.lastTask = message.slice(0, 200);
+            agent.lastActivityAt = Date.now();
+            // send 边界刷新 instructions 与 extensions.remove（按最新目录重算）
+            await refreshSubagentInstructions(tx, Number(agent.conversationId) as ConversationId, sendSkills, {
+                installedExtensions,
+                excludedExtensions,
+                ctx,
+            });
+            const input: ReporterInput = {
+                name,
+                action: "send",
+                conversationId: agent.conversationId,
+                subagentId: agent.subagentId,
+                message,
+                followUp,
+                parentSessionId,
+                task: message.slice(0, 200),
+            };
+            const reporterId = await tx.createTask(BackgroundReporter, input, {
+                ownership: { kind: "conversation" },
+                background: true,
+            });
+            state.reporters[String(api.taskId)] = String(reporterId);
+            pruneReporters(state);
+            return { kind: "sent" as const, subagentId: agent.subagentId, conversationId: agent.conversationId };
+        }, ctx);
+        if (sent.kind === "already") {
+            // 崩溃重放幂等分支也带轨迹入口/bg 名（工具卡在此返回上有眼睛可开）；
+            // 收集失败降级纯文案（同其余分支，重放恢复路径绝不能抛）
+            try {
+                const agents = await collectBackgroundStatus(api, api.conversationId, ctx);
+                const again = agents.find((a) => a.name === name);
+                return {
+                    text: `消息已投递给 "${name}"（本次调用此前已登记，未重复投递）。`,
+                    agents,
+                    ...(again ? { traceResults: [toBgTraceResult(again)] } : {}),
+                };
+            } catch {
+                return { text: `消息已投递给 "${name}"（本次调用此前已登记，未重复投递）。` };
+            }
+        }
+        if (sent.kind === "missing") {
+            return { text: `没有名为 "${name}" 的后台子代理。现有：${sent.names}`, isError: true };
+        }
+        try {
+            // 登记即 working：collect 的 LiveDoc 判定有调度竞态（reporter 任务已建而
+            // 子会话 run 未开），此刻推 idle/旧终态会让面板卡「空闲」整个工作期
+            //（下一帧要到 settle）——工具返回时推送的快照把目标工人标 working；
+            // 快线在主 run SSE 内必达，settle 时再推真实终态
+            const { agents, target } = await collectAndEmitStatus(api, api.conversationId, ctx, parentSessionId, name, "working");
+            return {
+                text: `已发送给 "${name}"（${followUp ? "排在当前回答之后" : "将在其下一步生效"}；完成后自动回传）。`,
+                agents,
+                // 现态/bgName 随行：投递即 working（卡片行与状态条同源不漂移）
+                traceResults: [toBgTraceResult({
+                    name, subagentId: sent.subagentId, conversationId: sent.conversationId,
+                    task: message.slice(0, 200), status: target?.status, lastActivityAt: target?.lastActivityAt,
+                })],
+            };
+        } catch {
+            return { text: `已发送给 "${name}"（完成后自动回传）。` };
+        }
+    }
+
+    // ── spawn：anchor + child + profile/configure + Reporter 一个原子 commit ──
+    // "__proto__" 是保留键：state.agents["__proto__"]= 走原型 setter（条目丢失
+    // +污染原型），入口拒绝（写侧唯一危险键；读侧 lookupAgent 已 hasOwn 兜底）
+    if (name === "__proto__") {
+        return { text: `Invalid worker name "${name}"：保留键，请换一个名字。`, isError: true };
+    }
+    const subagent = opts.subagents.find((a) => a.id === opts.agentId);
+    if (!subagent) {
+        const available = opts.subagents.map((a) => `"${a.id}"`).join(", ") || "none";
+        return { text: `Unknown subagent: "${opts.agentId}". Available: ${available}.`, isError: true };
+    }
+
+    const { config, resolvedLevel } = resolveSubagentRuntimeConfig(parentAgentId, subagent, parentSession);
+    const parentAgent = await api.agent(ctx);
+    const installedExtensions = resolveInstalledExtensions(api);
+    const excludedExtensions = await loadNoSubsessionExtensions();
+    // 子代理可见技能快照：事务外取好传入（同前台创建点；rerun 幂等/复用分支不重写，
+    // 复用分支走 refreshSubagentInstructions 刷新）
+    const subagentSkills = await loadSubagentSkills(parentAgentId, normalizeSubagentSkillsPolicy(subagent.skills));
+    // 复用分支（显式 name 已在册）的刷新技能快照同款事务外预取：无 name 直接短路跳过 snapshot
+    const reuseSkills = await (async (): Promise<readonly Skill[]> => {
+        if (!name) return [];
+        const snap = await api.snapshot(BackgroundAgents, api.conversationId, ctx);
+        const agentSnap = lookupAgent(snap, name);
+        if (!agentSnap) return [];
+        return prefetchSubagentSkills(api, Number(agentSnap.conversationId) as ConversationId, ctx);
+    })();
+
+    const spawned = await api.commit(async (tx) => {
+        const state = await tx.doc(BackgroundAgents, api.conversationId);
+        // rerun 幂等锚（replay:"safe" 下 crash 后 rerun 整个 execute）
+        if (state.reporters[String(api.taskId)] !== undefined) return { kind: "already" as const };
+        // 复用分支：显式 name 且已存在 → 消息投给既有工人（有记忆；本次携带的
+        // agent 配置忽略）。报告回传后子会话状态自然推进，与 send 同语义
+        const existing = lookupAgent(state, name);
+        if (existing !== undefined && name !== undefined) {
+            // 复用边界刷新 instructions 与 extensions.remove（按最新目录重算）
+            await refreshSubagentInstructions(tx, Number(existing.conversationId) as ConversationId, reuseSkills, {
+                installedExtensions,
+                excludedExtensions,
+                ctx,
+            });
+            const reuseInput: ReporterInput = {
+                name,
+                action: "send",
+                conversationId: existing.conversationId,
+                subagentId: existing.subagentId,
+                message,
+                followUp: true,
+                parentSessionId,
+                task: message.slice(0, 200),
+            };
+            const reuseReporterId = await tx.createTask(BackgroundReporter, reuseInput, {
+                ownership: { kind: "conversation" },
+                background: true,
+            });
+            state.reporters[String(api.taskId)] = String(reuseReporterId);
+            pruneReporters(state);
+            existing.lastTask = message.slice(0, 200);
+            existing.lastActivityAt = Date.now();
+            // subagentId：复用语义是沿用工人原配置，行展示/轨迹署名须是原配置 id，
+            // 不是本次调用携带的（文案明示被忽略的那个）
+            return { kind: "reused" as const, conversationId: existing.conversationId, subagentId: existing.subagentId };
+        }
+        // 自动命名：bg-1/bg-2/…会话内递增；跳过与现存/历史名字冲突的编号
+        // （以 state.agents 的键为权威来源，显式起过的名字占住编号不回收）
+        let effectiveName = name;
+        if (effectiveName === undefined) {
+            let seq = Object.keys(state.agents).reduce((max, key) => {
+                const m = /^bg-(\d+)$/.exec(key);
+                return m ? Math.max(max, Number(m[1])) : max;
+            }, 0) + 1;
+            while (Object.hasOwn(state.agents, `bg-${seq}`)) seq += 1;
+            effectiveName = `bg-${seq}`;
+        }
+        // anchor：background 任务创建即终态——child 生命周期锚（ex23 对位）
+        const anchor = await tx.createTask(BackgroundAnchor, null, {
+            ownership: { kind: "conversation" },
+            background: true,
+        });
+        // child：ownership 挂 anchor（不挂工具任务/Reporter——消息投递的生死不牵连 child）
+        const child = await tx.createConversation({ ownership: { kind: "task", taskId: anchor } });
+        const profile = await tx.doc(SubagentProfile, child.id);
+        applySubagentProfile(profile, {
+            parentSessionId,
+            parentConversationId: String(api.conversationId),
+            parentAgentId,
+            slot: `bg:${String(anchor)}`,
+            subagent,
+        });
+        const change = buildSubagentAgentChange({
+            subagent,
+            parentAgentTools: parentAgent.tools,
+            installedExtensions,
+            config,
+            resolvedLevel,
+            excludedExtensions,
+        });
+        // instructions 直写（同前台创建点）：conversationCreated 钩子已盖
+        // ownerSessionId，运行时段恒在场故总是提交 configure
+        const childAgent = await tx.doc(AgentDoc, child.id);
+        const instructions = buildSubagentInstructions({
+            systemPrompt: subagent.systemPrompt,
+            skills: subagentSkills,
+            sessionId: encodeSessionId(parentAgentId, child.id),
+            model: change.model ?? childAgent.model,
+        });
+        await configure(tx, child.id, { ...change, instructions });
+        state.agents[effectiveName] = {
+            conversationId: String(child.id),
+            subagentId: subagent.id,
+            name: subagent.name,
+            createdAt: Date.now(),
+            reported: [],
+            lastTask: message.slice(0, 200),
+            lastActivityAt: Date.now(),
+        };
+        // Reporter：立即投递首条消息（background：主会话 Esc/idle 不受牵连）
+        const input: ReporterInput = {
+            name: effectiveName,
+            action: "spawn",
+            conversationId: String(child.id),
+            subagentId: subagent.id,
+            message: `Task: ${message}`,
+            followUp: false,
+            parentSessionId,
+            task: message.slice(0, 200),
+        };
+        const reporterId = await tx.createTask(BackgroundReporter, input, {
+            ownership: { kind: "conversation" },
+            background: true,
+        });
+        state.reporters[String(api.taskId)] = String(reporterId);
+        pruneReporters(state);
+        return { kind: "created" as const, conversationId: String(child.id), name: effectiveName };
+    }, ctx);
+
+    if (spawned.kind === "already") {
+        // 崩溃重放幂等分支：name 未知（缺省自动命名场景），带 agents 供客户端
+        // 面板刷新；无定位键不造 traceResults 行（bg 名在重放帧里不可靠）；
+        // 收集失败降级纯文案（重放恢复路径绝不能抛）
+        try {
+            const agents = await collectBackgroundStatus(api, api.conversationId, ctx);
+            return {
+                text: `消息已投递（本次调用此前已登记，未重复投递）。`,
+                agents,
+            };
+        } catch {
+            return { text: `消息已投递（本次调用此前已登记，未重复投递）。` };
+        }
+    }
+    if (spawned.kind === "reused") {
+        const reuseHint = `追加消息：{"action":"send","name":"${name}"…}；停止：{"action":"stop","name":"${name}"}`;
+        try {
+            // 登记即 working（同 send 成功分支：collect 的 LiveDoc 判定有调度竞态）
+            const { agents, target } = await collectAndEmitStatus(api, api.conversationId, ctx, parentSessionId, name as string, "working");
+            return {
+                text: `后台子代理 "${name}" 已存在，消息已投递给它（它有之前的记忆，沿用其原配置；本次携带的 agent 配置被忽略）。${reuseHint}`,
+                agents,
+                // agent = 工人原配置 id（复用语义：本次携带的配置被忽略）；现态/bgName 随行同 send
+                traceResults: [toBgTraceResult({
+                    name: name as string, subagentId: spawned.subagentId, conversationId: spawned.conversationId,
+                    task: message.slice(0, 200), status: target?.status, lastActivityAt: target?.lastActivityAt,
+                })],
+            };
+        } catch {
+            return { text: `后台子代理 "${name}" 已存在，消息已投递给它（它有之前的记忆，沿用其原配置）。${reuseHint}` };
+        }
+    }
+    // 任务优先命名：自动 bg-N 或显式 name（返回文案里告知，报告署名同此）
+    const effectiveName = spawned.kind === "created" ? spawned.name : name;
+    // 子会话 id 随 running details 报告（UI 挂接子会话视图/轨迹的入口）
+    try {
+        await api.details({ conversationId: spawned.conversationId, subagent: subagent.id, task: message.slice(0, 200) } as never, ctx);
+    } catch { /* best effort */ }
+    const usageHint =
+        `查看状态：{"mode":"background","action":"status"}；追加消息：{"action":"send","name":"${effectiveName}","message":"..."}；` +
+        `停止：{"action":"stop","name":"${effectiveName}"}`;
+    try {
+        // 登记即 working（同 send 成功分支：collect 的 LiveDoc 判定有调度竞态）
+        const { agents, target } = await collectAndEmitStatus(api, api.conversationId, ctx, parentSessionId, effectiveName as string, "working");
+        return {
+            text: `已在后台启动任务 ${effectiveName}（agent="${subagent.id}"）：「${message.slice(0, 200)}」。完成后自动回传报告；期间可继续其他工作。${usageHint}`,
+            agents,
+            // 现态/bgName 随行：启动即 working（卡片行与状态条同源不漂移）
+            traceResults: [toBgTraceResult({
+                name: effectiveName as string, subagentId: subagent.id, conversationId: spawned.conversationId,
+                task: message.slice(0, 200), status: target?.status, lastActivityAt: target?.lastActivityAt,
+            })],
+        };
+    } catch {
+        return {
+            text: `已在后台启动任务 ${effectiveName}（agent="${subagent.id}"）：「${message.slice(0, 200)}」。完成后自动回传报告；期间可继续其他工作。${usageHint}`,
+        };
+    }
+}
+
+// ─── HTTP 控制面（扩展路由 server-routes.ts 调用；goal 控制路由同模式）────
+
+/** 只读列出主会话的后台子代理状态（GET /sessions/:id/background 面板兑底）。
+ *  走 withDockedBranchDocs 只读缝（零激活）：doc 落在工具调用时的活跃分支，
+ *  停靠分支解析与快照线同口径。 */
+export async function listBackgroundAgents(sessionId: string): Promise<BackgroundAgentStatus[] | undefined> {
+    return getSubagentContext().sessions.withDockedBranchDocs(sessionId, async (harness, conversationId) =>
+        collectBackgroundStatus(harness, conversationId, BACKGROUND_CONTEXT),
+    );
+}
+
+/** HTTP 停止入口：停掉后台子代理的当前工作（会话保留，仍可 send）。
+ *  与工具 stop 动作同语义（handle.abort 普通遍历：子会话进行中的 generation
+ *  被中止、Reporter 不受牵连、aborted 无报告）。doc 读 + abort 都在
+ *  withDockedBranchDocs 回调内（harness 只在此缝可达；abort 等待子会话
+ *  idle——scheduler 结算路径不取 agent 锁，持锁等待无死锁）。 */
+export async function stopBackgroundAgent(
+    sessionId: string,
+    name: string,
+): Promise<{ ok: true; agents: BackgroundAgentStatus[] } | { ok: false; message: string }> {
+    const result = await getSubagentContext().sessions.withDockedBranchDocs(
+        sessionId,
+        async (harness, conversationId) => {
+            const state = await harness.snapshot(BackgroundAgents, conversationId, BACKGROUND_CONTEXT);
+            const agent = lookupAgent(state, name);
+            if (!agent) {
+                const names = Object.keys(state?.agents ?? {}).join(", ") || "none";
+                return { ok: false as const, message: `没有名为 "${name}" 的后台子代理。现有：${names}` };
+            }
+            const childId = Number(agent.conversationId) as ConversationId;
+            const handle = await harness.conversation(childId, BACKGROUND_CONTEXT);
+            if (!handle) return { ok: false as const, message: `后台子代理 "${name}" 的会话句柄获取失败。` };
+            await handle.abort(BACKGROUND_CONTEXT);
+            // 停止即 aborted（与工具 stop 分支同构：abort 后 collect 有竞态，覆写
+            // 终态；按钮线直接吃本返回体，不修则面板停止后显示旧终态）
+            const agents = (await collectBackgroundStatus(harness, conversationId, BACKGROUND_CONTEXT))
+                .map(a => a.name === name ? { ...a, status: "aborted" as const } : a);
+            return { ok: true as const, agents };
+        },
+    );
+    if (!result) return { ok: false, message: "会话不存在或已删除。" };
+    if (result.ok) emitBackgroundState(sessionId, result.agents);
+    return result;
+}
+
+// ─── attach 快照线（面板初始状态；goal 扩展同模式）────────────────────────
+
+/** 后台子代理 UI 状态 source：attach/刷新时经 withSessionDocs 只读缝重建全量
+ *  快照（BackgroundAgents doc + LiveDoc busy 判定）。 */
+export const subagentEventSource: ExtensionEventSource = {
+    ownerExtensionId: "subagents",
+    events: [BACKGROUND_STATE_EVENT, SUBAGENT_REPORT_EVENT, `${EXTENSION_EVENT_PREFIX}subagent_trace`],
+    snapshot: async (_agentId: string, sessionId: string) => {
+        if (!sessionId) return undefined;
+        try {
+            const agents = await getSubagentContext().sessions.withDockedBranchDocs(
+                sessionId,
+                async (harness, conversationId) => {
+                    return collectBackgroundStatus(harness, conversationId, BACKGROUND_CONTEXT);
+                },
+            );
+            if (!agents) return undefined;
+            return [{ event: BACKGROUND_STATE_EVENT, data: { agents } }];
+        } catch (error) {
+            getSubagentContext().log.warn(
+                `[subagents] background snapshot 失败: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            return undefined;
+        }
+    },
+};

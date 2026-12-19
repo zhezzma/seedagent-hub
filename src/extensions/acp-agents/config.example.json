@@ -1,0 +1,37 @@
+{
+  "agents": {
+    "agy": {
+      "cwd": "/path/to/workspace"
+    },
+    "claude": {
+      "env": {
+        "ANTHROPIC_API_KEY": "sk-ant-..."
+      }
+    },
+    "codex": {
+      "disabled": true
+    },
+    "front-end": {
+      "preset": "claude",
+      "cwd": "/path/to/web"
+    },
+    "custom-example": {
+      "preset": "claude",
+      "cwd": "/path/to/repo",
+      "disabled": true,
+      "model": "<可选：填入 acp_status 探测到的模型 id>",
+      "thoughtLevel": "high",
+      "mode": "plan"
+    }
+  },
+  "groups": {
+    "review": { "agents": ["agy", "claude"], "strategy": "race" },
+    "backend": { "agents": ["claude", "agy"] }
+  },
+  "promptTimeoutMs": 600000,
+  "idleTimeoutMs": 1800000,
+  "handshakeTimeoutMs": 60000,
+  "stallTimeoutMs": 300000,
+  "debugLog": false,
+  "permission": "ask"
+}

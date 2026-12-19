@@ -1,0 +1,145 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ExtensionContext } from "@seedagent/sdk";
+import { setSchedulerContext } from "@/extensions/scheduler/ctx.js";
+
+vi.mock("@/extensions/scheduler/delivery-dispatcher.js", () => ({
+    deliveryDispatcher: {
+        dispatch: vi.fn(async () => []),
+    },
+}));
+
+vi.mock("@/extensions/scheduler/task-logger.js", () => ({
+    taskLogger: {
+        log: vi.fn(),
+        delete: vi.fn(),
+    },
+}));
+
+import { TaskScheduler } from "@/extensions/scheduler/scheduler.js";
+
+const mockAgentHas = vi.fn(() => true);
+const mockNewSession = vi.fn();
+const mockEnsure = vi.fn();
+const mockPrompt = vi.fn();
+const mockGetMessages = vi.fn();
+const mockGetSessionInfo = vi.fn();
+const mockUpdateMeta = vi.fn();
+const mockSetOrigin = vi.fn();
+
+beforeEach(() => {
+    mockAgentHas.mockReset().mockReturnValue(true);
+    mockNewSession.mockReset();
+    mockEnsure.mockReset();
+    mockPrompt.mockReset().mockResolvedValue(undefined);
+    mockGetMessages.mockReset().mockResolvedValue([{ role: "assistant", content: [{ type: "text", text: "完成" }] }]);
+    mockGetSessionInfo.mockReset().mockResolvedValue(undefined);
+    mockUpdateMeta.mockReset().mockResolvedValue(undefined);
+    mockSetOrigin.mockReset().mockResolvedValue(undefined);
+    setSchedulerContext({
+        id: "scheduler",
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), task: vi.fn() },
+        paths: { logsDir: "/tmp/sched-logs" },
+        config: { get: () => ({}), update: vi.fn() },
+        agents: { has: mockAgentHas, list: () => ["coder"], load: (id: string) => ({ id, name: id }), getDisplayName: (id: string) => id, isExtensionDisabled: () => false },
+        sessions: {
+            new: mockNewSession,
+            ensure: mockEnsure,
+            prompt: mockPrompt,
+            messages: mockGetMessages,
+            info: mockGetSessionInfo,
+            updateMeta: mockUpdateMeta,
+            setOrigin: mockSetOrigin,
+            withDockedBranchDocs: async (_sid: string, fn: (h: unknown, bid: number) => Promise<unknown>) => fn({}, 1),
+            branchEntries: async () => [],
+            isInteractiveHang: () => false,
+        },
+        host: {
+            contracts: {
+                getInteractiveTools: async () => ({}),
+            },
+        },
+        events: { broadcast: vi.fn() },
+    } as unknown as ExtensionContext);
+});
+
+function createNewSessionMock() {
+    return {
+        id: "session-42",
+        conversationId: 42,
+        sessionDocId: 42,
+        snapshot: () => ({ busy: false, queue: [], queueRev: 0, runningTools: [], streamingText: "", config: { provider: "p", modelId: "m", thinkingLevel: "off", activeTools: [] } }),
+        getBranchEntries: vi.fn(async () => []),
+        postCustomMessage: vi.fn(async () => {}),
+        setName: vi.fn(async () => {}),
+        commit: vi.fn(async () => {}),
+    } as any;
+}
+
+const RUN_JOB_BASE = {
+    sourceId: "task-9",
+    sourceName: "每日汇报",
+    prompt: "执行定时任务",
+    sessionName: "每日汇报",
+    deliveryTargets: [{ type: "none" }] as any,
+};
+
+describe("TaskScheduler runJob newSession 归属标记（setOrigin 镜像）", () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+        setSchedulerContext(undefined);
+    });
+
+    it("newSession 分支经 ctx.sessions.setOrigin 写 scheduler 镜像，并设会话标题", async () => {
+        mockNewSession.mockResolvedValue("session-42");
+
+        const scheduler = new TaskScheduler();
+        await (scheduler as any).runJob({
+            ...RUN_JOB_BASE,
+            source: "task",
+            executionTarget: { type: "newSession", agentId: "coder" },
+            scheduleKind: "cron",
+        });
+
+        expect(mockUpdateMeta).toHaveBeenCalledWith("session-42", { title: "每日汇报", titleSet: true });
+        expect(mockSetOrigin).toHaveBeenCalledWith("session-42", "scheduler", {
+            source: "task",
+            sourceId: "task-9",
+            sourceName: "每日汇报",
+            scheduleKind: "cron",
+            payloadText: "执行定时任务",
+            executedAt: expect.any(String),
+        });
+    });
+
+    it("existingSession 注入不打标（会话属于用户）", async () => {
+        const session = createNewSessionMock();
+        mockGetSessionInfo.mockResolvedValue({ id: "session-42", agentId: "coder" });
+        mockEnsure.mockResolvedValue(session);
+
+        const scheduler = new TaskScheduler();
+        await (scheduler as any).runJob({
+            ...RUN_JOB_BASE,
+            source: "task",
+            executionTarget: { type: "existingSession", sessionId: "session-42" },
+            scheduleKind: "cron",
+            newBranchEachRun: false,
+        });
+
+        expect(mockSetOrigin).not.toHaveBeenCalled();
+    });
+
+    it("setOrigin 失败不阻断任务执行——fire-and-forget 降级", async () => {
+        mockNewSession.mockResolvedValue("session-42");
+        mockSetOrigin.mockRejectedValue(new Error("disk full"));
+
+        const scheduler = new TaskScheduler();
+        await expect((scheduler as any).runJob({
+            ...RUN_JOB_BASE,
+            source: "task",
+            executionTarget: { type: "newSession", agentId: "coder" },
+            scheduleKind: "every",
+        })).resolves.toEqual({ sessionId: "session-42" });
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(mockPrompt).toHaveBeenCalledWith("session-42", "执行定时任务");
+    });
+});

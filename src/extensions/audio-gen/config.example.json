@@ -1,0 +1,37 @@
+{
+    "defaultProvider": "elevenlabs",
+    "defaultMusicProvider": "stepmusic",
+    "defaultSpeechProvider": "fishaudio",
+    "providers": {
+        "elevenlabs": {
+            "baseUrl": "https://api.elevenlabs.io",
+            "apiKey": "sk_xxxxxxxxxxxxxxxxxxxxxxxx",
+            "model": "eleven_text_to_sound_v3",
+            "outputFormat": "wav_44100",
+            "enableLogging": true
+        },
+        "stepaudio": {
+            "baseUrl": "https://api.stepfun.com",
+            "apiKey": "sk.xxxxxxxxxxxxxxxxxxxxxxxx",
+            "model": "stepaudio-3-gen-preview",
+            "responseFormat": "wav",
+            "sampleRate": 24000,
+            "textNormalization": "standard"
+        },
+        "stepmusic": {
+            "baseUrl": "https://api.stepfun.com",
+            "apiKey": "sk.xxxxxxxxxxxxxxxxxxxxxxxx",
+            "model": "stepaudio-3-music-preview",
+            "responseFormat": "wav"
+        },
+        "fishaudio": {
+            "baseUrl": "https://api.fish.audio",
+            "apiKey": "xxxxxxxxxxxxxxxxxxxxxxxx",
+            "model": "s3-pro-free",
+            "defaultVoice": "",
+            "format": "mp3",
+            "mp3Bitrate": 128,
+            "normalize": true
+        }
+    }
+}

@@ -1,0 +1,81 @@
+name: Build and Publish Hub Extensions
+
+on:
+  workflow_call:
+    inputs:
+      tag_name:
+        description: Release tag name to upload extension packages and index.json to
+        required: true
+        type: string
+      prerelease:
+        description: Whether the target release is a prerelease
+        required: false
+        default: false
+        type: boolean
+    secrets:
+      SEEDAGENT_TOKEN:
+        description: Fine-grained PAT with Contents read access to zhezzma/seedagent
+        required: true
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout seedagent-hub
+        uses: actions/checkout@v5
+
+      - name: Checkout seedagent (SDK source)
+        uses: actions/checkout@v5
+        with:
+          repository: zhezzma/seedagent
+          ref: main
+          path: .seedagent
+          token: ${{ secrets.SEEDAGENT_TOKEN }}
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Sync @seedagent/sdk from seedagent
+        env:
+          SEEDAGENT_DIR: ${{ github.workspace }}/.seedagent
+        run: |
+          node scripts/sync-sdk.mjs
+          rm -rf .seedagent
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build SDK
+        run: npm run build:sdk
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build official extensions
+        run: node scripts/build-official.mjs
+
+      - name: Generate market index.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/gen-index.mjs
+
+      - name: Upload Release Assets
+        uses: softprops/action-gh-release@v3
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: ${{ inputs.tag_name }}
+          files: |
+            dist/*.tgz
+            dist/index.json
+          draft: false
+          prerelease: ${{ inputs.prerelease }}
+          overwrite_files: true
+          fail_on_unmatched_files: true

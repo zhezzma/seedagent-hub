@@ -1,0 +1,71 @@
+{
+  "name": "subagents",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "subagent 工具：将任务委派给具有独立上下文的子代理（single/parallel/chain），含子代理 session 落盘轨迹与只读 API。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "subagents",
+    "name": "子代理",
+    "category": "coding",
+    "tags": [
+      "no-subsession"
+    ],
+    "extensions": [
+      "./index.ts"
+    ],
+    "views": [
+      {
+        "id": "subagent-tool-card",
+        "slot": "tool-card",
+        "match": {
+          "toolNames": [
+            "subagent"
+          ]
+        },
+        "entry": "./ui/tool-card.mjs",
+        "src": "./ui-src/tool-card.ts"
+      },
+      {
+        "id": "bg-agents-bar",
+        "slot": "chat-dock",
+        "order": 12,
+        "entry": "./ui/bg-agents-bar.mjs",
+        "src": "./ui-src/bg-agents-bar.ts"
+      },
+      {
+        "id": "subagent-report",
+        "slot": "message-block",
+        "match": {
+          "customTypes": [
+            "subagents:report"
+          ]
+        },
+        "entry": "./ui/subagent-report.mjs",
+        "src": "./ui-src/subagent-report.ts"
+      },
+      {
+        "id": "agent-subagents",
+        "slot": "agent-tab",
+        "label": {
+          "zh-CN": "子代理",
+          "en-US": "Subagents"
+        },
+        "icon": "users",
+        "order": 20,
+        "entry": "./ui/agent-subagents.mjs",
+        "src": "./ui-src/agent-subagents.ts"
+      },
+      {
+        "id": "settings",
+        "slot": "extension-settings",
+        "mode": "bundle",
+        "modalSize": "md",
+        "src": "./ui-src/settings.ts",
+        "entry": "./ui/settings.mjs"
+      }
+    ]
+  }
+}

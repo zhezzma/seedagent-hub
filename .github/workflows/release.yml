@@ -1,0 +1,39 @@
+name: "Publish Release"
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Tag name for the release"
+        required: true
+        default: "v0.0.1-manual"
+
+jobs:
+  create-release:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Create Release
+        uses: softprops/action-gh-release@v3
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}
+          name: "SeedAgent Hub ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}"
+          body: "Automated release for ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}"
+          draft: false
+          prerelease: false
+
+  publish-extensions:
+    needs: create-release
+    permissions:
+      contents: write
+    uses: ./.github/workflows/_build-and-publish.yml
+    with:
+      tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}
+      prerelease: false
+    secrets: inherit

@@ -1,0 +1,17 @@
+{
+  "name": "action-fusion",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Action Fusion：给 edit/write 扩展可选 then_run 参数，突变成功后同轮执行验证命令，省掉一次模型往返。命令经 bash 工具嵌套执行，门禁照常生效。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "action-fusion",
+    "category": "coding",
+    "name": "动作融合",
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}

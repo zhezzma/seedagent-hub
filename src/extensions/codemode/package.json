@@ -1,0 +1,20 @@
+{
+  "name": "codemode",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "让模型把多个工具调用写成一段沙箱 JavaScript：嵌套调用的中间结果不进上下文，只有脚本输出与返回值进。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-codemode": "*"
+  },
+  "pi": {
+    "id": "codemode",
+    "category": "coding",
+    "name": "代码模式",
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}

@@ -1,0 +1,13 @@
+{
+    "defaultProvider": "minimax",
+    "providers": {
+        "minimax": {
+            "baseUrl": "https://api.minimax.cn",
+            "apiKey": "sk-xxxxxxxxxxxxxxxxxxxxxxxx",
+            "defaultModel": "MiniMax-H3",
+            "defaultResolution": "768P",
+            "defaultDuration": 5,
+            "aigcWatermark": false
+        }
+    }
+}

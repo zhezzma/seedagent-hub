@@ -1,0 +1,33 @@
+{
+  "name": "mcp-server",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "将本机受控文件操作、命令执行、QuickJS 批量脚本与多 Agent 能力以无状态 Streamable HTTP MCP 服务端暴露给 Gemini / ChatGPT 等网页端与外部 MCP 客户端。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "mcp-server",
+    "name": "本地 MCP 服务端",
+    "category": "integrations",
+    "extensions": [
+      "./index.ts"
+    ],
+    "publicPrefixes": [
+      "/mcp",
+      "/.well-known/oauth-protected-resource",
+      "/.well-known/oauth-authorization-server",
+      "/.well-known/openid-configuration"
+    ],
+    "views": [
+      {
+        "id": "settings",
+        "slot": "extension-settings",
+        "mode": "bundle",
+        "modalSize": "lg",
+        "src": "./ui-src/settings.ts",
+        "entry": "./ui/settings.mjs"
+      }
+    ]
+  }
+}

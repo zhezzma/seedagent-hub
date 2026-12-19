@@ -1,0 +1,20 @@
+{
+  "name": "question",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "向用户提出单个问题的交互面板（ask_question 工具），支持选项与自定义回答。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "question",
+    "category": "productivity",
+    "name": "单问题面板",
+    "tags": [
+      "interactive-ui"
+    ],
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "name": "context-compressor",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "工具输出进入 LLM 前的 headroom 式压缩：bash/grep/MCP 白名单内压缩并折叠，原文 hash 存档可经 headroom_retrieve 取回。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "context-compressor",
+    "category": "memory",
+    "name": "上下文压缩器",
+    "extensions": [
+      "./index.ts"
+    ],
+    "views": [
+      {
+        "id": "settings",
+        "slot": "extension-settings",
+        "mode": "bundle",
+        "modalSize": "md",
+        "src": "./ui-src/settings.ts",
+        "entry": "./ui/settings.mjs"
+      }
+    ]
+  }
+}

@@ -1,0 +1,103 @@
+{
+  "name": "team-chat",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "team-chat 群聊扩展：群=hub agent（team-chat-hub）共享库内的会话、成员双 source（agent 引用/inline）、@ 谁谁干活、消息回环接力（durable waiting 链串行）。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "team-chat",
+    "name": "群聊",
+    "category": "channels",
+    "tags": [
+      "no-subsession"
+    ],
+    "extensions": [
+      "./index.ts"
+    ],
+    "sessionOrigins": {
+      "team-chat": {
+        "bindOwner": true,
+        "category": "group",
+        "icon": "users",
+        "groupLabel": "群聊",
+        "capabilities": {
+          "branching": false,
+          "steer": false,
+          "modelConfig": false,
+          "compaction": false,
+          "builtinCommands": false,
+          "workspace": false,
+          "imageAttachments": false,
+          "schedulable": false,
+          "rename": false,
+          "sessionInfo": false
+        },
+        "deleteAction": {
+          "label": { "zh": "解散群聊", "en": "Dissolve Group" },
+          "confirmMessage": {
+            "zh": "解散后该群聊会移入回收站，所有进行中的任务将被停止。确定继续吗？",
+            "en": "Dissolve this group chat? It will move to Trash and all active turns will be stopped."
+          }
+        }
+      }
+    },
+    "views": [
+      {
+        "id": "group-hub",
+        "slot": "sidebar-page",
+        "label": {
+          "zh-CN": "群聊管理",
+          "en-US": "Groups"
+        },
+        "icon": "user-group",
+        "order": 25,
+        "entry": "./ui/group-hub.mjs",
+        "src": "./ui-src/group-hub.ts"
+      },
+      {
+        "id": "group-create",
+        "slot": "create-action",
+        "label": {
+          "zh-CN": "新建群聊",
+          "en-US": "New Group"
+        },
+        "icon": "users",
+        "order": 20,
+        "entry": "./ui/group-create.mjs",
+        "src": "./ui-src/group-create.ts"
+      },
+      {
+        "id": "group-session",
+        "slot": "chat-dock",
+        "order": 11,
+        "match": {
+          "sessionOwner": "team-chat"
+        },
+        "entry": "./ui/group-session.mjs",
+        "src": "./ui-src/group-session.ts"
+      },
+      {
+        "id": "group-waiting",
+        "slot": "chat-message-footer",
+        "order": 10,
+        "match": {
+          "sessionOwner": "team-chat"
+        },
+        "entry": "./ui/group-waiting.mjs",
+        "src": "./ui-src/group-waiting.ts"
+      },
+      {
+        "id": "group-header",
+        "slot": "chat-header-action",
+        "order": 10,
+        "match": {
+          "sessionOwner": "team-chat"
+        },
+        "entry": "./ui/group-header.mjs",
+        "src": "./ui-src/group-header.ts"
+      }
+    ]
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "name": "mattpocock-skills",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "接入 mattpocock/skills 技能库（tdd / diagnosing-bugs / to-spec / grilling / code-review 等工程与效能技能）。技能包不随包携带，经设置面板按需安装到数据目录 vendor 位，安装后由 ResourceLayer 扩展技能层自动收编进系统提示技能索引。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "mattpocock-skills",
+    "category": "coding",
+    "name": "Matt Pocock Skills 技能库",
+    "extensions": [
+      "./index.ts"
+    ],
+    "skills": [
+      "<vendor>/mattpocock-skills/content/skills"
+    ],
+    "views": [
+      {
+        "id": "settings",
+        "slot": "extension-settings",
+        "mode": "bundle",
+        "modalSize": "md",
+        "src": "./ui-src/settings.ts",
+        "entry": "./ui/settings.mjs"
+      }
+    ]
+  }
+}

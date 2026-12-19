@@ -1,0 +1,30 @@
+{
+    "name": "deliverables",
+    "version": "1.0.0",
+    "type": "module",
+    "description": "每轮 AI 回复结束时汇报本轮产出物（新建/修改/删除的文件），可点击查看 diff。",
+    "engines": {
+        "seedagent": "^1.0.0"
+    },
+    "pi": {
+        "id": "deliverables",
+        "category": "productivity",
+        "name": "产出物汇报",
+        "extensions": [
+            "./index.ts"
+        ],
+        "views": [
+            {
+                "id": "deliverables-panel",
+                "slot": "message-block",
+                "match": {
+                    "customTypes": [
+                        "deliverables"
+                    ]
+                },
+                "entry": "./ui/deliverables-panel.mjs",
+                "src": "./ui-src/deliverables-panel.ts"
+            }
+        ]
+    }
+}

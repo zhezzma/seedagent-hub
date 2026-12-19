@@ -1,0 +1,33 @@
+{
+  "name": "diagram-design",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "编辑级图表设计技能包（上游 cathrynlavery/diagram-design）：44 种图表类型，自包含 HTML+SVG 输出，支持 Mermaid/Excalidraw 导入与 SVG/PNG 导出，另带 export/import/profile/doctor 提示词模板。技能包不随包携带，经设置面板按需安装到数据目录。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "diagram-design",
+    "category": "productivity",
+    "name": "Diagram Design 图表设计",
+    "extensions": [
+      "./index.ts"
+    ],
+    "skills": [
+      "<vendor>/diagram-design/content/skills"
+    ],
+    "prompts": [
+      "<vendor>/diagram-design/content/prompts"
+    ],
+    "views": [
+      {
+        "id": "settings",
+        "slot": "extension-settings",
+        "mode": "bundle",
+        "modalSize": "md",
+        "src": "./ui-src/settings.ts",
+        "entry": "./ui/settings.mjs"
+      }
+    ]
+  }
+}

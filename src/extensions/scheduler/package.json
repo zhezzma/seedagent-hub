@@ -1,0 +1,67 @@
+{
+  "name": "scheduler",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Cron 定时任务与 agent 心跳调度；含任务投递（WS 通知）、执行日志与 schedule_task agent 工具。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "scheduler",
+    "name": "定时任务",
+    "category": "productivity",
+    "extensions": [
+      "./index.ts"
+    ],
+    "sessionOrigins": {
+      "scheduler": {
+        "requiredField": "source",
+        "category": "task",
+        "machineCreated": true
+      }
+    },
+    "views": [
+      {
+        "id": "cron",
+        "slot": "sidebar-page",
+        "mode": "bundle",
+        "src": "./ui-src/cron-page.ts",
+        "entry": "./ui/cron-page.mjs",
+        "label": {
+          "zh-CN": "定时任务",
+          "en-US": "Schedules"
+        },
+        "icon": "clock",
+        "order": 30
+      },
+      {
+        "id": "task-sessions",
+        "slot": "sidebar-session-bucket",
+        "mode": "declarative",
+        "category": "task",
+        "label": {
+          "zh-CN": "计划",
+          "en-US": "Plans"
+        },
+        "emptyLabel": {
+          "zh-CN": "暂无计划会话",
+          "en-US": "No plan sessions"
+        },
+        "endpoint": "/api/extensions/scheduler/tasks",
+        "order": 20,
+        "bucketCapabilities": {
+          "pinnable": false,
+          "archivable": false
+        }
+      },
+      {
+        "id": "settings",
+        "slot": "extension-settings",
+        "mode": "bundle",
+        "modalSize": "md",
+        "src": "./ui-src/settings.ts",
+        "entry": "./ui/settings.mjs"
+      }
+    ]
+  }
+}

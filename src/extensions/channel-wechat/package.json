@@ -1,0 +1,45 @@
+{
+  "name": "channel-wechat",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "把微信好友/群聊消息接入 agent 会话，支持扫码登录、会话路由与图片收发。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "channel-wechat",
+    "name": "微信消息通道",
+    "category": "channels",
+    "extensions": [
+      "./index.ts"
+    ],
+    "sessionOrigins": {
+      "channel_wechat": {
+        "requiredField": "channel",
+        "machineCreated": true,
+        "hiddenFromListings": true
+      }
+    },
+    "views": [
+      {
+        "id": "qr-login",
+        "slot": "extension-panel",
+        "icon": "qr-code",
+        "label": {
+          "zh-CN": "扫码登录",
+          "en-US": "QR Login"
+        },
+        "src": "./ui-src/qr-login.ts",
+        "entry": "./ui/qr-login.mjs"
+      },
+      {
+        "id": "settings",
+        "slot": "extension-settings",
+        "mode": "bundle",
+        "modalSize": "md",
+        "src": "./ui-src/settings.ts",
+        "entry": "./ui/settings.mjs"
+      }
+    ]
+  }
+}

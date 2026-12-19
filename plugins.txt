@@ -1,0 +1,5 @@
+# SeedAgent Community Extension Registry (one entry per line)
+# Supported formats:
+#   <npm-package-name>
+#   https://github.com/<owner>/<repo>
+# Lines starting with # and blank lines are ignored.

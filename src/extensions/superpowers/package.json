@@ -1,0 +1,30 @@
+{
+  "name": "superpowers",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "向会话上下文注入 brainstorming/TDD/系统化调试/写计划等 14 项工作流强制约束。技能包不随包携带，经设置面板按需安装到数据目录。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "superpowers",
+    "category": "coding",
+    "name": "Superpowers 方法论",
+    "extensions": [
+      "./index.ts"
+    ],
+    "skills": [
+      "<vendor>/superpowers/content/skills"
+    ],
+    "views": [
+      {
+        "id": "settings",
+        "slot": "extension-settings",
+        "mode": "bundle",
+        "modalSize": "md",
+        "src": "./ui-src/settings.ts",
+        "entry": "./ui/settings.mjs"
+      }
+    ]
+  }
+}

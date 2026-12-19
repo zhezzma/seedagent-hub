@@ -1,0 +1,17 @@
+{
+  "name": "shell-gate",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "识别需要交互终端的命令并在非交互宿主中拒绝执行（fail-closed 占位结果）。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "shell-gate",
+    "category": "security",
+    "name": "Shell 门禁",
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}

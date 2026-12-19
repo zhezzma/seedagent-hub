@@ -1,0 +1,28 @@
+{
+    "compilerOptions": {
+        "target": "ES2023",
+        "module": "NodeNext",
+        "moduleResolution": "NodeNext",
+        "lib": ["ES2023", "DOM", "DOM.Iterable"],
+        "types": ["node"],
+        "strict": true,
+        "skipLibCheck": true,
+        "noEmit": true,
+        "esModuleInterop": true,
+        "allowSyntheticDefaultImports": true,
+        "resolveJsonModule": true,
+        "isolatedModules": true,
+        "forceConsistentCasingInFileNames": true,
+        "paths": {
+            "@seedagent/sdk": ["./packages/sdk/dist/index.d.ts"],
+            "@seedagent/sdk/ui": ["./packages/sdk/dist/ui/index.d.ts"],
+            "hono": ["./node_modules/hono/dist/types/index.d.ts"],
+            "hono/*": ["./node_modules/hono/dist/types/*"],
+            "@earendil-works/pi-durable": ["./node_modules/@earendil-works/pi-durable/dist/index.d.ts"],
+            "@earendil-works/pi-ai": ["./node_modules/@earendil-works/pi-ai/dist/index.d.ts"],
+            "@earendil-works/chord/*": ["./node_modules/@earendil-works/chord/dist/*"]
+        }
+    },
+    "include": ["src/**/*.ts", "src/**/*.mts", "src/**/*.tsx", "tests/extensions/acp-agents/acp-sdk-compat.ts"],
+    "exclude": ["node_modules", "dist", "src/extensions/*/ui-src/**"]
+}

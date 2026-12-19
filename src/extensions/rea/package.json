@@ -1,0 +1,30 @@
+{
+  "name": "rea",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "集成 morluto/rea（Reverse Engineer Anything）：经 MCP 子系统接入 rea-agents 工具面（native 二进制 / JS-Electron / .NET / APK / 网站分析），扩展负责装包、MCP 托管条目注册与 workflow 技能的一键启停。技能包不随包携带，经设置面板按需安装到数据目录。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "rea",
+    "category": "integrations",
+    "name": "REA 逆向工程",
+    "extensions": [
+      "./index.ts"
+    ],
+    "skills": [
+      "<vendor>/rea/content/skills"
+    ],
+    "views": [
+      {
+        "id": "settings",
+        "slot": "extension-settings",
+        "mode": "bundle",
+        "modalSize": "lg",
+        "src": "./ui-src/settings.ts",
+        "entry": "./ui/settings.mjs"
+      }
+    ]
+  }
+}

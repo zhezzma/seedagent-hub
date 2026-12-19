@@ -1,0 +1,30 @@
+{
+  "name": "vercel-labs-skills",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "接入 vercel-labs/skills 技能市场：扩展根 SKILL.md（身份技能位）承载 CLI 用法，AI 按需读取后用 bash 执行（三级技能目录 = spawn cwd 伪装 openclaw 项目根）；CLI 本体按需 vendor 安装到数据目录，设置面板提供手动安装入口。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "vercel-labs-skills",
+    "category": "utilities",
+    "name": "Vercel Skills 技能市场",
+    "extensions": [
+      "./index.ts"
+    ],
+    "skills": [
+      "<vendor>/vercel-labs-skills/skills"
+    ],
+    "views": [
+      {
+        "id": "settings",
+        "slot": "extension-settings",
+        "mode": "bundle",
+        "modalSize": "md",
+        "src": "./ui-src/settings.ts",
+        "entry": "./ui/settings.mjs"
+      }
+    ]
+  }
+}

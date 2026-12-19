@@ -1,0 +1,30 @@
+{
+  "name": "hallmark",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "上游 Nutlope/hallmark 设计技能包（MIT，Together AI）：让代理产出的页面 look made, not generated——七步设计流程、51 个主题、sloplint 检测器与渲染门禁，原样移植不改写。技能包不随包携带，经设置面板按需安装到数据目录。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "hallmark",
+    "category": "productivity",
+    "name": "Hallmark 设计底线",
+    "extensions": [
+      "./index.ts"
+    ],
+    "skills": [
+      "<vendor>/hallmark/content/skills"
+    ],
+    "views": [
+      {
+        "id": "settings",
+        "slot": "extension-settings",
+        "mode": "bundle",
+        "modalSize": "md",
+        "src": "./ui-src/settings.ts",
+        "entry": "./ui/settings.mjs"
+      }
+    ]
+  }
+}

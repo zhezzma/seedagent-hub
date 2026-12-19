@@ -1,0 +1,30 @@
+{
+  "name": "open-code-review",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "集成阿里 OpenCodeReview CLI：code_review 工具对 git 仓库未提交改动（review）或整目录（scan）跑确定性管道+LLM Agent 的行级代码审查；provider/model 经设置表单配置。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "open-code-review",
+    "category": "coding",
+    "name": "OpenCodeReview 代码审查",
+    "extensions": [
+      "./index.ts"
+    ],
+    "skills": [
+      "./skills"
+    ],
+    "views": [
+      {
+        "id": "settings",
+        "slot": "extension-settings",
+        "mode": "bundle",
+        "modalSize": "lg",
+        "src": "./ui-src/settings.ts",
+        "entry": "./ui/settings.mjs"
+      }
+    ]
+  }
+}

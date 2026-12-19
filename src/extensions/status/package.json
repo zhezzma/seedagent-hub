@@ -1,0 +1,33 @@
+{
+  "name": "status",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "会话状态实时推送：每次模型响应后、attach 快照线与 run_end/compaction_end 观察者线三路扇出服务端拼好的展示行（token 用量 / 模型与思考等级 / CPU·内存·磁盘，ext.status_state），客户端顶栏 tooltip 纯渲染；显示内容由设置表单按段控制。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "status",
+    "name": "状态推送",
+    "category": "utilities",
+    "extensions": ["./index.ts"],
+    "views": [
+      {
+        "id": "status-tooltip",
+        "slot": "headless",
+        "mode": "bundle",
+        "src": "./ui-src/status-headless.ts",
+        "entry": "./ui/status-headless.mjs",
+        "order": 10
+      },
+      {
+        "id": "settings",
+        "slot": "extension-settings",
+        "mode": "bundle",
+        "modalSize": "md",
+        "src": "./ui-src/settings.ts",
+        "entry": "./ui/settings.mjs"
+      }
+    ]
+  }
+}

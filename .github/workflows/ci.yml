@@ -1,0 +1,49 @@
+name: SeedAgent Hub Latest Build
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+  # seedagent main 推送后由 trigger-seedagent-hub.yml 发出 dispatch，
+  # 本流程拉取 zhezzma/seedagent@main 同步 @seedagent/sdk 并覆盖更新滚动预发布 hub-build-latest。
+  repository_dispatch:
+    types: [seedagent-updated]
+
+concurrency:
+  group: hub-build-latest
+  cancel-in-progress: false
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Ensure rolling hub-build-latest release at current commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view hub-build-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create hub-build-latest \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "${{ github.sha }}" \
+              --title "SeedAgent Hub Latest Build" \
+              --notes "Automated rolling build for seedagent-hub (seedagent at ${{ github.event.client_payload.sha || github.sha }})" \
+              --prerelease
+          fi
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/hub-build-latest" -f sha="${{ github.sha }}" -F force=true
+          gh release edit hub-build-latest --repo "$GITHUB_REPOSITORY" \
+            --title "SeedAgent Hub Latest Build" \
+            --notes "Automated rolling build for seedagent-hub (seedagent at ${{ github.event.client_payload.sha || github.sha }})" \
+            --prerelease
+
+  publish-extensions:
+    needs: prepare-release
+    permissions:
+      contents: write
+    uses: ./.github/workflows/_build-and-publish.yml
+    with:
+      tag_name: hub-build-latest
+      prerelease: true
+    secrets: inherit
