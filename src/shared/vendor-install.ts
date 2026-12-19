@@ -65,7 +65,6 @@ for (const [net, prefix] of [
     ["192.0.0.0", 24],
     ["192.0.2.0", 24], // TEST-NET-1
     ["192.168.0.0", 16], // RFC1918
-    ["198.18.0.0", 15], // benchmarking
     ["198.51.100.0", 24], // TEST-NET-2
     ["203.0.113.0", 24], // TEST-NET-3
     ["224.0.0.0", 4], // multicast
@@ -87,6 +86,11 @@ for (const [net, prefix] of [
 ] as const) {
     BLOCKED_IPV6.addSubnet(net, prefix, "ipv6");
 }
+
+// RFC 2544 benchmarking range (198.18.0.0/15), commonly used as Fake-IP pool by TUN proxies.
+// Blocked for raw IP literals, permitted only when returned by DNS for a real domain name.
+const TUN_FAKE_IP_V4 = new BlockList();
+TUN_FAKE_IP_V4.addSubnet("198.18.0.0", 15, "ipv4");
 
 function parseIpv6Hextets(ip: string): number[] | undefined {
     const clean = ip.split("%")[0]!.toLowerCase();
@@ -125,11 +129,13 @@ function hextetsToIpv4(hi: number, lo: number): string {
  * 会自动解包 IPv4-mapped (`::ffff:0:0/96`)、NAT64 (`64:ff9b::/96` & `64:ff9b:1::/48`)、
  * 6to4 (`2002::/16`)、Teredo (`2001:0::/32`) 与 IPv4-compatible (`::/96`)。
  */
-export function isBlockedVendorIp(rawIp: string): boolean {
+export function isBlockedVendorIp(rawIp: string, opts?: { allowTunFakeIp?: boolean }): boolean {
     const trimmed = rawIp.trim().replace(/^\[|\]$/g, "").split("%")[0]!;
+    const isBlockedV4 = (addr: string) =>
+        BLOCKED_IPV4.check(addr, "ipv4") || (!opts?.allowTunFakeIp && TUN_FAKE_IP_V4.check(addr, "ipv4"));
     const family = isIP(trimmed);
     if (family === 4) {
-        return BLOCKED_IPV4.check(trimmed, "ipv4");
+        return isBlockedV4(trimmed);
     }
     if (family === 6) {
         if (BLOCKED_IPV6.check(trimmed, "ipv6")) return true;
@@ -137,15 +143,15 @@ export function isBlockedVendorIp(rawIp: string): boolean {
         if (!h) return true;
         // ::ffff:0:0/96 (IPv4-mapped)
         if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
-            return BLOCKED_IPV4.check(hextetsToIpv4(h[6]!, h[7]!), "ipv4");
+            return isBlockedV4(hextetsToIpv4(h[6]!, h[7]!));
         }
         // ::/96 (IPv4-compatible)
         if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
-            return BLOCKED_IPV4.check(hextetsToIpv4(h[6]!, h[7]!), "ipv4");
+            return isBlockedV4(hextetsToIpv4(h[6]!, h[7]!));
         }
         // 64:ff9b::/96 (NAT64 well-known)
         if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
-            return BLOCKED_IPV4.check(hextetsToIpv4(h[6]!, h[7]!), "ipv4");
+            return isBlockedV4(hextetsToIpv4(h[6]!, h[7]!));
         }
         // 64:ff9b:1::/48 (NAT64 local-use — already blocked above, unwrap defensively)
         if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0x0001) {
@@ -153,11 +159,11 @@ export function isBlockedVendorIp(rawIp: string): boolean {
         }
         // 2002::/16 (6to4)
         if (h[0] === 0x2002) {
-            return BLOCKED_IPV4.check(hextetsToIpv4(h[1]!, h[2]!), "ipv4");
+            return isBlockedV4(hextetsToIpv4(h[1]!, h[2]!));
         }
         // 2001:0::/32 (Teredo — client IPv4 is bitwise inverted in last 32 bits)
         if (h[0] === 0x2001 && h[1] === 0x0000) {
-            return BLOCKED_IPV4.check(hextetsToIpv4(h[6]! ^ 0xffff, h[7]! ^ 0xffff), "ipv4");
+            return isBlockedV4(hextetsToIpv4(h[6]! ^ 0xffff, h[7]! ^ 0xffff));
         }
         return false;
     }
@@ -210,7 +216,7 @@ export async function assertSafeVendorUrl(
     const addresses: ResolvedAddress[] = [];
     for (const rec of records) {
         const fam: 4 | 6 = rec.family === 6 ? 6 : 4;
-        if (isBlockedVendorIp(rec.address) && !(opts.allowInsecureLoopback && isLoopbackLiteral)) {
+        if (isBlockedVendorIp(rec.address, { allowTunFakeIp: true }) && !(opts.allowInsecureLoopback && isLoopbackLiteral)) {
             throw new Error(`下载目标域名 ${bareHost} 解析到被拒绝的地址 ${rec.address}`);
         }
         addresses.push({ address: rec.address, family: fam });

@@ -7,6 +7,7 @@ import {
     configureVendorInstall,
     createGithubVendorInstaller,
     fetchNpmLatestVersion,
+    isBlockedVendorIp,
     sweepStaging,
 } from "@/shared/vendor-install.js";
 import {
@@ -26,6 +27,15 @@ function makeTemp(prefix: string): string {
 }
 
 const FAKE_COMMIT = "1a2b3c4d5e6f7890a1b2c3d4e5f6a7b8c9d0e1f2";
+
+describe("isBlockedVendorIp TUN Fake-IP handling", () => {
+    it("blocks 198.18.0.0/15 as raw literal but permits it for DNS-resolved hostnames", () => {
+        expect(isBlockedVendorIp("198.18.0.85")).toBe(true);
+        expect(isBlockedVendorIp("198.18.0.85", { allowTunFakeIp: true })).toBe(false);
+        expect(isBlockedVendorIp("127.0.0.1", { allowTunFakeIp: true })).toBe(true);
+        expect(isBlockedVendorIp("192.168.1.1", { allowTunFakeIp: true })).toBe(true);
+    });
+});
 
 describe("createGithubVendorInstaller", () => {
     it("fetchLatestCommit 统一携带 Accept 与 User-Agent 请求头", async () => {
