@@ -131,8 +131,9 @@ describe("installRea（spawn 编排）", () => {
         const dir = mkdtempSync(join(tmpdir(), "rea-install-timeout-"));
         const fakeBinDir = join(dir, "fake-bin");
         mkdirSync(fakeBinDir, { recursive: true });
-        writeFileSync(join(fakeBinDir, "npm.cmd"), "@echo off\r\n");
+        writeFileSync(join(fakeBinDir, "npm.CMD"), "@echo off\r\n");
         vi.stubEnv("PATH", fakeBinDir);
+        vi.stubEnv("PATHEXT", ".COM;.EXE;.BAT;.CMD");
         const npmChild = new FakeChild(() => {
             /* 挂起等待超时 */
         }) as FakeChild & { pid?: number };
