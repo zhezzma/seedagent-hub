@@ -50,7 +50,7 @@ function extractCapturedPath(stdout: string): string | undefined {
  */
 export async function captureLoginShellPath(deps: CaptureLoginShellPathDeps = {}): Promise<string | undefined> {
     const platform = deps.platform ?? process.platform;
-    const shell = deps.shell ?? process.env.SHELL;
+    const shell = "shell" in deps ? deps.shell : process.env.SHELL;
     if (platform === "win32" || !shell) return undefined;
     const spawnImpl = deps.spawnImpl ?? nodeSpawn;
     const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;

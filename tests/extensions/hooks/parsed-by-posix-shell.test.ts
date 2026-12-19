@@ -3,7 +3,7 @@
  * 只 mock 掉会碰文件系统与探测的 resolveBashShellPath 和 configManager。
  * 断言与 spawnTarget 的选路一致——凡是被 `-c` 调用的 shell 都会吞未加引号的反斜杠。
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/shared/shell-detect.js", () => ({ resolveBashShellPath: vi.fn() }));
 
@@ -15,8 +15,16 @@ configureHookRunner({ getShellPath: () => "" });
 const detect = vi.mocked(resolveBashShellPath);
 const shell = (s: string) => parsedByPosixShell({ runMode: "shell", shell: s });
 
+const PLATFORM_DESCRIPTOR = Object.getOwnPropertyDescriptor(process, "platform")!;
+
 describe("parsedByPosixShell（win32，真实 isWindowsBashExe / shellInvocation）", () => {
-    beforeEach(() => detect.mockReset());
+    beforeEach(() => {
+        Object.defineProperty(process, "platform", { ...PLATFORM_DESCRIPTOR, value: "win32", writable: true });
+        detect.mockReset();
+    });
+    afterEach(() => {
+        Object.defineProperty(process, "platform", PLATFORM_DESCRIPTOR);
+    });
 
     it("process 与 script 模式一律 false", () => {
         expect(parsedByPosixShell({ runMode: "process", shell: "" })).toBe(false);

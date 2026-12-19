@@ -12,7 +12,9 @@
  *
  * 表单初始态经 emptyHookForm 打桩设为目标组合（SSR 一次性渲染无法点击切换）。
  */
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { createSSRApp, h } from "vue";
 import { renderToString } from "@vue/server-renderer";
 import { describe, expect, it, vi } from "vitest";
@@ -98,13 +100,21 @@ describe("HooksPage 编辑表单：每种事件 × 运行方式的字段可见�
         // 组件同名的那组：折叠/表格/滤镜等）会静默压过宿主组件规则，这正是「字段在
         // HTML 里但整块不可见」那次事故的根因。模板已不用这些类名，此断言防止任何人
         // （或注释字样）让 Tailwind 重新生成它们。
-        const mjs = readFileSync("dist/extensions/hooks/ui/hooks-page.mjs", "utf8");
-        const css = /__css\s*[:=]\s*(["'`])([\s\S]*?)\1/.exec(mjs)?.[2] ?? "";
-        expect(css, "dist 产物未构建或未找到 __css，请先跑 node scripts/build-ext-ui.mjs").not.toBe("");
-        for (const dangerous of [".collapse{", ".table{", ".filter{"]) {
-            expect(css, `产物 __css 含冲突工具类 ${dangerous}`).not.toContain(dangerous);
+        // 构建到临时目录再检查产物 __css，避免依赖预构建的 dist/（CI 中 npm test 先于 build-official 运行）。
+        const tmpDir = mkdtempSync(join(tmpdir(), "hooks-css-test-"));
+        try {
+            const { buildExtension } = await import("../../../packages/sdk/bin/build-ext.mjs");
+            await buildExtension({ extDir: resolve("src/extensions/hooks"), outDir: tmpDir });
+            const mjs = readFileSync(join(tmpDir, "ui", "hooks-page.mjs"), "utf8");
+            const css = /__css\s*[:=]\s*(["'`])([\s\S]*?)\1/.exec(mjs)?.[2] ?? "";
+            expect(css, "hooks-page.mjs 构建产物未找到 __css").not.toBe("");
+            for (const dangerous of [".collapse{", ".table{", ".filter{"]) {
+                expect(css, `产物 __css 含冲突工具类 ${dangerous}`).not.toContain(dangerous);
+            }
+        } finally {
+            rmSync(tmpDir, { recursive: true, force: true });
         }
-    });
+    }, 30_000);
 
     it("ServerStart：后台运行开关为禁用且锁定为开", async () => {
         const html = await renderForm("ServerStart", "shell");

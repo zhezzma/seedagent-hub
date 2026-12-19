@@ -129,6 +129,10 @@ describe("installRea（spawn 编排）", () => {
 
     it("Windows 超时触发 taskkill 异步 error 事件时不崩宿主进程并回退直杀", async () => {
         const dir = mkdtempSync(join(tmpdir(), "rea-install-timeout-"));
+        const fakeBinDir = join(dir, "fake-bin");
+        mkdirSync(fakeBinDir, { recursive: true });
+        writeFileSync(join(fakeBinDir, "npm.cmd"), "@echo off\r\n");
+        vi.stubEnv("PATH", fakeBinDir);
         const npmChild = new FakeChild(() => {
             /* 挂起等待超时 */
         }) as FakeChild & { pid?: number };
@@ -161,6 +165,7 @@ describe("installRea（spawn 编排）", () => {
             expect(taskkillCalls[0]!.args).toEqual(["/pid", "4242", "/T", "/F"]);
             expect(npmChild.kill).toHaveBeenCalledWith("SIGKILL");
         } finally {
+            vi.unstubAllEnvs();
             rmSync(dir, { recursive: true, force: true });
         }
     });
