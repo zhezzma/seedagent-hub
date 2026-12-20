@@ -9,6 +9,7 @@
   "pi": {
     "id": "scheduler",
     "name": "定时任务",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><path d='M20 12a8 8 0 1 1-2.3-5.7M17.7 3.3v3h-3M12 7.5V12l3 2'/></svg>",
     "category": "productivity",
     "extensions": [
       "./index.ts"
@@ -31,7 +32,7 @@
           "zh-CN": "定时任务",
           "en-US": "Schedules"
         },
-        "icon": "clock",
+        "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><path d='M7.5 3v3M15.5 3v3M3.5 9.5h15.5M11.5 19.5h-6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h11.5a2 2 0 0 1 2 2v3.5'/><circle cx='17' cy='16.5' r='4' fill='currentColor' fill-opacity='0.14'/><path d='M17 14.8v1.7l1.3.8'/></svg>",
         "order": 30
       },
       {

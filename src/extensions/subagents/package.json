@@ -9,6 +9,7 @@
   "pi": {
     "id": "subagents",
     "name": "子代理",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><rect x='9' y='3' width='6' height='5.5' rx='1.5' fill='currentColor' fill-opacity='0.2'/><rect x='3.5' y='15.5' width='6' height='5.5' rx='1.5'/><rect x='14.5' y='15.5' width='6' height='5.5' rx='1.5'/><path d='M12 8.5V12M6.5 15.5V13.5a1.5 1.5 0 0 1 1.5-1.5h8a1.5 1.5 0 0 1 1.5 1.5v2'/></svg>",
     "category": "coding",
     "tags": [
       "no-subsession"
@@ -53,7 +54,7 @@
           "zh-CN": "子代理",
           "en-US": "Subagents"
         },
-        "icon": "users",
+        "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><path d='M7.5 6.5V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H17'/><rect x='3.5' y='7.5' width='13' height='13' rx='2.5' fill='currentColor' fill-opacity='0.12'/><path d='M7.5 12.8h5M8.5 16.2h3'/></svg>",
         "order": 20,
         "entry": "./ui/agent-subagents.mjs",
         "src": "./ui-src/agent-subagents.ts"

@@ -10,6 +10,7 @@
     "id": "vercel-labs-skills",
     "category": "utilities",
     "name": "Vercel Skills 技能市场",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><polygon points='12,3.5 21,19.5 3,19.5' fill='currentColor' fill-opacity='0.12'/><polygon points='12,19.5 16.5,11.5 7.5,11.5' fill='currentColor' fill-opacity='0.26'/></svg>",
     "extensions": [
       "./index.ts"
     ],

@@ -109,7 +109,7 @@ npm run gen-index
     "id": "my-plugin",
     "name": "我的扩展",
     "category": "productivity",
-    "icon": "puzzle-piece",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><path d='M5.5 6.8h4.2a2.2 2.2 0 1 1 4.4 0h3.4a1.5 1.5 0 0 1 1.5 1.5v3.2a2.2 2.2 0 1 1 0 4.4v3.1a1.5 1.5 0 0 1-1.5 1.5h-12A1.5 1.5 0 0 1 4 19V8.3a1.5 1.5 0 0 1 1.5-1.5Z' fill='currentColor' fill-opacity='0.14'/></svg>",
     "extensions": ["./index.cjs"],
     "skills": ["./skills"],
     "prompts": ["./prompts"],
@@ -122,6 +122,7 @@ npm run gen-index
 常用 `pi` 字段说明：
 - `id`：匹配 `/^[a-z0-9][a-z0-9_-]*$/`，且不得命中宿主保留字（`market`、`ui-manifest`、`install`、`extensions`、`node_modules`、`seed-resources`、`session-media-context`、`coding-tools`、`custom-tools`、`builtin-tools`、`mcp`、`tool-search`）。
 - `category`：8 选 1 闭集（`coding` / `productivity` / `media` / `channels` / `integrations` / `memory` / `security` / `utilities`）。
+- `icon`：两种写法任一——内联 `<svg>…</svg>` 字面量（推荐单引号属性免转义；用 `stroke="currentColor"` 才能跟随主题色；服务端会净化，`<script>` / 事件属性 / 外链一律剥离），或扩展目录内相对路径的 `.svg` 文件（如 `./assets/icon.svg`，不限于 `ui/`）。视图级 `pi.views[].icon` 与 `sessionOrigins[].icon` 同规则；市场列表与会话分类读不到扩展目录，只有内联生效。
 - `extensions`：有代码扩展编译后固定为 `["./index.cjs"]`（纯技能/提示词扩展可省略）。
 - `skills` / `prompts`：仅允许 `./` 扩展内路径或 `<vendor>/<id>/` 路径，严禁 `..` 越界。
 - `views`：声明前端视图，模式仅限 `bundle` / `declarative`（由 `parsePiViews` 统一严格校验）。扩展设置使用 `slot: "extension-settings"`（`mode: "bundle"`，每个扩展最多 1 个），可复用 `@seedagent/sdk/ui` 提供的 `ModelPicker`、`ThinkingLevelPicker` 以及 `src/shared/ui/` 共享设置组件；已彻底移除旧 A2UI `settings-form.ts` 体系。

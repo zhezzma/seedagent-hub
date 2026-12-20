@@ -9,6 +9,7 @@
   "pi": {
     "id": "tasklist",
     "name": "会话工作步骤",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><circle cx='6' cy='6' r='2' fill='currentColor'/><circle cx='6' cy='12' r='2' fill='currentColor' fill-opacity='0.22'/><circle cx='6' cy='18' r='2'/><path d='M6 8v2M6 14v2M11 6h9M11 12h9M11 18h6.5'/></svg>",
     "category": "productivity",
     "tags": [
       "interactive-ui"

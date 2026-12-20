@@ -10,6 +10,7 @@
     "id": "permission-gate",
     "category": "security",
     "name": "权限门禁",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><path d='M12 3l7.5 3v5.5c0 4.6-3.2 8.2-7.5 9.5-4.3-1.3-7.5-4.9-7.5-9.5V6L12 3Z' fill='currentColor' fill-opacity='0.12'/><path d='M12 3.3v17.4M4.8 11h14.4'/><polygon points='12,8.5 14.5,11 12,13.5 9.5,11' fill='currentColor' stroke='none'/></svg>",
     "tags": [
       "interactive-ui"
     ],

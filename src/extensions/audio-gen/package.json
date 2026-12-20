@@ -9,6 +9,7 @@
   "pi": {
     "id": "audio-gen",
     "name": "声音生成",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><path d='M4 10v4M8 6.5v11M12 4v16M16 9.5v6M20 11.5v3'/><path d='M18.5 3l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8L16 5.5l1.8-.7.7-1.8Z' fill='currentColor' stroke='none'/></svg>",
     "category": "media",
     "extensions": [
       "./index.ts"

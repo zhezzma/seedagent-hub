@@ -13,6 +13,7 @@
     "id": "codemode",
     "category": "coding",
     "name": "代码模式",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><path d='M7.5 4.5C5.8 4.5 5 5.5 5 7v2.5c0 1.4-.8 2.5-2 2.5 1.2 0 2 1.1 2 2.5V17c0 1.5.8 2.5 2.5 2.5M16.5 4.5c1.7 0 2.5 1 2.5 2.5v2.5c0 1.4.8 2.5 2 2.5-1.2 0-2 1.1-2 2.5V17c0 1.5-.8 2.5-2.5 2.5'/><polygon points='10.2,9 15.2,12 10.2,15' fill='currentColor' fill-opacity='0.22'/></svg>",
     "extensions": [
       "./index.ts"
     ]

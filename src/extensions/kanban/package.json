@@ -10,6 +10,7 @@
     "id": "kanban",
     "category": "productivity",
     "name": "看板",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><rect x='2.5' y='3.5' width='19' height='17' rx='2.5'/><rect x='5.3' y='6.5' width='3.4' height='11' rx='1' fill='currentColor' stroke='none'/><rect x='10.3' y='6.5' width='3.4' height='7' rx='1' fill='currentColor' fill-opacity='0.65' stroke='none'/><rect x='15.3' y='6.5' width='3.4' height='9.5' rx='1' fill='currentColor' fill-opacity='0.4' stroke='none'/></svg>",
     "extensions": ["./index.ts"],
     "views": [
       {

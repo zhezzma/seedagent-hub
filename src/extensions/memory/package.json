@@ -9,6 +9,7 @@
   "pi": {
     "id": "memory",
     "name": "记忆系统",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><polygon points='12,3.2 20,6.8 12,10.4 4,6.8' fill='currentColor' fill-opacity='0.22'/><path d='M4 10.3 12 13.9 20 10.3M4 13.8 12 17.4 20 13.8M4 17.3 12 20.9 20 17.3'/></svg>",
     "category": "memory",
     "extensions": [
       "./index.ts"

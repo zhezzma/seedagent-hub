@@ -10,6 +10,7 @@
     "id": "hallmark",
     "category": "productivity",
     "name": "Hallmark 设计底线",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><path d='M12 2.8l2.9 2.2 3.6.5.5 3.6 2.2 2.9-2.2 2.9-.5 3.6-3.6.5-2.9 2.2-2.9-2.2-3.6-.5-.5-3.6L2.8 12 5 9.1l.5-3.6 3.6-.5L12 2.8Z' fill='currentColor' fill-opacity='0.12'/><polygon points='12,8 15.6,12 12,16 8.4,12' fill='currentColor' fill-opacity='0.26'/></svg>",
     "extensions": [
       "./index.ts"
     ],

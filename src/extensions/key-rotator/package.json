@@ -10,6 +10,7 @@
     "id": "key-rotator",
     "category": "utilities",
     "name": "Key 轮询",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><path d='M4.8 7.5A8.5 8.5 0 0 1 19.2 7.5M19.2 4.5v3h-3M19.2 16.5A8.5 8.5 0 0 1 4.8 16.5M4.8 19.5v-3h3'/><circle cx='8.8' cy='12' r='2.3'/><path d='M11.1 12h6.2m-2.2 0v2.2m2.2-2.2v2.2'/></svg>",
     "extensions": [
       "./index.ts"
     ],

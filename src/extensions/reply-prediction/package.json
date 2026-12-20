@@ -9,6 +9,7 @@
   "pi": {
     "id": "reply-prediction",
     "name": "回复预测",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><rect x='2.5' y='8.5' width='19' height='9.5' rx='3'/><path d='M6.2 11v4.5M15.8 13.25H19m-1.4-1.6 1.6 1.6-1.6 1.6'/><rect x='8.8' y='12' width='5.2' height='2.5' rx='1.2' fill='currentColor' fill-opacity='0.34' stroke='none'/><path d='M18 3l.6 1.5 1.5.6-1.5.6L18 7.2l-.6-1.5-1.5-.6 1.5-.6L18 3Z' fill='currentColor' stroke='none'/></svg>",
     "category": "productivity",
     "extensions": [
       "./index.ts"

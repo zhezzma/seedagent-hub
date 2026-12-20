@@ -9,6 +9,7 @@
   "pi": {
     "id": "status",
     "name": "状态推送",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><path d='M4.6 17.5a8.5 8.5 0 1 1 14.8 0M12 5v2M13.2 13.3l3.6-3.6M7.5 19.8h9'/><circle cx='12' cy='14.5' r='1.6' fill='currentColor'/></svg>",
     "category": "utilities",
     "extensions": ["./index.ts"],
     "views": [
