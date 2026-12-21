@@ -48,18 +48,60 @@ export function acpTraceSessionsDir(parentSessionId: string): string | null {
     return join(root, parentSessionId);
 }
 
-/** 活跃与终态 ACP 运行态追踪（有界 LRU，供 GET /sessions/:id/traces/:subId 报告真实 status / done，含 error/aborted 终态）。 */
+export interface AcpTraceRuntimeMeta {
+    model?: string;
+    thoughtLevel?: string;
+    mode?: string;
+}
+
+export interface LiveAcpTraceStatus extends AcpTraceRuntimeMeta {
+    status: string;
+    done: boolean;
+    sessionId?: string;
+}
+
+export interface AcpTraceDetailsResult extends AgentTraceDetailsResult {
+    thoughtLevel?: string;
+    mode?: string;
+}
+
+function normalizeMetaValue(value: unknown): string | undefined {
+    if (typeof value !== "string") return undefined;
+    const trimmed = value.trim();
+    return trimmed ? trimmed : undefined;
+}
+
+/** 活跃与终态 ACP 运行态追踪（有界 LRU，供 GET /sessions/:id/traces/:subId 报告真实 status / done 与运行配置，含 error/aborted 终态）。 */
 const MAX_LIVE_STATUS_ENTRIES = 500;
-const liveTraceStatusStore = new Map<string, { status: string; done: boolean }>();
-function liveTraceStatusMap(): Map<string, { status: string; done: boolean }> {
+const liveTraceStatusStore = new Map<string, LiveAcpTraceStatus>();
+function liveTraceStatusMap(): Map<string, LiveAcpTraceStatus> {
     return liveTraceStatusStore;
 }
 
-export function setLiveAcpTraceStatus(subId: string, status: string, done = false): void {
+export function setLiveAcpTraceStatus(
+    subId: string,
+    status: string,
+    done = false,
+    meta?: AcpTraceRuntimeMeta,
+    sessionId?: string,
+): void {
     if (!subId) return;
     const map = liveTraceStatusMap();
+    const prev = map.get(subId);
+    const resolvedSessionId = sessionId !== undefined ? normalizeMetaValue(sessionId) : prev?.sessionId;
+    const model = meta && "model" in meta ? normalizeMetaValue(meta.model) : prev?.model;
+    const thoughtLevel = meta && "thoughtLevel" in meta ? normalizeMetaValue(meta.thoughtLevel) : prev?.thoughtLevel;
+    const mode = meta && "mode" in meta ? normalizeMetaValue(meta.mode) : prev?.mode;
+    const entry: LiveAcpTraceStatus = {
+        status,
+        done,
+        ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+        ...(model ? { model } : {}),
+        ...(thoughtLevel ? { thoughtLevel } : {}),
+        ...(mode ? { mode } : {}),
+    };
     map.delete(subId);
-    map.set(subId, { status, done });
+    map.set(subId, entry);
     while (map.size > MAX_LIVE_STATUS_ENTRIES) {
         const oldest = map.keys().next().value;
         if (oldest === undefined) break;
@@ -67,7 +109,7 @@ export function setLiveAcpTraceStatus(subId: string, status: string, done = fals
     }
 }
 
-export function getLiveAcpTraceStatus(subId: string): { status: string; done: boolean } | undefined {
+export function getLiveAcpTraceStatus(subId: string): LiveAcpTraceStatus | undefined {
     const map = liveTraceStatusMap();
     const hit = map.get(subId);
     if (!hit) return undefined;
@@ -97,11 +139,11 @@ export type AcpTraceBlock =
 
 /** 运行状态快照（镜像实时进度字段）；setStatus 接收它的 Partial 作为补丁。 */
 export interface AcpTraceStatus {
-    status: AgentTraceStatus; model?: string; streamingText?: string; currentTool?: string; currentToolArgs?: Record<string, unknown>;
+    status: AgentTraceStatus; model?: string; thoughtLevel?: string; mode?: string; streamingText?: string; currentTool?: string; currentToolArgs?: Record<string, unknown>;
     errorMessage?: string; stopReason?: string; exitCode?: number; endedAt?: number;
 }
 
-export interface TraceWriterParams { ownerKey: string; subId: string; agent: string; task: string; model?: string }
+export interface TraceWriterParams { ownerKey: string; subId: string; agent: string; task: string; model?: string; thoughtLevel?: string; mode?: string }
 
 export interface TraceWriter {
     readonly startedAt: number;
@@ -152,7 +194,12 @@ export function createTraceWriter(params: TraceWriterParams): TraceWriter {
     let writtenBytes = 0;
     let sidecarTarget: string | null = null;
     let cleanedOldSidecars = false;
-    const state: StatusState = { status: "initializing" };
+    const state: StatusState = {
+        status: "initializing",
+        ...(params.model !== undefined ? { model: params.model } : {}),
+        ...(params.thoughtLevel !== undefined ? { thoughtLevel: params.thoughtLevel } : {}),
+        ...(params.mode !== undefined ? { mode: params.mode } : {}),
+    };
     let lastActivityAt = startedAt;
     let endedAt: number | undefined;
 
@@ -184,7 +231,7 @@ export function createTraceWriter(params: TraceWriterParams): TraceWriter {
             content: blocks.map(toAssistantContent),
             api: "acp",
             provider: "acp-agents",
-            model: state.model ?? params.model ?? params.agent,
+            model: state.model ?? params.agent,
             usage: zeroUsage(),
             // ACP 不暴露逐消息的 stop 原因：按当前运行态区分 error / aborted / stop
             stopReason: state.status === "error" ? "error" : state.status === "aborted" ? "aborted" : "stop",
@@ -210,6 +257,8 @@ export function createTraceWriter(params: TraceWriterParams): TraceWriter {
         // 可选字段按「键出现即覆盖」：显式 undefined = 清空（如切回 thinking 时清 currentTool），
         // 未出现的键保持不动——调用方传的是当前状态的快照，而不是全量替换
         if ("model" in patch) state.model = patch.model;
+        if ("thoughtLevel" in patch) state.thoughtLevel = patch.thoughtLevel;
+        if ("mode" in patch) state.mode = patch.mode;
         if ("streamingText" in patch) state.streamingText = patch.streamingText;
         if ("currentTool" in patch) state.currentTool = patch.currentTool;
         if ("currentToolArgs" in patch) state.currentToolArgs = patch.currentToolArgs;
@@ -248,14 +297,18 @@ export function createTraceWriter(params: TraceWriterParams): TraceWriter {
         }
     }
 
-    /** 单条结果（AgentTraceDetailsResult 形状；可选字段未设置时不落键，JSON 面等价于 undefined）。 */
-    function result(): AgentTraceDetailsResult {
-        const model = state.model ?? params.model;
+    /** 单条结果（AcpTraceDetailsResult 形状；可选字段未设置时不落键，JSON 面等价于 undefined）。 */
+    function result(): AcpTraceDetailsResult {
+        const model = state.model;
+        const thoughtLevel = state.thoughtLevel;
+        const mode = state.mode;
         return {
             // ACP 不采集 token usage 且轨迹走侧车/推送，省略可选的 messages / usage
             agent: params.agent,
             exitCode: state.exitCode ?? (state.status === "error" ? 1 : 0),
             ...(model !== undefined ? { model } : {}),
+            ...(thoughtLevel !== undefined ? { thoughtLevel } : {}),
+            ...(mode !== undefined ? { mode } : {}),
             ...(state.stopReason !== undefined ? { stopReason: state.stopReason } : {}),
             ...(state.errorMessage !== undefined ? { errorMessage: state.errorMessage } : {}),
             status: state.status,

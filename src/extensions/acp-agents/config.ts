@@ -42,7 +42,7 @@ export interface AcpAgentConfig {
     model?: string;
     /** 新开会话的默认思考深度 id 或显示名（如 low / medium / high / xhigh）；留空沿用 agent 自身默认。 */
     thoughtLevel?: string;
-    /** 新开会话的默认模式 id 或显示名（如 default / auto / plan）；留空沿用 agent 自身默认。 */
+    /** 新开会话的默认模式 id 或显示名（如 default / accept-edits / plan，具体以 acp_status 探测结果为准）；留空沿用 agent 自身默认。 */
     mode?: string;
 }
 

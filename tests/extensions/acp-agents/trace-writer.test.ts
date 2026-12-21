@@ -148,15 +148,28 @@ describe("details() 形状", () => {
         expect(after.status).toBe("tool_running");
     });
 
-    it("model 参数透传进结果；缺省则无 model 键；setStatus({ model }) 可中途/收尾更新", () => {
-        const withModel = createTraceWriter({ ...baseParams(), model: "opus" });
+    it("model / thoughtLevel / mode 参数透传进结果；缺省则不落键；setStatus 可中途/收尾更新", () => {
+        const withModel = createTraceWriter({ ...baseParams(), model: "opus", thoughtLevel: "high", mode: "plan" });
         expect(first(withModel).model).toBe("opus");
+        expect(first(withModel).thoughtLevel).toBe("high");
+        expect(first(withModel).mode).toBe("plan");
         const withoutModel = createTraceWriter(baseParams());
-        expect("model" in (withoutModel.details().results[0] as unknown as Record<string, unknown>)).toBe(false);
-        withoutModel.setStatus({ status: "completed", model: "gemini-4" });
+        const empty = withoutModel.details().results[0] as unknown as Record<string, unknown>;
+        expect("model" in empty).toBe(false);
+        expect("thoughtLevel" in empty).toBe(false);
+        expect("mode" in empty).toBe(false);
+        withoutModel.setStatus({ status: "completed", model: "gemini-4", thoughtLevel: "medium", mode: "accept-edits" });
         expect(first(withoutModel).model).toBe("gemini-4");
+        expect(first(withoutModel).thoughtLevel).toBe("medium");
+        expect(first(withoutModel).mode).toBe("accept-edits");
         withoutModel.appendAssistant([{ type: "text", text: "ok" }]);
         expect((withoutModel.entries()[0].message as AssistantMessage).model).toBe("gemini-4");
+
+        // 显式传 undefined 应能清空 via params 传入的默认值
+        withModel.setStatus({ thoughtLevel: undefined, mode: undefined });
+        expect("thoughtLevel" in (withModel.details().results[0] as unknown as Record<string, unknown>)).toBe(false);
+        expect("mode" in (withModel.details().results[0] as unknown as Record<string, unknown>)).toBe(false);
+        expect(first(withModel).model).toBe("opus");
     });
 
     it("exitCode：已有显式值用之（含 0）；否则 error → 1，其它状态 → 0", () => {
@@ -620,10 +633,37 @@ describe("非法 id 不落盘", () => {
 });
 
 describe("liveTraceStatusMap 有界 LRU 终态保留", () => {
-    it("done=true 时保留 error / aborted / completed 真实终态且容量有界（<=500）", () => {
+    it("done=true 时保留 error / aborted / completed 真实终态、运行配置继承与容量有界（<=500）", () => {
         setLiveAcpTraceStatus("sub-err", "thinking", false);
         setLiveAcpTraceStatus("sub-err", "error", true);
         expect(getLiveAcpTraceStatus("sub-err")).toEqual({ status: "error", done: true });
+
+        setLiveAcpTraceStatus("sub-meta", "thinking", false, { model: " gemini-4-neon ", thoughtLevel: "high", mode: "accept-edits" }, OWNER);
+        expect(getLiveAcpTraceStatus("sub-meta")).toEqual({
+            status: "thinking",
+            done: false,
+            sessionId: OWNER,
+            model: "gemini-4-neon",
+            thoughtLevel: "high",
+            mode: "accept-edits",
+        });
+        setLiveAcpTraceStatus("sub-meta", "completed", true);
+        expect(getLiveAcpTraceStatus("sub-meta")).toEqual({
+            status: "completed",
+            done: true,
+            sessionId: OWNER,
+            model: "gemini-4-neon",
+            thoughtLevel: "high",
+            mode: "accept-edits",
+        });
+        setLiveAcpTraceStatus("sub-meta", "completed", true, { model: "gemini-4-hydrogen", thoughtLevel: undefined, mode: "plan" });
+        expect(getLiveAcpTraceStatus("sub-meta")).toEqual({
+            status: "completed",
+            done: true,
+            sessionId: OWNER,
+            model: "gemini-4-hydrogen",
+            mode: "plan",
+        });
 
         setLiveAcpTraceStatus("sub-abort", "aborted", true);
         expect(getLiveAcpTraceStatus("sub-abort")).toEqual({ status: "aborted", done: true });

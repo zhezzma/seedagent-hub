@@ -9,6 +9,7 @@ import {
     EyeIcon,
 } from "@heroicons/vue/24/outline";
 import {
+    defineVueExtensionView,
     extractAgentTraceResults,
     extractTraceTarget,
     extractTraceTask,
@@ -25,6 +26,14 @@ import {
     type AgentRowLike,
     type TraceDrawerTab,
 } from "@seedagent/sdk/ui";
+import AcpTraceHeader from "./AcpTraceHeader.vue";
+
+type AcpRowLike = AgentRowLike & {
+    thoughtLevel?: string;
+    mode?: string;
+};
+
+const traceHeaderModule = defineVueExtensionView<{ tab: TraceDrawerTab }>(AcpTraceHeader);
 
 const props = defineProps<{
     toolName: string;
@@ -137,19 +146,34 @@ function openRowTrace(row?: AgentRowLike) {
     if (!key) return;
     const valid = sortedRows.value.filter((r) => typeof r.subagentSessionId === "string" && r.subagentSessionId.trim());
     if (!valid.length) return;
-    const tabs: TraceDrawerTab[] = valid.map((r) => ({
-        id: r.subagentSessionId!,
-        label: r.agent || r.subagentSessionId!,
-        subtitle: r.task,
-        status: r.status,
-        agentName: r.agent,
-        turns: typeof r.usage?.turns === "number" ? r.usage.turns : undefined,
-        meta: { sessionKey: key, subId: r.subagentSessionId! },
-    }));
+    const tabs: TraceDrawerTab[] = valid.map((r) => {
+        const acpRow = r as AcpRowLike;
+        const subId = r.subagentSessionId!.trim();
+        const model = typeof acpRow.model === "string" && acpRow.model.trim() ? acpRow.model.trim() : undefined;
+        const thoughtLevel = typeof acpRow.thoughtLevel === "string" && acpRow.thoughtLevel.trim() ? acpRow.thoughtLevel.trim() : undefined;
+        const mode = typeof acpRow.mode === "string" && acpRow.mode.trim() ? acpRow.mode.trim() : undefined;
+        return {
+            id: subId,
+            label: r.agent || subId,
+            subtitle: r.task,
+            status: r.status,
+            agentName: r.agent,
+            turns: typeof r.usage?.turns === "number" ? r.usage.turns : undefined,
+            meta: {
+                sessionKey: key,
+                subId,
+                ...(model ? { model } : {}),
+                ...(thoughtLevel ? { thoughtLevel } : {}),
+                ...(mode ? { mode } : {}),
+            },
+        };
+    });
+    const activeTabId = row?.subagentSessionId?.trim() || tabs[0].id;
     ctx.ui.openTraceDrawer({
         title: tr("ACP 代理执行轨迹", "ACP Agent Trace"),
         tabs,
-        activeTabId: row?.subagentSessionId || tabs[0].id,
+        activeTabId,
+        headerView: traceHeaderModule,
         fetchEntries: async (tabId, offset) => {
             const res = await ctx.api.ext<{ entries?: unknown[]; total?: number; status?: string; done?: boolean }>(
                 `/sessions/${encodeURIComponent(key)}/traces/${encodeURIComponent(tabId)}?offset=${offset}`,
@@ -180,7 +204,7 @@ function openRowTrace(row?: AgentRowLike) {
                     baseOffset: typeof p?.baseOffset === "number" ? p.baseOffset : undefined,
                     total: typeof p?.total === "number" ? p.total : undefined,
                     status: typeof p?.status === "string" ? p.status : undefined,
-                    done: Boolean(p?.done),
+                    done: typeof p?.done === "boolean" ? p.done : undefined,
                 });
             }),
     });

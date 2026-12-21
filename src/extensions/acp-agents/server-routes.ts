@@ -179,7 +179,24 @@ export function createAcpAgentsRoutes(deps: AcpServerRoutesDeps = {}): Hono {
             const sessionId = c.req.param("sessionId")!;
             const subId = c.req.param("subId")!;
             const dir = acpTraceSessionsDir(sessionId);
-            if (!dir || !existsSync(dir)) return fail(c, "No ACP traces for this session", 404);
+            if (!dir) return fail(c, "No ACP traces for this session", 404);
+            const metaOnly = c.req.query("metaOnly") === "1";
+            const rawLive = getLiveAcpTraceStatus(subId);
+            const live = rawLive && (!rawLive.sessionId || rawLive.sessionId === sessionId) ? rawLive : undefined;
+            const runtimeMeta = {
+                ...(live?.model ? { model: live.model } : {}),
+                ...(live?.thoughtLevel ? { thoughtLevel: live.thoughtLevel } : {}),
+                ...(live?.mode ? { mode: live.mode } : {}),
+            };
+            if (metaOnly && live?.sessionId === sessionId) {
+                return reply(c, {
+                    subagentSessionId: subId,
+                    status: live.status,
+                    done: live.done,
+                    ...runtimeMeta,
+                });
+            }
+            if (!existsSync(dir)) return fail(c, "No ACP traces for this session", 404);
 
             const findTraceFile = (): string | undefined => {
                 let names: string[];
@@ -199,7 +216,16 @@ export function createAcpAgentsRoutes(deps: AcpServerRoutesDeps = {}): Hono {
             const tracePath = findTraceFile();
             if (!tracePath) return fail(c, "ACP trace not found", 404);
 
-            const offset = Math.max(0, parseInt(c.req.query("offset") || "0", 10) || 0);
+            if (metaOnly && live) {
+                return reply(c, {
+                    subagentSessionId: subId,
+                    status: live.status,
+                    done: live.done,
+                    ...runtimeMeta,
+                });
+            }
+
+            const offset = metaOnly ? 0 : Math.max(0, parseInt(c.req.query("offset") || "0", 10) || 0);
             const entries: unknown[] = [];
             let total = 0;
             let lastAssistantStopReason: string | undefined;
@@ -221,6 +247,7 @@ export function createAcpAgentsRoutes(deps: AcpServerRoutesDeps = {}): Hono {
                         if (msg?.role === "assistant" && typeof msg.stopReason === "string") {
                             lastAssistantStopReason = msg.stopReason;
                         }
+                        if (metaOnly) continue;
                         if (total++ < offset) continue;
                         entries.push(parsed);
                     }
@@ -229,13 +256,19 @@ export function createAcpAgentsRoutes(deps: AcpServerRoutesDeps = {}): Hono {
                 if ((err as NodeJS.ErrnoException).code === "ENOENT") return fail(c, "ACP trace not found", 404);
                 throw err;
             }
-            const live = getLiveAcpTraceStatus(subId);
             const fallbackStatus =
                 lastAssistantStopReason === "error"
                     ? "error"
                     : lastAssistantStopReason === "aborted"
                       ? "aborted"
                       : "completed";
+            if (metaOnly) {
+                return reply(c, {
+                    subagentSessionId: subId,
+                    status: fallbackStatus,
+                    done: true,
+                });
+            }
             return reply(c, {
                 sessionId,
                 subagentSessionId: subId,
@@ -244,6 +277,7 @@ export function createAcpAgentsRoutes(deps: AcpServerRoutesDeps = {}): Hono {
                 entries,
                 status: live?.status ?? fallbackStatus,
                 done: live ? live.done : true,
+                ...runtimeMeta,
             });
         } catch (err: unknown) {
             return fail(c, err instanceof Error ? err.message : String(err), 500);

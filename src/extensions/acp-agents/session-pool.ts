@@ -79,6 +79,7 @@ export type AcpPromptEvent =
     /** 池子自己的提示（卡住、即将重启等），显示层当状态行用。 */
     | { kind: "notice"; text: string }
     | { kind: "mode"; modeId: string }
+    | { kind: "options"; model?: string; thoughtLevel?: string; mode?: string }
     | { kind: "usage"; used: number; size: number | null }
     | { kind: "plan"; entries: unknown[]; /** true 表示来自 plan_removed（与空 entries 区分）。 */ removed?: boolean }
     /** agent 的提示（notice 更新）：info / warning / error。 */
@@ -1529,6 +1530,14 @@ export class AcpSessionPool {
             }
         };
         target.activeEvents = emit;
+        if (target.options.currentModel || target.options.currentThoughtLevel || target.options.currentModeId) {
+            emit({
+                kind: "options",
+                model: target.options.currentModel,
+                thoughtLevel: target.options.currentThoughtLevel,
+                mode: target.options.currentModeId,
+            });
+        }
         // 图片过滤：agent 没声明输入能力就别发（发过去会被拒）。被丢的图片在 note 里说明
         const droppedImages = input.images?.length && !slot.connection.promptCapabilities.image ? input.images.length : 0;
         const images: NonNullable<PromptInput["images"]> = droppedImages ? [] : (input.images ?? []);
@@ -1838,6 +1847,12 @@ export class AcpSessionPool {
                                 // 选项清单中途变化（模型上新 / 改名）：重读列表与当前值——之后的 model / thoughtLevel 参数按新表校验
                                 target.options = mergeSessionOptions(target.options, update.configOptions);
                                 this.notifyOptions(alias, target.options);
+                                emit({
+                                    kind: "options",
+                                    model: target.options.currentModel,
+                                    thoughtLevel: target.options.currentThoughtLevel,
+                                    mode: target.options.currentModeId,
+                                });
                                 break;
                             }
                             case "plan":

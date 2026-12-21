@@ -1014,6 +1014,113 @@ describe("acp-agents 扩展装载（真实 extension-loader）", () => {
         expect(toolResults.find((r) => r.toolCallId === "t-fail")).toMatchObject({ isError: true });
     }, 20000);
 
+    it("轨迹运行配置：model / thoughtLevel / mode 分字段写入 details.results[0] 并随 ext.acp_trace 实时推送", async () => {
+        vi.resetModules();
+        const { AcpSessionPool } = await import("@/extensions/acp-agents/session-pool.js");
+        const promptSpy = vi.spyOn(AcpSessionPool.prototype, "prompt").mockImplementationOnce(async (_alias, input) => {
+            input.onEvent?.({ kind: "options", model: "gemini-4-neon", thoughtLevel: "high", mode: "accept-edits" });
+            input.onEvent?.({ kind: "assistant_message", messageId: "m1", blocks: [{ type: "text", text: "done" }] });
+            return {
+                text: "done",
+                stopReason: "end_turn",
+                cancelled: false,
+                sessionId: "s-meta",
+                turn: 1,
+                cwd: here,
+                options: {
+                    models: [],
+                    currentModel: "gemini-4-neon",
+                    thoughtLevels: [],
+                    currentThoughtLevel: "high",
+                    modes: [],
+                    currentModeId: "accept-edits",
+                },
+            };
+        });
+        try {
+            const emitted: Array<{ event: string; payload: Record<string, unknown> }> = [];
+            const { extension } = await loadModule(configWith({ stub: {} }), {
+                onEmit: (_sid, event, payload) => {
+                    emitted.push({ event, payload: payload as Record<string, unknown> });
+                },
+            });
+            const { api, details } = apiRecordingDetails("conv-meta");
+            const tool = extension.tools!.find((item) => item.name === "acp_stub") as ToolRegistration;
+            const raw = await tool.execute({ prompt: "run" }, api, { abortSignal: new AbortController().signal } as never);
+            expect(raw.isError).toBe(false);
+            const last = details.at(-1) as { results: Array<Record<string, unknown>> };
+            expect(last.results[0]).toMatchObject({
+                model: "gemini-4-neon",
+                thoughtLevel: "high",
+                mode: "accept-edits",
+            });
+            expect(emitted.some((e) => e.payload.model === "gemini-4-neon" && e.payload.thoughtLevel === "high" && e.payload.mode === "accept-edits")).toBe(true);
+            expect(emitted.at(-1)?.payload).toMatchObject({
+                done: true,
+                status: "completed",
+                model: "gemini-4-neon",
+                thoughtLevel: "high",
+                mode: "accept-edits",
+            });
+
+            // 2. 运行中清空 thoughtLevel（切换到无思考档模型）：details 移除 thoughtLevel，ext.acp_trace 推送 thoughtLevel: null
+            promptSpy.mockImplementationOnce(async (_alias, input) => {
+                input.onEvent?.({ kind: "options", model: "gemini-4-neon", thoughtLevel: "high", mode: "accept-edits" });
+                input.onEvent?.({ kind: "options", model: "gemini-flash", thoughtLevel: undefined, mode: "default" });
+                input.onEvent?.({ kind: "assistant_message", messageId: "m2", blocks: [{ type: "text", text: "switched" }] });
+                return {
+                    text: "switched",
+                    stopReason: "end_turn",
+                    cancelled: false,
+                    sessionId: "s-clear",
+                    turn: 1,
+                    cwd: here,
+                    options: {
+                        models: [],
+                        currentModel: "gemini-flash",
+                        thoughtLevels: [],
+                        modes: [],
+                        currentModeId: "default",
+                    },
+                };
+            });
+            emitted.length = 0;
+            const clearApi = apiRecordingDetails("conv-clear");
+            const clearRes = await tool.execute({ prompt: "switch" }, clearApi.api, { abortSignal: new AbortController().signal } as never);
+            expect(clearRes.isError).toBe(false);
+            const clearLast = clearApi.details.at(-1) as { results: Array<Record<string, unknown>> };
+            expect(clearLast.results[0].model).toBe("gemini-flash");
+            expect(clearLast.results[0].mode).toBe("default");
+            expect("thoughtLevel" in clearLast.results[0]).toBe(false);
+            expect(emitted.some((e) => e.payload.model === "gemini-flash" && e.payload.thoughtLevel === null && e.payload.mode === "default")).toBe(true);
+            expect(emitted.at(-1)?.payload).toMatchObject({
+                done: true,
+                status: "completed",
+                model: "gemini-flash",
+                thoughtLevel: null,
+                mode: "default",
+            });
+
+            // 3. 异常路径：报错时保留此前已观测到的 model / thoughtLevel / mode
+            promptSpy.mockImplementationOnce(async (_alias, input) => {
+                input.onEvent?.({ kind: "options", model: "gemini-4-carbon", thoughtLevel: "medium", mode: "plan" });
+                throw new Error("boom");
+            });
+            const errApi = apiRecordingDetails("conv-err-meta");
+            const errRes = await tool.execute({ prompt: "fail" }, errApi.api, { abortSignal: new AbortController().signal } as never);
+            expect(errRes.isError).toBe(true);
+            const errLast = errApi.details.at(-1) as { results: Array<Record<string, unknown>> };
+            expect(errLast.results[0]).toMatchObject({
+                status: "error",
+                model: "gemini-4-carbon",
+                thoughtLevel: "medium",
+                mode: "plan",
+            });
+        } finally {
+            promptSpy.mockRestore();
+        }
+    }, 20000);
+
     it("别名组：failover 组前一个成员连不上时换下一个（输出里有换人提示），race 组取首个成功者", async () => {
         const missing = join(pathDir, "no-such-agent");
         const extension = await loadViaLoader({

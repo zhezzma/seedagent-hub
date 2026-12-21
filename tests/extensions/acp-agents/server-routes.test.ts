@@ -283,5 +283,70 @@ describe("acp-agents HTTP 端点", () => {
         const abortRes = await app.request(`/sessions/${sessionId}/traces/sub-aborted`);
         expect(abortRes.status).toBe(200);
         expect((await json(abortRes)).payload).toMatchObject({ status: "aborted", done: true, total: 1 });
+
+        writeFileSync(
+            join(traceDir, "1000_sub-meta.jsonl"),
+            `${JSON.stringify({ kind: "entry", type: "message", message: { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" } })}\n`,
+        );
+        setLiveAcpTraceStatus("sub-meta", "completed", true, {
+            model: "gemini-4-neon",
+            thoughtLevel: "high",
+            mode: "accept-edits",
+        });
+
+        const metaRes = await app.request(`/sessions/${sessionId}/traces/sub-meta?metaOnly=1`);
+        expect(metaRes.status).toBe(200);
+        expect((await json(metaRes)).payload).toEqual({
+            subagentSessionId: "sub-meta",
+            status: "completed",
+            done: true,
+            model: "gemini-4-neon",
+            thoughtLevel: "high",
+            mode: "accept-edits",
+        });
+
+        const fullMetaRes = await app.request(`/sessions/${sessionId}/traces/sub-meta`);
+        expect(fullMetaRes.status).toBe(200);
+        expect((await json(fullMetaRes)).payload).toMatchObject({
+            status: "completed",
+            done: true,
+            total: 1,
+            model: "gemini-4-neon",
+            thoughtLevel: "high",
+            mode: "accept-edits",
+        });
+
+        // 归属校验与路径安全：带 sessionId 的 live 不得跨会话泄露，非法 sessionId 一律 404
+        setLiveAcpTraceStatus("sub-scoped", "thinking", false, { model: "secret-model" }, "owner-a");
+        const scopedOk = await app.request(`/sessions/owner-a/traces/sub-scoped?metaOnly=1`);
+        expect(scopedOk.status).toBe(200);
+        expect((await json(scopedOk)).payload).toEqual({
+            subagentSessionId: "sub-scoped",
+            status: "thinking",
+            done: false,
+            model: "secret-model",
+        });
+        const scopedCross = await app.request(`/sessions/owner-b/traces/sub-scoped?metaOnly=1`);
+        expect(scopedCross.status).toBe(404);
+        const scopedBadPath = await app.request(`/sessions/${encodeURIComponent("../escape")}/traces/sub-scoped?metaOnly=1`);
+        expect(scopedBadPath.status).toBe(404);
+
+        // live 缺失/被逐出时：?metaOnly=1 不返回 entries；文件也不存在时返回 404
+        writeFileSync(
+            join(traceDir, "1000_sub-evicted.jsonl"),
+            `${JSON.stringify({ kind: "entry", type: "message", message: { role: "assistant", content: [{ type: "text", text: "huge" }], stopReason: "error" } })}\n`,
+        );
+        const evictedMetaRes = await app.request(`/sessions/${sessionId}/traces/sub-evicted?metaOnly=1`);
+        expect(evictedMetaRes.status).toBe(200);
+        const evictedPayload = (await json(evictedMetaRes)).payload;
+        expect(evictedPayload).toEqual({
+            subagentSessionId: "sub-evicted",
+            status: "error",
+            done: true,
+        });
+        expect("entries" in evictedPayload).toBe(false);
+
+        const missingMetaRes = await app.request(`/sessions/${sessionId}/traces/sub-does-not-exist?metaOnly=1`);
+        expect(missingMetaRes.status).toBe(404);
     });
 });

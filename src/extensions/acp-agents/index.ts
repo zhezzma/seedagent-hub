@@ -62,6 +62,7 @@ import {
     safeSubId,
     setLiveAcpTraceStatus,
     sweepOrphanAcpTraceDirs,
+    type AcpTraceRuntimeMeta,
     type TraceWriter,
 } from "./trace-writer.js";
 
@@ -149,7 +150,7 @@ const PromptParamsSchema = Type.Object({
     addDirs: Type.Optional(Type.Array(Type.String(), { description: "附加的工作区目录（绝对路径）：允许 agent 读写 cwd 之外的这些目录。只对新开的会话生效。" })),
     model: Type.Optional(Type.String({ description: "本轮使用的模型 id 或显示名（仅当用户明确要求临时换模型时传入；省略则自动沿用用户配置的默认模型或 agent 当前模型；可用值先查 acp_status）。" })),
     thoughtLevel: Type.Optional(Type.String({ description: "本轮使用的思考深度 id 或显示名（如 low / medium / high / xhigh；仅当用户明确要求临时覆盖时传入；省略则沿用配置默认或 agent 当前档位；可用值先查 acp_status）。" })),
-    mode: Type.Optional(Type.String({ description: "本轮使用的模式 id 或显示名（如 default / accept-edits / auto / plan；仅当用户明确要求临时切换时传入；省略则沿用配置默认或 agent 当前模式；可用值先查 acp_status）。" })),
+    mode: Type.Optional(Type.String({ description: "本轮使用的模式 id 或显示名（如 default / accept-edits / plan，具体以各 agent 实际报告为准，勿猜测；仅当用户明确要求临时切换时传入；省略则沿用配置默认或 agent 当前模式；可用值先查 acp_status）。" })),
 });
 type PromptParams = { prompt: string; cwd?: string; sessionId?: string; images?: string[]; addDirs?: string[]; model?: string; thoughtLevel?: string; mode?: string };
 
@@ -384,6 +385,10 @@ class TraceRun {
 
     private readonly subId: string;
     private finalized = false;
+    private activeModel?: string;
+    private activeThoughtLevel?: string;
+    private activeMode?: string;
+    private runtimeTouched = false;
 
     constructor(
         private readonly ownerKey: string,
@@ -396,7 +401,7 @@ class TraceRun {
     ) {
         this.subId = `acp-${safeSubId(alias)}-${Date.now()}-${randomUUID().slice(0, 8)}`;
         this.writer = createTraceWriter({ ownerKey, subId: this.subId, agent: displayName, task });
-        setLiveAcpTraceStatus(this.subId, "initializing", false);
+        setLiveAcpTraceStatus(this.subId, "initializing", false, undefined, this.ownerKey);
         this.writer.appendUser(task);
         // 启动即写侧车与初始 details：短任务 / 抽屉首开不会 404，fanout / race 卡片立即呈现全部成员
         this.writer.writeSidecar();
@@ -415,25 +420,105 @@ class TraceRun {
         return this.writer.details();
     }
 
+    private runtimeMetaSnapshot(): AcpTraceRuntimeMeta {
+        return {
+            model: this.activeModel,
+            thoughtLevel: this.activeThoughtLevel,
+            mode: this.activeMode,
+        };
+    }
+
+    private runtimeMetaEventFields(forceIncludeCleared = false): Record<string, string | null> {
+        if (forceIncludeCleared && this.runtimeTouched) {
+            return {
+                model: this.activeModel ?? null,
+                thoughtLevel: this.activeThoughtLevel ?? null,
+                mode: this.activeMode ?? null,
+            };
+        }
+        return {
+            ...(this.activeModel ? { model: this.activeModel } : {}),
+            ...(this.activeThoughtLevel ? { thoughtLevel: this.activeThoughtLevel } : {}),
+            ...(this.activeMode ? { mode: this.activeMode } : {}),
+        };
+    }
+
+    private updateRuntimeOptions(patch: AcpTraceRuntimeMeta, publish = true): void {
+        const normalize = (value: unknown): string | undefined => {
+            if (typeof value !== "string") return undefined;
+            const trimmed = value.trim();
+            return trimmed ? trimmed : undefined;
+        };
+        let changed = false;
+        const eventDelta: Record<string, string | null> = {};
+        if ("model" in patch) {
+            const nextModel = normalize(patch.model);
+            if (nextModel !== this.activeModel) {
+                this.activeModel = nextModel;
+                eventDelta.model = nextModel ?? null;
+                changed = true;
+            }
+        }
+        if ("thoughtLevel" in patch) {
+            const nextThought = normalize(patch.thoughtLevel);
+            if (nextThought !== this.activeThoughtLevel) {
+                this.activeThoughtLevel = nextThought;
+                eventDelta.thoughtLevel = nextThought ?? null;
+                changed = true;
+            }
+        }
+        if ("mode" in patch) {
+            const nextMode = normalize(patch.mode);
+            if (nextMode !== this.activeMode) {
+                this.activeMode = nextMode;
+                eventDelta.mode = nextMode ?? null;
+                changed = true;
+            }
+        }
+        if (!changed) return;
+        this.runtimeTouched = true;
+        const snapshot = this.runtimeMetaSnapshot();
+        this.writer.setStatus(snapshot);
+        if (!publish || this.finalized) return;
+        const currentStatus = this.writer.details().results[0]?.status;
+        if (currentStatus) {
+            setLiveAcpTraceStatus(this.subId, currentStatus, false, snapshot, this.ownerKey);
+        }
+        try {
+            getAcpContext().events.emit(this.ownerKey, ACP_TRACE_EVENT, {
+                subId: this.subId,
+                ...(currentStatus ? { status: currentStatus } : {}),
+                ...eventDelta,
+            });
+        } catch (error) {
+            getAcpContext().log.info(`[acp-agents] 轨迹推送失败（忽略）：${error instanceof Error ? error.message : String(error)}`);
+        }
+        void this.refresh(true);
+    }
+
     private push(overrideMeta?: { status?: string; done?: boolean }) {
         const currentStatus = overrideMeta?.status ?? this.writer.details().results[0]?.status;
+        const snapshot = this.runtimeMetaSnapshot();
         if (currentStatus) {
-            setLiveAcpTraceStatus(this.subId, currentStatus, Boolean(overrideMeta?.done));
+            setLiveAcpTraceStatus(this.subId, currentStatus, Boolean(overrideMeta?.done), snapshot, this.ownerKey);
         }
         const payload = this.writer.flush();
         if (!payload && !overrideMeta?.done) return;
         if (payload) this.sidecarDirty = true;
+        const eventMeta = this.runtimeMetaEventFields(Boolean(overrideMeta?.done));
         try {
             const eventData = payload
                 ? {
                     ...payload,
                     ...(currentStatus ? { status: currentStatus } : {}),
                     ...(overrideMeta?.done ? { done: true } : {}),
+                    ...eventMeta,
                 }
                 : {
                     subId: this.subId,
                     ...(currentStatus ? { status: currentStatus } : {}),
                     ...(overrideMeta?.done ? { done: true } : {}),
+                    ...eventMeta,
                 };
             getAcpContext().events.emit(this.ownerKey, ACP_TRACE_EVENT, eventData);
         } catch (error) {
@@ -604,7 +689,12 @@ class TraceRun {
                 this.push();
                 break;
             }
+            case "options":
+                this.updateRuntimeOptions({ model: event.model, thoughtLevel: event.thoughtLevel, mode: event.mode });
+                break;
             case "mode":
+                this.updateRuntimeOptions({ mode: event.modeId });
+                break;
             case "usage":
                 break;
             default:
@@ -620,12 +710,12 @@ class TraceRun {
         }
         if (!this.finalized) {
             this.finalized = true;
-            setLiveAcpTraceStatus(this.subId, "error", true);
+            setLiveAcpTraceStatus(this.subId, "error", true, this.runtimeMetaSnapshot(), this.ownerKey);
         }
     }
 
     /** 收尾：刷出缓冲中的终端输出、给残留的未结束工具调用补写终态 toolResult、写终态，最后一次 details + 侧车落盘。 */
-    async finish(outcome: { text: string; cancelled: boolean; stopReason?: string; error?: string; model?: string; note?: string }): Promise<AgentTraceDetails> {
+    async finish(outcome: { text: string; cancelled: boolean; stopReason?: string; error?: string; model?: string; thoughtLevel?: string; mode?: string; note?: string }): Promise<AgentTraceDetails> {
         if (this.finalized) return this.writer.details();
         this.finalized = true;
         if (this.sidecarTimer) {
@@ -633,6 +723,12 @@ class TraceRun {
             this.sidecarTimer = undefined;
         }
         try {
+            const optPatch: AcpTraceRuntimeMeta = {};
+            if ("model" in outcome) optPatch.model = outcome.model;
+            if ("thoughtLevel" in outcome) optPatch.thoughtLevel = outcome.thoughtLevel;
+            if ("mode" in outcome) optPatch.mode = outcome.mode;
+            this.updateRuntimeOptions(optPatch, false);
+            const meta = this.runtimeMetaSnapshot();
             this.flushPendingTerminal(true);
             if (this.inFlightTools.size > 0) {
                 const isToolError = !outcome.cancelled && Boolean(outcome.error || outcome.stopReason === "error");
@@ -657,7 +753,7 @@ class TraceRun {
                     exitCode: 1,
                     currentTool: undefined,
                     streamingText: undefined,
-                    ...(outcome.model ? { model: outcome.model } : {}),
+                    ...meta,
                 });
                 this.writer.appendAssistant([{ type: "text", text: `错误：${errorMessage}` }]);
             } else if (outcome.cancelled) {
@@ -666,7 +762,7 @@ class TraceRun {
                     stopReason: "cancelled",
                     currentTool: undefined,
                     streamingText: undefined,
-                    ...(outcome.model ? { model: outcome.model } : {}),
+                    ...meta,
                 });
                 if (!this.emittedAssistantText) {
                     const fallback = outcome.text || (outcome.note ? `（${outcome.note}）` : "（本轮已取消）");
@@ -678,7 +774,7 @@ class TraceRun {
                     stopReason: outcome.stopReason ?? "end_turn",
                     currentTool: undefined,
                     streamingText: undefined,
-                    ...(outcome.model ? { model: outcome.model } : {}),
+                    ...meta,
                 });
                 if (!this.emittedAssistantText) {
                     this.writer.appendAssistant([{ type: "text", text: outcome.text || "（无文本输出）" }]);
@@ -692,7 +788,7 @@ class TraceRun {
             await this.refresh(true);
             return this.writer.details();
         } catch (err) {
-            setLiveAcpTraceStatus(this.subId, "error", true);
+            setLiveAcpTraceStatus(this.subId, "error", true, this.runtimeMetaSnapshot(), this.ownerKey);
             throw err;
         }
     }
@@ -844,14 +940,17 @@ async function runTraced(
                 } else if (event.kind === "notice") safeOutput(api, `[${alias}] ⚠️ ${event.text}\n`);
             },
         });
-        const activeModel = outcome.options?.currentModel;
-        const activeThought = outcome.options?.currentThoughtLevel;
-        const traceModel = activeModel ? (activeThought ? `${activeModel} (${activeThought})` : activeModel) : undefined;
         const finalDetails = await trace.finish({
             text: outcome.text,
             cancelled: outcome.cancelled,
             stopReason: outcome.stopReason,
-            model: traceModel,
+            ...(outcome.options
+                ? {
+                      model: outcome.options.currentModel,
+                      thoughtLevel: outcome.options.currentThoughtLevel,
+                      mode: outcome.options.currentModeId,
+                  }
+                : {}),
             note: outcome.note,
         });
         // 有意取舍：promptTimeoutMs / stallTimeoutMs 与用户中止在 session-pool.ts 均走 session/cancel 保留已产出正文（cancelled=true + note），

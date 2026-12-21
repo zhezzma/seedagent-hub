@@ -1969,9 +1969,10 @@ describe("acp-agents session-pool（端到端，真实子进程 + stdio NDJSON�
                 .at(-1);
             expect(diffCall?.content).toContain("src/a.ts");
             expect(diffCall?.content).toContain("let a = 2;");
-            // config_option_update（含 Grouped 分组选项）：新模型进入选项，currentModel 更新
+            // config_option_update（含 Grouped 分组选项）：新模型进入选项，currentModel 更新并抛出 options 事件
             expect(outcome.options?.models.map((model) => model.id)).toEqual(["new-model", "fast-model"]);
             expect(outcome.options?.currentModel).toBe("new-model");
+            expect(events.some((event) => event.kind === "options" && event.model === "new-model")).toBe(true);
             expect(kinds).toContain("assistant_message");
         }, 20000);
     }
@@ -2046,6 +2047,7 @@ describe("acp-agents session-pool（端到端，真实子进程 + stdio NDJSON�
             modelConfigId: "model",
         });
         expect(events.find((event) => event.kind === "assistant_message")).toMatchObject({ blocks: [{ type: "text", text: expect.stringContaining("回复(options)") }] });
+        expect(events.find((event) => event.kind === "options")).toMatchObject({ model: "agy-default", mode: "plan" });
         await call(pool, "opts", "再来", { sessionId: first.sessionId, model: "gemini-4" });
         // 第三轮沿用上轮的 model、不提 mode：不该再发任何设置请求
         await call(pool, "opts", "第三轮", { sessionId: first.sessionId, model: "gemini-4" });
