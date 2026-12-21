@@ -1,0 +1,808 @@
+/**
+ * call-session.ts — 实时语音通话核心编排器与一次性 WS 票据管理。
+ *
+ * 职责：
+ * 1. 签发/核销 15 秒一次性 256-bit WS 票据（避免把宿主 BEARER_TOKEN 暴露给前端或 URL）
+ * 2. 维护活跃通话注册表（同会话单活，方便动态语音 prompt section 判断与 session.purge 清理）
+ * 3. 单条客户端 WS ↔ Deepgram STT/TTS ↔ SeedAgent 会话（sessionObserver / prompt / steer / abort）
+ */
+import { randomBytes } from "node:crypto";
+import {
+    agentIdForSession,
+    type ExtensionContext,
+    type ExtensionWebSocketHandler,
+    type ExtensionWebSocketSocket,
+    type SessionObserverHandle,
+} from "@seedagent/sdk";
+import { readConfig, type VoiceCallConfig } from "./config.js";
+import {
+    connectDeepgramStt,
+    connectDeepgramTts,
+    type DeepgramSttHandle,
+    type DeepgramTtsHandle,
+} from "./deepgram-client.js";
+import { StreamSpeechSanitizer } from "./speech-sanitizer.js";
+
+export type CallState =
+    | "connecting"
+    | "listening"
+    | "user_speaking"
+    | "thinking"
+    | "tool_running"
+    | "speaking";
+
+interface WsTicket {
+    sessionId: string;
+    agentId: string;
+    expiresAt: number;
+}
+
+const TICKET_TTL_MS = 15_000;
+const CONNECT_TIMEOUT_MS = 15_000;
+const MAX_TICKETS = 128;
+
+export class VoiceCallManager {
+    private readonly tickets = new Map<string, WsTicket>();
+    private readonly callsBySession = new Map<string, ActiveVoiceCall>();
+
+    constructor(private readonly ctx: ExtensionContext) {}
+
+    /** 判断某会话是否正处于语音通话中（供动态 voice-call-mode prompt section 查询）。 */
+    isSessionInCall(sessionId: string): boolean {
+        return this.callsBySession.has(sessionId);
+    }
+
+    /** 登记 sessionObserver 提供的实时会话句柄，返回退订函数。 */
+    attachSessionObserver(agentId: string, session: SessionObserverHandle): () => void {
+        const unsub = session.observe((event) => {
+            this.callsBySession.get(session.id)?.onAgentEvent(event);
+        });
+        return () => {
+            unsub();
+            // 若该智能体在通话中被禁用扩展，立即结束对应活跃通话
+            if (this.ctx.agents.isExtensionDisabled(this.ctx.id, agentId)) {
+                this.endSessionCall(session.id, "extension_disabled");
+            }
+        };
+    }
+
+    /** 签发一次性 WS 连接票据（仅允许未禁用扩展的普通 Agent 会话）。 */
+    async issueTicket(sessionId: string): Promise<{ ok: true; ticket: string; wsPath: string } | { ok: false; error: string; status: number }> {
+        const cfg = readConfig(this.ctx);
+        if (!cfg.apiKey) {
+            return { ok: false, error: "尚未填写 Deepgram API Key，请先到扩展设置中配置。", status: 400 };
+        }
+        const agentId = agentIdForSession(sessionId);
+        if (!agentId) {
+            return { ok: false, error: "无效的会话 ID", status: 400 };
+        }
+        if (this.ctx.agents.isExtensionDisabled(this.ctx.id, agentId)) {
+            return { ok: false, error: "当前智能体已禁用实时语音通话扩展", status: 403 };
+        }
+        const detail = await this.ctx.sessions.getSessionDetail(sessionId);
+        if (!detail) {
+            return { ok: false, error: "会话不存在", status: 404 };
+        }
+        if (typeof detail.ownerExtensionId === "string" && detail.ownerExtensionId.trim()) {
+            return { ok: false, error: "暂不支持在群聊或特殊托管会话中进行实时语音通话", status: 400 };
+        }
+
+        this.sweepExpiredTickets();
+        if (this.tickets.size >= MAX_TICKETS) {
+            const oldest = this.tickets.keys().next().value;
+            if (oldest !== undefined) this.tickets.delete(oldest);
+        }
+
+        const ticket = randomBytes(24).toString("base64url");
+        this.tickets.set(ticket, {
+            sessionId,
+            agentId,
+            expiresAt: Date.now() + TICKET_TTL_MS,
+        });
+        return {
+            ok: true,
+            ticket,
+            wsPath: `/ws/extensions/${encodeURIComponent(this.ctx.id)}/call`,
+        };
+    }
+
+    /** 处理 `/ws/extensions/voice-call/call?ticket=...` 入站连接。 */
+    createWebSocketHandler(subPath: string, ticketRaw: string | null): ExtensionWebSocketHandler {
+        if (subPath !== "/call") {
+            return {
+                onOpen(ws) {
+                    ws.close(4404, "Unknown voice-call WebSocket path");
+                },
+            };
+        }
+        this.sweepExpiredTickets();
+        const entry = ticketRaw ? this.tickets.get(ticketRaw) : undefined;
+        if (ticketRaw) this.tickets.delete(ticketRaw);
+
+        if (!entry || entry.expiresAt < Date.now()) {
+            return {
+                onOpen(ws) {
+                    ws.close(4401, "Invalid or expired voice ticket");
+                },
+            };
+        }
+        if (this.ctx.agents.isExtensionDisabled(this.ctx.id, entry.agentId)) {
+            return {
+                onOpen(ws) {
+                    ws.close(4403, "Extension disabled for agent");
+                },
+            };
+        }
+
+        const cfg = readConfig(this.ctx);
+        if (!cfg.apiKey) {
+            return {
+                onOpen(ws) {
+                    ws.close(4400, "Missing Deepgram API Key");
+                },
+            };
+        }
+
+        let call: ActiveVoiceCall | null = null;
+        return {
+            onOpen: async (ws) => {
+                // 同会话重连/再拨：先干净结束旧通话
+                const existing = this.callsBySession.get(entry.sessionId);
+                if (existing) existing.end("replaced");
+
+                call = new ActiveVoiceCall(this.ctx, entry.sessionId, cfg, ws, () => {
+                    if (this.callsBySession.get(entry.sessionId) === call) {
+                        this.callsBySession.delete(entry.sessionId);
+                    }
+                });
+                this.callsBySession.set(entry.sessionId, call);
+                await call.start();
+            },
+            onMessage: (data) => {
+                call?.onClientMessage(data);
+            },
+            onClose: () => {
+                call?.end("client_closed");
+                call = null;
+            },
+            onError: () => {
+                call?.end("client_error");
+                call = null;
+            },
+        };
+    }
+
+    endSessionCall(sessionId: string, reason = "session_ended"): void {
+        this.callsBySession.get(sessionId)?.end(reason);
+    }
+
+    disposeAll(): void {
+        this.tickets.clear();
+        for (const call of [...this.callsBySession.values()]) {
+            call.end("extension_disposed");
+        }
+        this.callsBySession.clear();
+    }
+
+    private sweepExpiredTickets(): void {
+        const now = Date.now();
+        for (const [k, v] of this.tickets) {
+            if (v.expiresAt <= now) this.tickets.delete(k);
+        }
+    }
+}
+
+class ActiveVoiceCall {
+    private stt: DeepgramSttHandle | null = null;
+    private tts: DeepgramTtsHandle | null = null;
+    private readonly sanitizer: StreamSpeechSanitizer;
+    private state: CallState = "connecting";
+    private closed = false;
+    private sttReady = false;
+    private ttsReady = false;
+    private activeRun = false;
+    /** 打断当前 run 后置 true，丢弃被中止 run 的迟到事件，直到下次 run_start 复位。 */
+    private suppressCurrentRun = false;
+    private pendingAbort: Promise<void> | null = null;
+    private runningTools = new Set<string>();
+    /** Deepgram 服务端是否仍在本轮合成中（Speak 已发、尚未 SpeechMetadata/SpeechInterrupted）。 */
+    private ttsGenerating = false;
+    /** 浏览器端 AudioBufferSourceNode 播放队列是否仍有余音在播（由客户端 playback_ended 收敛）。 */
+    private clientPlaying = false;
+    /** 本轮已送达浏览器的 24kHz PCM 字节数（用于推算最大播完兜底时长，防手机切后台挂起 AudioContext 永不超时）。 */
+    private streamedPcmBytes = 0;
+    private playbackGuardTimer: ReturnType<typeof setTimeout> | null = null;
+    private lastPlayedMs = 0;
+    private connectTimer: ReturnType<typeof setTimeout> | null = null;
+    private idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+    // 对齐 pi-durable 事件流（message_start 首批 + message_update 增量/覆写 + message_end 末批）
+    private textBlocks = new Map<number, string>();
+    private pushedAssistantText = "";
+
+    constructor(
+        private readonly ctx: ExtensionContext,
+        private readonly sessionId: string,
+        private readonly cfg: VoiceCallConfig,
+        private readonly clientWs: ExtensionWebSocketSocket,
+        private readonly onEnded: () => void,
+    ) {
+        this.sanitizer = new StreamSpeechSanitizer({ maxChars: cfg.maxSpeakChars });
+    }
+
+    async start(): Promise<void> {
+        if (this.closed) return;
+        this.resetIdleTimer();
+        // 15 秒建连兜底：防止 ensure() 或上游 WS 在 TCP 建连后长期挂起
+        this.connectTimer = setTimeout(() => {
+            if (!this.closed && this.state === "connecting") {
+                this.failAndClose("连接语音服务超时，请检查网络或配置");
+            }
+        }, CONNECT_TIMEOUT_MS);
+
+        // 确保会话已激活，使 sessionObserver 就位
+        try {
+            await this.ctx.sessions.ensure(this.sessionId);
+        } catch (err) {
+            this.failAndClose(`激活会话失败：${err instanceof Error ? err.message : String(err)}`);
+            return;
+        }
+        if (this.closed) return;
+
+        this.stt = connectDeepgramStt(this.ctx.host.createWebSocket, this.cfg, {
+            onReady: () => {
+                this.sttReady = true;
+                this.maybeMarkListening();
+            },
+            onSpeechStart: (transcript) => {
+                this.resetIdleTimer();
+                this.handleUserSpeechStart(transcript);
+            },
+            onTranscriptUpdate: (transcript) => {
+                this.resetIdleTimer();
+                this.sendJson({ type: "transcript", role: "user", text: transcript, final: false });
+            },
+            onTurnEnd: (transcript) => {
+                this.resetIdleTimer();
+                void this.handleUserTurnEnd(transcript);
+            },
+            onError: (msg) => {
+                this.failAndClose(`语音识别连接异常：${msg}`);
+            },
+            onClose: () => {
+                if (!this.closed) this.failAndClose("语音识别连接已断开");
+            },
+        });
+
+        this.openTts();
+    }
+
+    onClientMessage(data: string | Uint8Array): void {
+        if (this.closed) return;
+        if (data instanceof Uint8Array) {
+            this.stt?.sendAudio(data);
+            return;
+        }
+        let msg: Record<string, unknown>;
+        try {
+            msg = JSON.parse(data) as Record<string, unknown>;
+        } catch {
+            return;
+        }
+        const type = typeof msg.type === "string" ? msg.type : "";
+        if (type === "interrupt") {
+            const playedMs = typeof msg.playedMs === "number" ? msg.playedMs : this.lastPlayedMs;
+            this.lastPlayedMs = playedMs;
+            // 用户主动点击打断（如轻点声波球）：连同工具执行中的 run 一并中止
+            void this.performInterrupt(true, playedMs);
+        } else if (type === "force_end_turn") {
+            this.resetIdleTimer();
+            this.stt?.forceEndTurn();
+        } else if (type === "playback_progress") {
+            if (typeof msg.playedMs === "number" && Number.isFinite(msg.playedMs) && msg.playedMs >= 0) {
+                this.lastPlayedMs = msg.playedMs;
+            }
+        } else if (type === "playback_ended") {
+            this.clearClientPlaybackState();
+            this.lastPlayedMs = 0;
+            this.maybeReturnToListening();
+        } else if (type === "hangup") {
+            this.end("client_hangup");
+        }
+    }
+
+    /**
+     * 消费 SeedAgent（pi-durable）实时会话事件，完整拼接首/中/末批 assistant 文本：
+     * - message_start.message.content：首批文本（约首 100ms 窗口）
+     * - message_update.changes：text_delta / text_start / block / message
+     * - message_end.entry.model[0].content：末批补齐或短回复全文
+     * 严格只取 `type === "text"`，彻底跳过 thinking 与 toolCall。
+     */
+    onAgentEvent(event: Record<string, unknown>): void {
+        if (this.closed) return;
+        const type = typeof event.type === "string" ? event.type : "";
+
+        if (type === "run_start") {
+            // 若新 run 开始时上一轮仍有残余播报（例如用户在聊天框手动发消息），先清旧音防混播
+            if (this.ttsGenerating || this.clientPlaying) {
+                if (this.ttsGenerating) this.tts?.interrupt(this.lastPlayedMs);
+                this.ttsGenerating = false;
+                this.clearClientPlaybackState();
+                this.sendJson({ type: "clear_audio" });
+            }
+            this.activeRun = true;
+            this.suppressCurrentRun = false;
+            this.pendingAbort = null;
+            this.runningTools.clear();
+            this.resetMessageAssembly();
+            this.sanitizer.reset();
+            this.lastPlayedMs = 0;
+            this.setState("thinking");
+            // 通知前端附着主聊天流（此时服务端 run 已启动，/attach 可立即接入实时流）
+            this.sendJson({ type: "turn_submitted", sessionId: this.sessionId });
+            this.resetIdleTimer();
+            return;
+        }
+
+        if (this.suppressCurrentRun) {
+            if (type === "run_end") {
+                this.activeRun = false;
+                this.suppressCurrentRun = false;
+                this.runningTools.clear();
+                this.resetMessageAssembly();
+                if (this.state !== "user_speaking") {
+                    this.setState("listening");
+                }
+            }
+            return;
+        }
+
+        if (type === "auto_retry_start") {
+            // 模型中途失败自动重试：取消旧半截朗读并重置清洗器，避免拼出带洞语音
+            if (this.ttsGenerating || this.clientPlaying) {
+                if (this.ttsGenerating) this.tts?.interrupt(this.lastPlayedMs);
+                this.ttsGenerating = false;
+                this.clearClientPlaybackState();
+                this.lastPlayedMs = 0;
+                this.sendJson({ type: "clear_audio" });
+            }
+            this.resetMessageAssembly();
+            this.sanitizer.reset();
+            this.setState("thinking");
+            return;
+        }
+
+        if (type === "tool_execution_start") {
+            const toolCallId = typeof event.toolCallId === "string" ? event.toolCallId : "tool";
+            const toolName = typeof event.toolName === "string" ? event.toolName : "tool";
+            // 工具开跑前立即把前面的口头预告（如"好的，我查一下"）排空并 Flush 念出，避免工具期间干等静音
+            const preTool = this.sanitizer.markSegmentBoundary();
+            if (preTool) this.speakChunk(preTool);
+            if (this.ttsGenerating) this.tts?.flush();
+            this.runningTools.add(toolCallId);
+            this.setState("tool_running", toolName);
+            this.resetIdleTimer();
+            return;
+        }
+
+        if (type === "tool_execution_end") {
+            const toolCallId = typeof event.toolCallId === "string" ? event.toolCallId : "tool";
+            this.runningTools.delete(toolCallId);
+            if (this.runningTools.size === 0 && this.activeRun && this.state === "tool_running") {
+                this.setState("thinking");
+            }
+            this.resetIdleTimer();
+            return;
+        }
+
+        if (type === "message_start") {
+            const message = event.message as { role?: string; content?: unknown } | undefined;
+            if (message?.role !== "assistant") return;
+            this.resetMessageAssembly();
+            this.seedBlocksFromMessage(message);
+            this.syncAssembledText(this.assembleTextBlocks());
+            return;
+        }
+
+        if (type === "message_update") {
+            const changes = Array.isArray(event.changes) ? event.changes : [];
+            for (const rawChange of changes) {
+                if (!rawChange || typeof rawChange !== "object") continue;
+                const change = rawChange as Record<string, unknown>;
+                const idx = typeof change.contentIndex === "number" ? change.contentIndex : 0;
+                if (change.type === "text_delta" && typeof change.delta === "string") {
+                    this.textBlocks.set(idx, (this.textBlocks.get(idx) ?? "") + change.delta);
+                } else if (change.type === "text_start" || change.type === "block") {
+                    const block = change.block as { type?: string; text?: unknown } | undefined;
+                    this.textBlocks.set(idx, block?.type === "text" && typeof block.text === "string" ? block.text : "");
+                } else if (change.type === "message") {
+                    const msg = change.message as { role?: string; content?: unknown } | undefined;
+                    if (msg?.role !== "assistant") break;
+                    const text = extractRawAssistantText(msg);
+                    this.textBlocks.clear();
+                    if (text) this.textBlocks.set(0, text);
+                    this.syncAssembledText(text);
+                    return;
+                }
+            }
+            this.syncAssembledText(this.assembleTextBlocks());
+            return;
+        }
+
+        if (type === "message_end") {
+            const entry = event.entry as { model?: Array<{ role?: string; content?: unknown }> } | undefined;
+            const message = entry?.model?.[0];
+            if (message?.role !== "assistant") return;
+            const fullText = extractRawAssistantText(message);
+            this.syncAssembledText(fullText);
+            // 单条 assistant 消息结束后复位组装缓冲，并把未带句末标点的过渡语排空以便及时播报
+            this.resetMessageAssembly();
+            const seg = this.sanitizer.markSegmentBoundary();
+            if (seg) this.speakChunk(seg);
+            // pi-durable 同帧里 tool_execution_start 可能早于 message_end，此时立刻补 Flush 让工具前预告马上念出
+            if (this.runningTools.size > 0 && this.ttsGenerating) {
+                this.tts?.flush();
+            }
+            return;
+        }
+
+        if (type === "run_end") {
+            this.activeRun = false;
+            this.runningTools.clear();
+            this.resetMessageAssembly();
+            const tail = this.sanitizer.finish();
+            if (tail.text) this.speakChunk(tail.text);
+            if (tail.codeBlockSeen) {
+                this.sendJson({ type: "code_hint" });
+            }
+            if (this.ttsGenerating) {
+                this.tts?.flush();
+            } else {
+                this.maybeReturnToListening();
+            }
+            this.resetIdleTimer();
+        }
+    }
+
+    private resetMessageAssembly(): void {
+        this.textBlocks.clear();
+        this.pushedAssistantText = "";
+    }
+
+    private seedBlocksFromMessage(message: { content?: unknown }): void {
+        if (typeof message.content === "string") {
+            this.textBlocks.set(0, message.content);
+            return;
+        }
+        if (!Array.isArray(message.content)) return;
+        message.content.forEach((part, idx) => {
+            if (part && typeof part === "object" && (part as { type?: string }).type === "text") {
+                const text = (part as { text?: unknown }).text;
+                if (typeof text === "string") this.textBlocks.set(idx, text);
+            }
+        });
+    }
+
+    private assembleTextBlocks(): string {
+        if (this.textBlocks.size === 0) return "";
+        const keys = [...this.textBlocks.keys()].sort((a, b) => a - b);
+        return keys.map((k) => this.textBlocks.get(k) ?? "").join("");
+    }
+
+    private syncAssembledText(assembled: string): void {
+        if (!assembled || assembled.length <= this.pushedAssistantText.length) return;
+        if (!assembled.startsWith(this.pushedAssistantText)) return;
+        const delta = assembled.slice(this.pushedAssistantText.length);
+        this.pushedAssistantText = assembled;
+        const res = this.sanitizer.push(delta);
+        if (res.text) this.speakChunk(res.text);
+        if (res.codeBlockSeen) {
+            this.sendJson({ type: "code_hint" });
+        }
+    }
+
+    end(reason: string, closeCode = 1000): void {
+        if (this.closed) return;
+        this.closed = true;
+        if (this.connectTimer) {
+            clearTimeout(this.connectTimer);
+            this.connectTimer = null;
+        }
+        this.clearPlaybackGuardTimer();
+        if (this.idleTimer) {
+            clearTimeout(this.idleTimer);
+            this.idleTimer = null;
+        }
+        this.stt?.close();
+        this.stt = null;
+        this.tts?.close();
+        this.tts = null;
+        this.onEnded();
+        try {
+            // RFC 6455 close reason 上限 123 字节
+            const safeReason = truncateUtf8(reason, 110);
+            this.clientWs.close(closeCode, safeReason);
+        } catch {
+            // ignore
+        }
+    }
+
+    private openTts(): void {
+        this.tts = connectDeepgramTts(this.ctx.host.createWebSocket, this.cfg, {
+            onReady: () => {
+                this.ttsReady = true;
+                this.maybeMarkListening();
+            },
+            onSpeechStart: () => {
+                this.lastPlayedMs = 0;
+                // 工具正在执行时保持 tool_running 展示，不覆盖正在运行的工具名
+                if (this.runningTools.size === 0) {
+                    this.setState("speaking");
+                }
+            },
+            onAudio: (pcm24k) => {
+                if (this.closed) return;
+                this.resetIdleTimer();
+                // 背压保护：客户端缓冲超 512KB 时跳过旧包防内存堆积；仅在真正发出音频时置 clientPlaying
+                if (this.clientWs.bufferedAmount < 512 * 1024) {
+                    this.clientPlaying = true;
+                    this.streamedPcmBytes += pcm24k.byteLength;
+                    this.clearPlaybackGuardTimer();
+                    this.clientWs.send(pcm24k);
+                }
+            },
+            onSpeechEnd: () => {
+                // Deepgram 合成完成（通常远快于实际扬声器播完）：仅标记服务端合成结束，
+                // 等浏览器端音频队列真正播完（playback_ended）再切回 listening，并挂最大时长兜底防止后台挂起卡死
+                this.ttsGenerating = false;
+                this.schedulePlaybackGuardTimer();
+                this.maybeReturnToListening();
+            },
+            onInterrupted: () => {
+                this.ttsGenerating = false;
+                this.lastPlayedMs = 0;
+            },
+            onError: (msg) => {
+                this.ctx.log.warn(`[voice-call] TTS error (${this.sessionId}): ${msg}`);
+                this.ttsGenerating = false;
+                this.lastPlayedMs = 0;
+                if (!this.ttsReady && this.state === "connecting") {
+                    this.failAndClose(`语音合成连接异常：${msg}`);
+                    return;
+                }
+                this.schedulePlaybackGuardTimer();
+                this.sendJson({ type: "notice", message: `语音合成波动：${msg}` });
+            },
+            onClose: () => {
+                const wasConnecting = !this.ttsReady && this.state === "connecting";
+                this.tts = null;
+                this.ttsReady = false;
+                this.ttsGenerating = false;
+                this.lastPlayedMs = 0;
+                if (wasConnecting && !this.closed) {
+                    this.failAndClose("语音合成连接已断开");
+                    return;
+                }
+                this.schedulePlaybackGuardTimer();
+                this.maybeReturnToListening();
+            },
+        });
+    }
+
+    private clearPlaybackGuardTimer(): void {
+        if (this.playbackGuardTimer) {
+            clearTimeout(this.playbackGuardTimer);
+            this.playbackGuardTimer = null;
+        }
+    }
+
+    private clearClientPlaybackState(): void {
+        this.clientPlaying = false;
+        this.streamedPcmBytes = 0;
+        this.clearPlaybackGuardTimer();
+    }
+
+    /** 服务端合成完毕后，按 24kHz 16-bit PCM 估算剩余播放上限 + 4s 裕量兜底收敛，避免手机切后台挂起 AudioContext 永不超时。 */
+    private schedulePlaybackGuardTimer(): void {
+        this.clearPlaybackGuardTimer();
+        if (!this.clientPlaying || this.closed) return;
+        const audioMs = Math.ceil((this.streamedPcmBytes / (24000 * 2)) * 1000);
+        const guardMs = Math.min(90_000, Math.max(4_000, audioMs + 4_000));
+        this.playbackGuardTimer = setTimeout(() => {
+            this.playbackGuardTimer = null;
+            if (this.closed || this.ttsGenerating) return;
+            this.clearClientPlaybackState();
+            this.maybeReturnToListening();
+        }, guardMs);
+    }
+
+    private maybeReturnToListening(): void {
+        if (this.closed) return;
+        if (
+            !this.activeRun
+            && !this.ttsGenerating
+            && !this.clientPlaying
+            && (this.state === "speaking" || this.state === "thinking")
+        ) {
+            this.setState("listening");
+        }
+    }
+
+    private ensureTtsConnected(): DeepgramTtsHandle | null {
+        if (this.closed) return null;
+        if (!this.tts || !this.tts.isOpen) {
+            this.openTts();
+        }
+        return this.tts;
+    }
+
+    private speakChunk(text: string): void {
+        if (!text.trim()) return;
+        const tts = this.ensureTtsConnected();
+        if (!tts) return;
+        this.ttsGenerating = true;
+        this.sendJson({ type: "transcript", role: "assistant", text, final: false });
+        tts.speak(text);
+    }
+
+    private maybeMarkListening(): void {
+        if (this.closed || this.state !== "connecting") return;
+        if (this.sttReady && this.ttsReady) {
+            if (this.connectTimer) {
+                clearTimeout(this.connectTimer);
+                this.connectTimer = null;
+            }
+            this.setState("listening");
+            this.sendJson({ type: "ready" });
+        }
+    }
+
+    private handleUserSpeechStart(transcript: string): void {
+        const aiBusySpeaking = this.state === "speaking" || this.ttsGenerating || this.clientPlaying;
+        // AI 正在朗读（含浏览器余音）或纯文本生成中 + 开启自动打断 → 立即停播并中止旧回复；
+        // 若 AI 正在执行工具（tool_running），绝不强杀工具，只停播残余语音，等 EndOfTurn 自动 steer；
+        // 若用户明确关闭 autoInterrupt，则不自动打断 AI 播报（仍可手动轻点声波球打断）。
+        if (this.cfg.autoInterrupt && (aiBusySpeaking || (this.activeRun && this.runningTools.size === 0))) {
+            const abortRun = this.runningTools.size === 0;
+            void this.performInterrupt(abortRun, this.lastPlayedMs, true);
+        }
+        if (this.runningTools.size === 0 && (this.cfg.autoInterrupt || (!this.activeRun && !aiBusySpeaking))) {
+            this.setState("user_speaking");
+        }
+        this.sendJson({ type: "transcript", role: "user", text: transcript, final: false });
+    }
+
+    private async performInterrupt(abortAgentRun: boolean, playedMs: number, keepUserSpeaking = false): Promise<void> {
+        if (this.closed) return;
+        this.sendJson({ type: "clear_audio" });
+        this.clearClientPlaybackState();
+        if (this.ttsGenerating) {
+            this.tts?.interrupt(playedMs);
+            this.ttsGenerating = false;
+        }
+        this.lastPlayedMs = 0;
+        this.sanitizer.reset();
+        this.resetMessageAssembly();
+        if (abortAgentRun && this.activeRun) {
+            // 立即封锁被中止 run 的迟到流式片段，并记录 pendingAbort 防止下一句话被 steer 进垂死 run
+            this.suppressCurrentRun = true;
+            const abortPromise: Promise<void> = Promise.resolve(this.ctx.sessions.abort(this.sessionId))
+                .then(() => undefined, () => undefined)
+                .finally(() => {
+                    if (this.pendingAbort === abortPromise) this.pendingAbort = null;
+                });
+            this.pendingAbort = abortPromise;
+            await abortPromise;
+        }
+        if (!this.closed && this.runningTools.size === 0 && (!keepUserSpeaking || this.state !== "user_speaking")) {
+            this.setState("listening");
+        }
+    }
+
+    private async handleUserTurnEnd(transcript: string): Promise<void> {
+        const text = transcript.trim();
+        if (!text || this.closed) return;
+        this.sendJson({ type: "transcript", role: "user", text, final: true });
+
+        // 若打断刚触发 abort 仍在收尾，等 abort 落定后再提交新 prompt，避免被误 steer 进垂死 run 丢话
+        if (this.pendingAbort) {
+            await this.pendingAbort;
+            if (this.closed) return;
+        }
+
+        // 工具运行中，或关闭自动打断时 AI 仍在执行中 → 走 steer 平稳补充，不覆盖当前状态
+        if (this.runningTools.size > 0 || (this.activeRun && !this.cfg.autoInterrupt)) {
+            try {
+                await this.ctx.sessions.steer(this.sessionId, text);
+                this.sendJson({ type: "turn_submitted", sessionId: this.sessionId });
+                return;
+            } catch (err) {
+                this.ctx.log.warn(`[voice-call] steer failed, falling back to prompt: ${err instanceof Error ? err.message : String(err)}`);
+            }
+        }
+
+        if (!this.activeRun) this.setState("thinking");
+        try {
+            await this.ctx.sessions.prompt(this.sessionId, text);
+        } catch (err) {
+            if (this.closed) return;
+            if (err instanceof this.ctx.sessions.SessionBusyError) {
+                try {
+                    await this.ctx.sessions.steer(this.sessionId, text);
+                    this.sendJson({ type: "turn_submitted", sessionId: this.sessionId });
+                    return;
+                } catch (steerErr) {
+                    this.sendJson({
+                        type: "error",
+                        message: `会话正忙：${steerErr instanceof Error ? steerErr.message : String(steerErr)}`,
+                    });
+                }
+            } else {
+                this.sendJson({
+                    type: "error",
+                    message: err instanceof Error ? err.message : String(err),
+                });
+            }
+            if (!this.activeRun) this.setState("listening");
+        }
+    }
+
+    private setState(next: CallState, toolName?: string): void {
+        if (this.closed) return;
+        this.state = next;
+        this.sendJson({ type: "state", state: next, ...(toolName ? { toolName } : {}) });
+    }
+
+    private failAndClose(message: string): void {
+        this.sendJson({ type: "error", message });
+        this.end(message, 4500);
+    }
+
+    private sendJson(payload: Record<string, unknown>): void {
+        if (this.closed) return;
+        try {
+            this.clientWs.send(JSON.stringify(payload));
+        } catch {
+            // ignore
+        }
+    }
+
+    private resetIdleTimer(): void {
+        if (this.idleTimer) {
+            clearTimeout(this.idleTimer);
+            this.idleTimer = null;
+        }
+        if (this.cfg.idleTimeoutSec <= 0 || this.closed) return;
+        this.idleTimer = setTimeout(() => {
+            if (this.closed) return;
+            // Agent 正在干活或播报时自动续命，避免长任务中途断线
+            if (this.activeRun || this.ttsGenerating || this.clientPlaying) {
+                this.resetIdleTimer();
+                return;
+            }
+            this.sendJson({ type: "notice", message: "长时间未说话，通话已自动挂断" });
+            this.end("idle_timeout");
+        }, this.cfg.idleTimeoutSec * 1000);
+    }
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+    const buf = Buffer.from(text, "utf8");
+    if (buf.byteLength <= maxBytes) return text;
+    let end = maxBytes;
+    // 避开 UTF-8 多字节续字节（10xxxxxx），防止截断半个汉字
+    while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+    return buf.subarray(0, end).toString("utf8");
+}
+
+function extractRawAssistantText(message: { content?: unknown } | undefined): string {
+    const content = message?.content;
+    if (typeof content === "string") return content;
+    if (!Array.isArray(content)) return "";
+    return content
+        .filter((part): part is { type: string; text: string } =>
+            Boolean(part && typeof part === "object" && (part as { type?: string }).type === "text" && typeof (part as { text?: unknown }).text === "string"),
+        )
+        .map((part) => part.text)
+        .join("");
+}
