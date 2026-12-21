@@ -101,7 +101,7 @@ describe("buildTraceDelta", () => {
 // 推送载荷状态枚举守卫（两仓契约：seedcode SubagentTraceDrawer / useBackgroundAgents）
 // ---------------------------------------------------------------------------
 
-import type { AgentTraceDrawerStatus, AgentTraceStatus } from "@/agent/contracts/agent-trace.js";
+import type { AgentTraceDrawerStatus, AgentTraceStatus } from "@seedagent/sdk";
 import {
     BACKGROUND_STATE_EVENT,
     type BackgroundAgentStatus,

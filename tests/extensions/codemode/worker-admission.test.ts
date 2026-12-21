@@ -20,7 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodemodeResult, CodemodeRunOptions } from "@earendil-works/pi-codemode";
 
 import { WorkerGatedCodemodeSandbox } from "@/extensions/codemode/index.js";
-import { resolveCodemodeWasmPath } from "@/extensions/codemode/runtime-assets.js";
+import { resolveCodemodeWasmPath } from "./wasm-test-helper.js";
 
 function createTestWorkerPool(getMax: () => number) {
     let active = 0;

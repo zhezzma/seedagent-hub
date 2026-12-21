@@ -4,9 +4,7 @@
  * 通过 ExtensionContext.host.codemode 解析宿主提供的 QuickJS wasm 编译与
  * worker 入口 URL（零 `@/` 依赖，扩展自带 `assets/quickjs.wasm` 优先、宿主兜底）。
  */
-import { existsSync } from "node:fs";
-import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CodemodeWasmModule } from "@earendil-works/pi-codemode";
 import type { ExtensionContext } from "@seedagent/sdk";
@@ -27,18 +25,6 @@ function extensionRoot(): string {
  */
 export function resolveCodemodeExtensionRoot(): string {
     return extensionRoot();
-}
-
-/** 第一个存在的 wasm 路径；都不存在时 undefined（沙箱构造会因此抛错）。 */
-export function resolveCodemodeWasmPath(): string | undefined {
-    const root = extensionRoot();
-    const candidates = [join(root, "assets", "quickjs.wasm")];
-    try {
-        candidates.push(createRequire(import.meta.url).resolve("quickjs-wasi/quickjs.wasm"));
-    } catch {
-        // ignore
-    }
-    return candidates.find((candidate) => existsSync(candidate));
 }
 
 /**

@@ -33,7 +33,7 @@ import { Type } from "typebox";
 import { readFileSync } from "node:fs";
 import type { ExtensionContext } from "@seedagent/sdk";
 import { activate } from "@/extensions/codemode/index.js";
-import { resolveCodemodeWasmPath } from "@/extensions/codemode/runtime-assets.js";
+import { resolveCodemodeWasmPath } from "./wasm-test-helper.js";
 
 let cachedWasm: Promise<WebAssembly.Module> | undefined;
 const codemodeExtension = activate({

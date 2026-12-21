@@ -530,6 +530,14 @@ export const BackgroundReporter = defineTask<ReporterInput, ReporterState, null>
                 placement: "standalone",
                 queuePreview: `[子代理回报] ${reporter.input.name}（${statusValue === "completed" ? "已完成" : "失败"}）`,
             };
+            // 唤醒主会话回报轮前确保其在宿主 sessions 缓存中就绪（含 sessionObserver 挂接）：
+            // >30 分钟的后台任务完成时主会话可能已被空闲驱逐，避免绕过 sessionObserver 导致
+            // notify/memory/deliverables/image-gen 漏收 run_end。
+            if (reporter.input.parentSessionId) {
+                try {
+                    await getSubagentContext().sessions?.ensure?.(reporter.input.parentSessionId);
+                } catch { /* best effort */ }
+            }
             const submission = await main.submit(
                 {
                     type: "input",

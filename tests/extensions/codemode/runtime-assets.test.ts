@@ -12,7 +12,8 @@ import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { resolveCodemodeExtensionRoot, resolveCodemodeWasmPath, resolveCodemodeWorkerUrl } from "@/extensions/codemode/runtime-assets.js";
+import { resolveCodemodeExtensionRoot, resolveCodemodeWorkerUrl } from "@/extensions/codemode/runtime-assets.js";
+import { resolveCodemodeWasmPath } from "./wasm-test-helper.js";
 
 describe("codemode 运行时资产解析", () => {
     it("扩展根 = 本文件所在目录（不多上一级）", () => {

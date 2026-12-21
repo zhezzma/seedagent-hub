@@ -56,9 +56,9 @@ export function setTdaiModulesForTests(modules: LoadedTdaiModules | undefined): 
     testTdaiModules = modules;
 }
 
-/** vendor 安装根目录：<DATA_DIR>/vendor/memory（可用 MEMORY_VENDOR_INSTALL_DIR 覆盖）。 */
+/** vendor 安装根目录：<DATA_DIR>/vendor/memory。 */
 export function memoryVendorInstallDir(): string {
-    return process.env.MEMORY_VENDOR_INSTALL_DIR?.trim() || getMemoryContext().paths.vendorDir();
+    return getMemoryContext().paths.vendorDir();
 }
 
 /** 安装位内的目标包根目录。 */

@@ -1,5 +1,5 @@
 /**
- * trace-writer.ts — ACP agent 的通用轨迹写入器（基于 `@/agent/contracts/agent-trace.js`）。
+ * trace-writer.ts — ACP agent 的通用轨迹写入器（基于 `@seedagent/sdk` 轨迹契约）。
  *
  * 三条出口：
  * - details()：AgentTraceDetails 形状（mode:"foreground", action:"spawn", sessionId, results, statusText）。
@@ -7,7 +7,7 @@
  * - writeSidecar()：`<DATA_DIR>/extension-data/acp-agents/traces/<ownerKey>/<startedAt>_<subId>.jsonl`
  *   首次原子创建并清理同 subId 旧侧车，后续仅追加新增条目（O(Δ)），异常或重置时回退全量原子覆写。
  *
- * 边界：仅依赖核心契约 `@/agent/contracts/agent-trace.js` 与 `session-data-cleanup.js`，
+ * 边界：仅依赖核心契约 `@seedagent/sdk` 与 `session-data-cleanup.js`，
  * 与其他扩展完全解耦。
  */
 import { appendFileSync, readdirSync, rmSync, statSync } from "node:fs";
