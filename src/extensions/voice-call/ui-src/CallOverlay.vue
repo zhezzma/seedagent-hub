@@ -168,25 +168,6 @@ function onViewportResize() {
     syncDockedPosition({ side: dockSide.value, yRatio: dockYRatio });
 }
 
-watch(
-    () => store.isActive.value && !store.fullscreen.value,
-    async (visible) => {
-        if (!visible) {
-            // 胶囊隐藏/卸载（远端挂断或切全屏）时彻底复位拖拽与静音手势，防残留脏指针锁死下次操作
-            dragPointerId = null;
-            didDragMove = false;
-            isDragging.value = false;
-            isSnapping.value = false;
-            cancelMuteGesture();
-            return;
-        }
-        isSnapping.value = false;
-        await nextTick();
-        syncDockedPosition(loadSavedDockPosition());
-    },
-    { immediate: true },
-);
-
 // ─── 静音按钮长按手势（>220ms 临时说话 PTT，松手发 ForceEndTurn；短按切换静音） ──
 let pressTimer: ReturnType<typeof setTimeout> | null = null;
 let mutePointerId: number | null = null;
@@ -208,6 +189,25 @@ function cancelMuteGesture() {
         store.endPushToTalk();
     }
 }
+
+watch(
+    () => store.isActive.value && !store.fullscreen.value,
+    async (visible) => {
+        if (!visible) {
+            // 胶囊隐藏/卸载（远端挂断或切全屏）时彻底复位拖拽与静音手势，防残留脏指针锁死下次操作
+            dragPointerId = null;
+            didDragMove = false;
+            isDragging.value = false;
+            isSnapping.value = false;
+            cancelMuteGesture();
+            return;
+        }
+        isSnapping.value = false;
+        await nextTick();
+        syncDockedPosition(loadSavedDockPosition());
+    },
+    { immediate: true },
+);
 
 function onMutePointerDown(ev: PointerEvent) {
     if (ev.button !== 0 && ev.pointerType === "mouse") return;
