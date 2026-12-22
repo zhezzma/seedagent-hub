@@ -23,6 +23,7 @@ import {
     normalizeEndpoint,
     readConfig,
     strOr,
+    validateApiKeyFormat,
     VOICE_PRESETS,
     type VoiceCallConfig,
 } from "./config.js";
@@ -90,9 +91,14 @@ export function createVoiceCallRoutes(ctx: ExtensionContext, manager: VoiceCallM
         if (!parsed.ok) return parsed.response;
         const prev = readConfig(ctx);
         const body = parsed.body;
+        const nextApiKey = resolveMaskedSecret(body.apiKey, prev.apiKey);
+        if (nextApiKey) {
+            const keyErr = validateApiKeyFormat(nextApiKey);
+            if (keyErr) return fail(c, keyErr, 400);
+        }
         ctx.config.update((current) => ({
             ...current,
-            apiKey: resolveMaskedSecret(body.apiKey, prev.apiKey),
+            apiKey: nextApiKey,
             endpoint: body.endpoint !== undefined ? normalizeEndpoint(body.endpoint) : prev.endpoint,
             listenModel: strOr(body.listenModel, prev.listenModel),
             language: strOr(body.language, prev.language),

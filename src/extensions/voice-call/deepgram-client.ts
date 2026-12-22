@@ -8,7 +8,7 @@
  * - Flux TTS (/v2/speak) 原生支持流式 `Speak` → `Flush`（单轮结束）与 `Interrupt`（打断）。
  */
 import type { ExtensionHostDomain, OutboundWebSocketClient } from "@seedagent/sdk";
-import { parseLanguageHints, type VoiceCallConfig } from "./config.js";
+import { parseLanguageHints, validateApiKeyFormat, type VoiceCallConfig } from "./config.js";
 
 const PING_INTERVAL_MS = 20_000;
 const PROBE_TIMEOUT_MS = 10_000;
@@ -397,7 +397,8 @@ export async function probeDeepgramConnection(
     createWebSocket: ExtensionHostDomain["createWebSocket"],
     cfg: VoiceCallConfig,
 ): Promise<{ ok: true; latencyMs: number } | { ok: false; error: string }> {
-    if (!cfg.apiKey) return { ok: false, error: "尚未填写 Deepgram API Key" };
+    const keyErr = validateApiKeyFormat(cfg.apiKey);
+    if (keyErr) return { ok: false, error: keyErr };
     const start = Date.now();
     const { url: sttUrl, isFlux } = buildSttUrl(cfg);
     const ttsUrl = buildTtsUrl(cfg);

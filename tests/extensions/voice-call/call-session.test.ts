@@ -545,5 +545,19 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         expect(putRes.status).toBe(200);
         expect((ctx.config.get<Record<string, unknown>>() ?? {}).apiKey).toBe("dg-super-secret-value");
         expect((ctx.config.get<Record<string, unknown>>() ?? {}).voice).toBe("flux-haoran-zh");
+
+        // 含中文/空白的非法 API Key 应被 400 拦截，避免落盘后报 HTTP Authorization header 错误
+        const badPut = await app.request("/settings", {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ apiKey: "测试123456" }),
+        });
+        expect(badPut.status).toBe(400);
+        const badTest = await app.request("/test", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ apiKey: "测试123456" }),
+        });
+        expect(badTest.status).toBe(400);
     });
 });

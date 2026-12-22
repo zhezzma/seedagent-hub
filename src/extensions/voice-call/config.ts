@@ -63,6 +63,17 @@ export function clampInt(value: unknown, fallback: number, min: number, max: num
     return Math.min(max, Math.max(min, Math.round(n)));
 }
 
+/** Deepgram API Key 仅允许可见 ASCII（HTTP Authorization Header 规范要求，禁止中文/空格/控制字符）。 */
+export const VALID_API_KEY_RE = /^[\x21-\x7e]+$/;
+
+export function validateApiKeyFormat(apiKey: string): string | null {
+    if (!apiKey) return "尚未填写 Deepgram API Key";
+    if (!VALID_API_KEY_RE.test(apiKey)) {
+        return "Deepgram API Key 格式无效：包含中文、空格或非法字符（请只粘贴纯 ASCII 密钥，不要夹带备注文字）";
+    }
+    return null;
+}
+
 export function readConfig(ctx: ExtensionContext): VoiceCallConfig {
     const raw = ctx.config.get<Record<string, unknown>>() ?? {};
     return {

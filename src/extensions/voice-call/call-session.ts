@@ -14,7 +14,7 @@ import {
     type ExtensionWebSocketSocket,
     type SessionObserverHandle,
 } from "@seedagent/sdk";
-import { readConfig, type VoiceCallConfig } from "./config.js";
+import { readConfig, validateApiKeyFormat, type VoiceCallConfig } from "./config.js";
 import {
     connectDeepgramStt,
     connectDeepgramTts,
@@ -69,8 +69,9 @@ export class VoiceCallManager {
     /** 签发一次性 WS 连接票据（仅允许未禁用扩展的普通 Agent 会话）。 */
     async issueTicket(sessionId: string): Promise<{ ok: true; ticket: string; wsPath: string } | { ok: false; error: string; status: number }> {
         const cfg = readConfig(this.ctx);
-        if (!cfg.apiKey) {
-            return { ok: false, error: "尚未填写 Deepgram API Key，请先到扩展设置中配置。", status: 400 };
+        const keyErr = validateApiKeyFormat(cfg.apiKey);
+        if (keyErr) {
+            return { ok: false, error: keyErr, status: 400 };
         }
         const agentId = agentIdForSession(sessionId);
         if (!agentId) {
@@ -135,10 +136,11 @@ export class VoiceCallManager {
         }
 
         const cfg = readConfig(this.ctx);
-        if (!cfg.apiKey) {
+        const keyErr = validateApiKeyFormat(cfg.apiKey);
+        if (keyErr) {
             return {
                 onOpen(ws) {
-                    ws.close(4400, "Missing Deepgram API Key");
+                    ws.close(4400, truncateUtf8(keyErr, 110));
                 },
             };
         }
@@ -249,32 +251,36 @@ class ActiveVoiceCall {
         }
         if (this.closed) return;
 
-        this.stt = connectDeepgramStt(this.ctx.host.createWebSocket, this.cfg, {
-            onReady: () => {
-                this.sttReady = true;
-                this.maybeMarkListening();
-            },
-            onSpeechStart: (transcript) => {
-                this.resetIdleTimer();
-                this.handleUserSpeechStart(transcript);
-            },
-            onTranscriptUpdate: (transcript) => {
-                this.resetIdleTimer();
-                this.sendJson({ type: "transcript", role: "user", text: transcript, final: false });
-            },
-            onTurnEnd: (transcript) => {
-                this.resetIdleTimer();
-                void this.handleUserTurnEnd(transcript);
-            },
-            onError: (msg) => {
-                this.failAndClose(`语音识别连接异常：${msg}`);
-            },
-            onClose: () => {
-                if (!this.closed) this.failAndClose("语音识别连接已断开");
-            },
-        });
+        try {
+            this.stt = connectDeepgramStt(this.ctx.host.createWebSocket, this.cfg, {
+                onReady: () => {
+                    this.sttReady = true;
+                    this.maybeMarkListening();
+                },
+                onSpeechStart: (transcript) => {
+                    this.resetIdleTimer();
+                    this.handleUserSpeechStart(transcript);
+                },
+                onTranscriptUpdate: (transcript) => {
+                    this.resetIdleTimer();
+                    this.sendJson({ type: "transcript", role: "user", text: transcript, final: false });
+                },
+                onTurnEnd: (transcript) => {
+                    this.resetIdleTimer();
+                    void this.handleUserTurnEnd(transcript);
+                },
+                onError: (msg) => {
+                    this.failAndClose(`语音识别连接异常：${msg}`);
+                },
+                onClose: () => {
+                    if (!this.closed) this.failAndClose("语音识别连接已断开");
+                },
+            });
 
-        this.openTts();
+            this.openTts();
+        } catch (err) {
+            this.failAndClose(`初始化语音连接失败：${err instanceof Error ? err.message : String(err)}`);
+        }
     }
 
     onClientMessage(data: string | Uint8Array): void {

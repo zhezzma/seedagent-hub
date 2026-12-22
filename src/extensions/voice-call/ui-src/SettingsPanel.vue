@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { SignalIcon } from "@heroicons/vue/24/outline";
+import { EyeIcon, EyeSlashIcon, SignalIcon } from "@heroicons/vue/24/outline";
 import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
 import ExtensionSettingsShell from "../../../shared/ui/ExtensionSettingsShell.vue";
 
@@ -41,6 +41,7 @@ const testMessage = ref("");
 const testOk = ref(false);
 
 const apiKey = ref("");
+const showApiKey = ref(false);
 const endpoint = ref("api.deepgram.com");
 const listenModel = ref("flux-general-multi-v1.5");
 const language = ref("zh-CN,en");
@@ -194,13 +195,25 @@ onMounted(() => {
                     <span class="label-text font-medium">Deepgram API Key</span>
                 </div>
                 <div class="flex gap-2">
-                    <input
-                        v-model="apiKey"
-                        type="password"
-                        autocomplete="off"
-                        class="input input-bordered input-sm flex-1 font-mono"
-                        :placeholder="tr('填入 Deepgram API Key', 'Enter Deepgram API Key')"
-                    />
+                    <div class="relative flex-1">
+                        <input
+                            v-model="apiKey"
+                            :type="showApiKey ? 'text' : 'password'"
+                            autocomplete="off"
+                            spellcheck="false"
+                            class="input input-bordered input-sm w-full pr-8 font-mono"
+                            :placeholder="tr('填入 Deepgram API Key', 'Enter Deepgram API Key')"
+                        />
+                        <button
+                            type="button"
+                            class="btn btn-ghost btn-xs btn-circle absolute right-1 top-1/2 -translate-y-1/2 text-base-content/60"
+                            :title="showApiKey ? tr('隐藏', 'Hide') : tr('显示', 'Show')"
+                            @click="showApiKey = !showApiKey"
+                        >
+                            <EyeSlashIcon v-if="showApiKey" class="h-3.5 w-3.5" />
+                            <EyeIcon v-else class="h-3.5 w-3.5" />
+                        </button>
+                    </div>
                     <button
                         type="button"
                         class="btn btn-outline btn-sm gap-1.5 shrink-0"
