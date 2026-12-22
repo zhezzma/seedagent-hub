@@ -1,9 +1,9 @@
 /**
  * index.ts — voice-call 扩展入口：
  * - 动态语音口语化 prompt section（仅在当前正通话的会话注入，非通话 0 开销）
- * - REST 路由：GET/PUT /settings、POST /test、POST /ticket
+ * - REST 路由：GET/PUT /settings、POST /test/asr、POST /test/tts、POST /ticket
  * - 扩展私有 WS：/ws/extensions/voice-call/call?ticket=...（wsAuth: "custom"）
- * - sessionObserver 实时捕获 Agent 流式输出并推送给 Flux TTS
+ * - sessionObserver 实时捕获 Agent 流式输出并推送给可插拔 TTS 引擎
  */
 import { Hono } from "hono";
 import { defineExtension, section, type Extension } from "@earendil-works/pi-durable";
@@ -17,17 +17,18 @@ import {
 } from "@seedagent/sdk";
 import { maskSecret, parseJsonBody, resolveMaskedSecret } from "../../shared/model-selection.js";
 import { VoiceCallManager } from "./call-session.js";
+import { clampInt, readConfig, type VoiceCallConfig } from "./config.js";
 import {
-    clampInt,
-    DEEPGRAM_ENDPOINTS,
-    normalizeEndpoint,
-    readConfig,
-    strOr,
-    validateApiKeyFormat,
-    VOICE_PRESETS,
-    type VoiceCallConfig,
-} from "./config.js";
-import { probeDeepgramConnection } from "./deepgram-client.js";
+    ASR_ENGINE_IDS,
+    getAsrProvider,
+    getTtsProvider,
+    isAsrEngineId,
+    isTtsEngineId,
+    listAsrProviderMetas,
+    listTtsProviderMetas,
+    TTS_ENGINE_IDS,
+} from "./providers/registry.js";
+import type { AsrEngineConfig, AsrEngineId, TtsEngineConfig, TtsEngineId } from "./providers/types.js";
 
 const VOICE_MODE_PROMPT = [
     "## 实时语音通话模式",
@@ -62,21 +63,45 @@ export const extension: Extension = defineExtension({
     ],
 });
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+    return value && typeof value === "object" && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : undefined;
+}
+
 function serializeSettings(cfg: VoiceCallConfig) {
+    const asrConfigs = {} as Record<AsrEngineId, AsrEngineConfig & { hasApiKey: boolean }>;
+    for (const id of ASR_ENGINE_IDS) {
+        const entry = cfg.asrConfigs[id];
+        asrConfigs[id] = {
+            ...entry,
+            apiKey: maskSecret(entry.apiKey),
+            hasApiKey: Boolean(entry.apiKey),
+        };
+    }
+
+    const ttsConfigs = {} as Record<TtsEngineId, TtsEngineConfig & { hasApiKey: boolean }>;
+    for (const id of TTS_ENGINE_IDS) {
+        const entry = cfg.ttsConfigs[id];
+        ttsConfigs[id] = {
+            ...entry,
+            apiKey: maskSecret(entry.apiKey),
+            hasApiKey: Boolean(entry.apiKey),
+        };
+    }
+
     return {
-        apiKey: maskSecret(cfg.apiKey),
-        hasApiKey: Boolean(cfg.apiKey),
-        endpoint: cfg.endpoint,
-        listenModel: cfg.listenModel,
-        language: cfg.language,
-        voice: cfg.voice,
+        asrEngine: cfg.asrEngine,
+        ttsEngine: cfg.ttsEngine,
+        asrConfigs,
+        ttsConfigs,
         autoInterrupt: cfg.autoInterrupt,
         voicePrompt: cfg.voicePrompt,
         idleTimeoutSec: cfg.idleTimeoutSec,
         maxSpeakChars: cfg.maxSpeakChars,
-        presets: {
-            endpoints: DEEPGRAM_ENDPOINTS,
-            voices: VOICE_PRESETS,
+        providers: {
+            asr: listAsrProviderMetas(),
+            tts: listTtsProviderMetas(),
         },
     };
 }
@@ -91,18 +116,70 @@ export function createVoiceCallRoutes(ctx: ExtensionContext, manager: VoiceCallM
         if (!parsed.ok) return parsed.response;
         const prev = readConfig(ctx);
         const body = parsed.body;
-        const nextApiKey = resolveMaskedSecret(body.apiKey, prev.apiKey);
-        if (nextApiKey) {
-            const keyErr = validateApiKeyFormat(nextApiKey);
-            if (keyErr) return fail(c, keyErr, 400);
+
+        if (body.asrEngine !== undefined && !isAsrEngineId(body.asrEngine)) {
+            return fail(c, `不支持的 ASR 引擎：${String(body.asrEngine)}`, 400);
         }
-        ctx.config.update((current) => ({
-            ...current,
-            apiKey: nextApiKey,
-            endpoint: body.endpoint !== undefined ? normalizeEndpoint(body.endpoint) : prev.endpoint,
-            listenModel: strOr(body.listenModel, prev.listenModel),
-            language: strOr(body.language, prev.language),
-            voice: strOr(body.voice, prev.voice),
+        if (body.ttsEngine !== undefined && !isTtsEngineId(body.ttsEngine)) {
+            return fail(c, `不支持的 TTS 引擎：${String(body.ttsEngine)}`, 400);
+        }
+
+        const nextAsrEngine: AsrEngineId = isAsrEngineId(body.asrEngine) ? body.asrEngine : prev.asrEngine;
+        const nextTtsEngine: TtsEngineId = isTtsEngineId(body.ttsEngine) ? body.ttsEngine : prev.ttsEngine;
+
+        const submittedAsrMap = asRecord(body.asrConfigs);
+        const nextAsrConfigs = {} as Record<AsrEngineId, AsrEngineConfig>;
+        for (const id of ASR_ENGINE_IDS) {
+            const provider = getAsrProvider(id);
+            const prevEntry = prev.asrConfigs[id];
+            const rawEntry = asRecord(submittedAsrMap?.[id]);
+            if (rawEntry && rawEntry.apiKey !== undefined && typeof rawEntry.apiKey !== "string") {
+                return fail(c, `ASR(${id}) apiKey 必须为字符串`, 400);
+            }
+            const resolvedKey = rawEntry && typeof rawEntry.apiKey === "string"
+                ? resolveMaskedSecret(rawEntry.apiKey, prevEntry.apiKey)
+                : prevEntry.apiKey;
+            const normalized = provider.normalizeConfig(
+                rawEntry ? { ...rawEntry, apiKey: resolvedKey } : undefined,
+                prevEntry,
+            );
+            // 允许留空清空密钥，但填了非空密钥时严格校验格式
+            if (normalized.apiKey) {
+                const err = provider.validateConfig(normalized);
+                if (err) return fail(c, err, 400);
+            }
+            nextAsrConfigs[id] = normalized;
+        }
+
+        const submittedTtsMap = asRecord(body.ttsConfigs);
+        const nextTtsConfigs = {} as Record<TtsEngineId, TtsEngineConfig>;
+        for (const id of TTS_ENGINE_IDS) {
+            const provider = getTtsProvider(id);
+            const prevEntry = prev.ttsConfigs[id];
+            const rawEntry = asRecord(submittedTtsMap?.[id]);
+            if (rawEntry && rawEntry.apiKey !== undefined && typeof rawEntry.apiKey !== "string") {
+                return fail(c, `TTS(${id}) apiKey 必须为字符串`, 400);
+            }
+            const resolvedKey = rawEntry && typeof rawEntry.apiKey === "string"
+                ? resolveMaskedSecret(rawEntry.apiKey, prevEntry.apiKey)
+                : prevEntry.apiKey;
+            const normalized = provider.normalizeConfig(
+                rawEntry ? { ...rawEntry, apiKey: resolvedKey } : undefined,
+                prevEntry,
+            );
+            if (normalized.apiKey) {
+                const err = provider.validateConfig(normalized);
+                if (err) return fail(c, err, 400);
+            }
+            nextTtsConfigs[id] = normalized;
+        }
+
+        // 直接写规范化后的新结构，不保留旧扁平字段
+        const nextConfig: VoiceCallConfig = {
+            asrEngine: nextAsrEngine,
+            ttsEngine: nextTtsEngine,
+            asrConfigs: nextAsrConfigs,
+            ttsConfigs: nextTtsConfigs,
             autoInterrupt: typeof body.autoInterrupt === "boolean" ? body.autoInterrupt : prev.autoInterrupt,
             voicePrompt: typeof body.voicePrompt === "boolean" ? body.voicePrompt : prev.voicePrompt,
             idleTimeoutSec: body.idleTimeoutSec !== undefined
@@ -111,28 +188,61 @@ export function createVoiceCallRoutes(ctx: ExtensionContext, manager: VoiceCallM
             maxSpeakChars: body.maxSpeakChars !== undefined
                 ? clampInt(body.maxSpeakChars, prev.maxSpeakChars, 100, 4000)
                 : prev.maxSpeakChars,
-        }));
+        };
+        ctx.config.update(() => nextConfig as unknown as Record<string, unknown>);
         return reply(c, serializeSettings(readConfig(ctx)));
     });
 
-    app.post("/test", async (c) => {
+    app.post("/test/asr", async (c) => {
+        const parsed = await parseJsonBody(c);
+        if (!parsed.ok) return parsed.response;
         const prev = readConfig(ctx);
-        let probeCfg = prev;
-        // 允许在未点保存前直接拿当前表单草稿测试连通性
-        if (c.req.header("content-type")?.includes("application/json")) {
-            const parsed = await parseJsonBody(c);
-            if (!parsed.ok) return parsed.response;
-            const body = parsed.body;
-            probeCfg = {
-                ...prev,
-                apiKey: body.apiKey !== undefined ? resolveMaskedSecret(body.apiKey, prev.apiKey) : prev.apiKey,
-                endpoint: body.endpoint !== undefined ? normalizeEndpoint(body.endpoint) : prev.endpoint,
-                listenModel: strOr(body.listenModel, prev.listenModel),
-                language: strOr(body.language, prev.language),
-                voice: strOr(body.voice, prev.voice),
-            };
+        const body = parsed.body;
+        const engine = body.engine !== undefined ? body.engine : prev.asrEngine;
+        if (!isAsrEngineId(engine)) {
+            return fail(c, `不支持的 ASR 引擎：${String(engine)}`, 400);
         }
-        const result = await probeDeepgramConnection(ctx.host.createWebSocket, probeCfg);
+        const provider = getAsrProvider(engine);
+        const prevEntry = prev.asrConfigs[engine];
+        const rawEntry = asRecord(body.config);
+        if (rawEntry && rawEntry.apiKey !== undefined && typeof rawEntry.apiKey !== "string") {
+            return fail(c, `ASR(${engine}) apiKey 必须为字符串`, 400);
+        }
+        const resolvedKey = rawEntry && typeof rawEntry.apiKey === "string"
+            ? resolveMaskedSecret(rawEntry.apiKey, prevEntry.apiKey)
+            : prevEntry.apiKey;
+        const probeCfg = provider.normalizeConfig(
+            rawEntry ? { ...rawEntry, apiKey: resolvedKey } : undefined,
+            prevEntry,
+        );
+        const result = await provider.probe(ctx.host.createWebSocket, probeCfg);
+        if (!result.ok) return fail(c, result.error, 400);
+        return reply(c, { latencyMs: result.latencyMs });
+    });
+
+    app.post("/test/tts", async (c) => {
+        const parsed = await parseJsonBody(c);
+        if (!parsed.ok) return parsed.response;
+        const prev = readConfig(ctx);
+        const body = parsed.body;
+        const engine = body.engine !== undefined ? body.engine : prev.ttsEngine;
+        if (!isTtsEngineId(engine)) {
+            return fail(c, `不支持的 TTS 引擎：${String(engine)}`, 400);
+        }
+        const provider = getTtsProvider(engine);
+        const prevEntry = prev.ttsConfigs[engine];
+        const rawEntry = asRecord(body.config);
+        if (rawEntry && rawEntry.apiKey !== undefined && typeof rawEntry.apiKey !== "string") {
+            return fail(c, `TTS(${engine}) apiKey 必须为字符串`, 400);
+        }
+        const resolvedKey = rawEntry && typeof rawEntry.apiKey === "string"
+            ? resolveMaskedSecret(rawEntry.apiKey, prevEntry.apiKey)
+            : prevEntry.apiKey;
+        const probeCfg = provider.normalizeConfig(
+            rawEntry ? { ...rawEntry, apiKey: resolvedKey } : undefined,
+            prevEntry,
+        );
+        const result = await provider.probe(ctx.host.createWebSocket, probeCfg);
         if (!result.ok) return fail(c, result.error, 400);
         return reply(c, { latencyMs: result.latencyMs });
     });

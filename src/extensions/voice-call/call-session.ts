@@ -4,7 +4,7 @@
  * 职责：
  * 1. 签发/核销 15 秒一次性 256-bit WS 票据（避免把宿主 BEARER_TOKEN 暴露给前端或 URL）
  * 2. 维护活跃通话注册表（同会话单活，方便动态语音 prompt section 判断与 session.purge 清理）
- * 3. 单条客户端 WS ↔ Deepgram STT/TTS ↔ SeedAgent 会话（sessionObserver / prompt / steer / abort）
+ * 3. 单条客户端 WS ↔ 可插拔 ASR/TTS Provider ↔ SeedAgent 会话（sessionObserver / prompt / steer / abort）
  */
 import { randomBytes } from "node:crypto";
 import {
@@ -14,13 +14,15 @@ import {
     type ExtensionWebSocketSocket,
     type SessionObserverHandle,
 } from "@seedagent/sdk";
-import { readConfig, validateApiKeyFormat, type VoiceCallConfig } from "./config.js";
 import {
-    connectDeepgramStt,
-    connectDeepgramTts,
-    type DeepgramSttHandle,
-    type DeepgramTtsHandle,
-} from "./deepgram-client.js";
+    getActiveAsrConfig,
+    getActiveTtsConfig,
+    readConfig,
+    validateActiveCallConfig,
+    type VoiceCallConfig,
+} from "./config.js";
+import { getAsrProvider, getTtsProvider } from "./providers/registry.js";
+import type { AsrSessionHandle, TtsSessionHandle } from "./providers/types.js";
 import { StreamSpeechSanitizer } from "./speech-sanitizer.js";
 
 export type CallState =
@@ -69,9 +71,9 @@ export class VoiceCallManager {
     /** 签发一次性 WS 连接票据（仅允许未禁用扩展的普通 Agent 会话）。 */
     async issueTicket(sessionId: string): Promise<{ ok: true; ticket: string; wsPath: string } | { ok: false; error: string; status: number }> {
         const cfg = readConfig(this.ctx);
-        const keyErr = validateApiKeyFormat(cfg.apiKey);
-        if (keyErr) {
-            return { ok: false, error: keyErr, status: 400 };
+        const cfgErr = validateActiveCallConfig(cfg);
+        if (cfgErr) {
+            return { ok: false, error: cfgErr, status: 400 };
         }
         const agentId = agentIdForSession(sessionId);
         if (!agentId) {
@@ -136,11 +138,11 @@ export class VoiceCallManager {
         }
 
         const cfg = readConfig(this.ctx);
-        const keyErr = validateApiKeyFormat(cfg.apiKey);
-        if (keyErr) {
+        const cfgErr = validateActiveCallConfig(cfg);
+        if (cfgErr) {
             return {
                 onOpen(ws) {
-                    ws.close(4400, truncateUtf8(keyErr, 110));
+                    ws.close(4400, truncateUtf8(cfgErr, 110));
                 },
             };
         }
@@ -195,8 +197,8 @@ export class VoiceCallManager {
 }
 
 class ActiveVoiceCall {
-    private stt: DeepgramSttHandle | null = null;
-    private tts: DeepgramTtsHandle | null = null;
+    private stt: AsrSessionHandle | null = null;
+    private tts: TtsSessionHandle | null = null;
     private readonly sanitizer: StreamSpeechSanitizer;
     private state: CallState = "connecting";
     private closed = false;
@@ -207,7 +209,7 @@ class ActiveVoiceCall {
     private suppressCurrentRun = false;
     private pendingAbort: Promise<void> | null = null;
     private runningTools = new Set<string>();
-    /** Deepgram 服务端是否仍在本轮合成中（Speak 已发、尚未 SpeechMetadata/SpeechInterrupted）。 */
+    /** TTS 服务端是否仍在本轮合成中（Speak 已发、尚未 SpeechEnd/Interrupted）。 */
     private ttsGenerating = false;
     /** 浏览器端 AudioBufferSourceNode 播放队列是否仍有余音在播（由客户端 playback_ended 收敛）。 */
     private clientPlaying = false;
@@ -252,7 +254,9 @@ class ActiveVoiceCall {
         if (this.closed) return;
 
         try {
-            this.stt = connectDeepgramStt(this.ctx.host.createWebSocket, this.cfg, {
+            const asrProvider = getAsrProvider(this.cfg.asrEngine);
+            const asrCfg = getActiveAsrConfig(this.cfg);
+            this.stt = asrProvider.connect(this.ctx.host.createWebSocket, asrCfg, {
                 onReady: () => {
                     this.sttReady = true;
                     this.maybeMarkListening();
@@ -534,7 +538,9 @@ class ActiveVoiceCall {
     }
 
     private openTts(): void {
-        this.tts = connectDeepgramTts(this.ctx.host.createWebSocket, this.cfg, {
+        const ttsProvider = getTtsProvider(this.cfg.ttsEngine);
+        const ttsCfg = getActiveTtsConfig(this.cfg);
+        this.tts = ttsProvider.connect(this.ctx.host.createWebSocket, ttsCfg, {
             onReady: () => {
                 this.ttsReady = true;
                 this.maybeMarkListening();
@@ -634,7 +640,7 @@ class ActiveVoiceCall {
         }
     }
 
-    private ensureTtsConnected(): DeepgramTtsHandle | null {
+    private ensureTtsConnected(): TtsSessionHandle | null {
         if (this.closed) return null;
         if (!this.tts || !this.tts.isOpen) {
             this.openTts();

@@ -1,66 +1,128 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { EyeIcon, EyeSlashIcon, SignalIcon } from "@heroicons/vue/24/outline";
+import {
+    EyeIcon,
+    EyeSlashIcon,
+    MicrophoneIcon,
+    SignalIcon,
+    SpeakerWaveIcon,
+} from "@heroicons/vue/24/outline";
 import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
 import ExtensionSettingsShell from "../../../shared/ui/ExtensionSettingsShell.vue";
 
-interface VoicePreset {
+interface PresetOption {
     value: string;
     labelZh: string;
     labelEn: string;
 }
 
-interface SettingsPayload {
+interface AsrProviderMeta {
+    id: string;
+    labelZh: string;
+    labelEn: string;
+    endpoints: string[];
+    models: PresetOption[];
+}
+
+interface TtsProviderMeta {
+    id: string;
+    labelZh: string;
+    labelEn: string;
+    endpoints: string[];
+    voices: PresetOption[];
+}
+
+interface AsrEngineForm {
+    engine: string;
     apiKey: string;
-    hasApiKey: boolean;
     endpoint: string;
-    listenModel: string;
+    model: string;
     language: string;
+}
+
+interface TtsEngineForm {
+    engine: string;
+    apiKey: string;
+    endpoint: string;
+    model: string;
     voice: string;
+}
+
+interface SettingsPayload {
+    asrEngine: string;
+    ttsEngine: string;
+    asrConfigs: Record<string, AsrEngineForm & { hasApiKey?: boolean }>;
+    ttsConfigs: Record<string, TtsEngineForm & { hasApiKey?: boolean }>;
     autoInterrupt: boolean;
     voicePrompt: boolean;
     idleTimeoutSec: number;
     maxSpeakChars: number;
-    presets?: {
-        endpoints: string[];
-        voices: VoicePreset[];
+    providers: {
+        asr: AsrProviderMeta[];
+        tts: TtsProviderMeta[];
     };
 }
+
+type SettingsTab = "asr" | "tts";
 
 const ctx = useHostContext();
 const tr = (zh: string, en: string) => pickLocaleText(ctx.locale, { zh, en });
 
+const activeTab = ref<SettingsTab>("asr");
 const loading = ref(true);
 const saving = ref(false);
-const testing = ref(false);
 const error = ref("");
 const statusMessage = ref("");
 const statusKind = ref<"info" | "success" | "error" | "warning">("info");
-// 独立展示连接测试结果，避免未保存（dirty=true）时被 ExtensionSettingsShell 的保存状态栏隐藏
-const testMessage = ref("");
-const testOk = ref(false);
 
-const apiKey = ref("");
-const showApiKey = ref(false);
-const endpoint = ref("api.deepgram.com");
-const listenModel = ref("flux-general-multi-v1.5");
-const language = ref("zh-CN,en");
-const voice = ref("flux-lijuan-zh");
+// ASR / TTS 独立连接测试状态（未保存也可直接拿当前草稿探测）
+const testingAsr = ref(false);
+const asrTestMessage = ref("");
+const asrTestOk = ref(false);
+
+const testingTts = ref(false);
+const ttsTestMessage = ref("");
+const ttsTestOk = ref(false);
+
+const showAsrKey = ref(false);
+const showTtsKey = ref(false);
+
+const asrEngine = ref("deepgram");
+const ttsEngine = ref("deepgram");
+const asrConfigs = ref<Record<string, AsrEngineForm>>({});
+const ttsConfigs = ref<Record<string, TtsEngineForm>>({});
+const asrProviders = ref<AsrProviderMeta[]>([]);
+const ttsProviders = ref<TtsProviderMeta[]>([]);
+
 const autoInterrupt = ref(true);
 const voicePrompt = ref(true);
 const idleTimeoutSec = ref<number | string>(180);
 const maxSpeakChars = ref<number | string>(800);
-
-const endpoints = ref<string[]>(["api.deepgram.com", "api.eu.deepgram.com", "api.au.deepgram.com"]);
-const voices = ref<VoicePreset[]>([]);
 const savedSnapshot = ref("");
 
-const hasCustomVoice = computed(
-    () => Boolean(voice.value) && !voices.value.some((v) => v.value === voice.value),
+const activeAsrMeta = computed(
+    () => asrProviders.value.find((p) => p.id === asrEngine.value) ?? asrProviders.value[0],
 );
-const hasCustomListenModel = computed(
-    () => Boolean(listenModel.value) && listenModel.value !== "flux-general-multi-v1.5" && listenModel.value !== "nova-3",
+const activeTtsMeta = computed(
+    () => ttsProviders.value.find((p) => p.id === ttsEngine.value) ?? ttsProviders.value[0],
 );
+const activeAsrForm = computed<AsrEngineForm | undefined>(() => asrConfigs.value[asrEngine.value]);
+const activeTtsForm = computed<TtsEngineForm | undefined>(() => ttsConfigs.value[ttsEngine.value]);
+
+const hasCustomAsrModel = computed(() => {
+    const model = activeAsrForm.value?.model;
+    const models = activeAsrMeta.value?.models ?? [];
+    return Boolean(model) && !models.some((m) => m.value === model);
+});
+
+const hasCustomTtsVoice = computed(() => {
+    const voice = activeTtsForm.value?.voice;
+    const voices = activeTtsMeta.value?.voices ?? [];
+    return Boolean(voice) && !voices.some((v) => v.value === voice);
+});
+
+const asrReady = computed(() => Boolean(activeAsrForm.value?.apiKey.trim()));
+const ttsReady = computed(() => Boolean(activeTtsForm.value?.apiKey.trim()));
 
 const normalizeNumInput = (val: number | string, fallback: number): number => {
     if (val === "" || val === null || val === undefined) return fallback;
@@ -70,49 +132,70 @@ const normalizeNumInput = (val: number | string, fallback: number): number => {
 
 const currentSnapshot = () =>
     JSON.stringify({
-        apiKey: apiKey.value,
-        endpoint: endpoint.value,
-        listenModel: listenModel.value,
-        language: language.value,
-        voice: voice.value,
+        asrEngine: asrEngine.value,
+        ttsEngine: ttsEngine.value,
+        asrConfigs: asrConfigs.value,
+        ttsConfigs: ttsConfigs.value,
         autoInterrupt: autoInterrupt.value,
         voicePrompt: voicePrompt.value,
         idleTimeoutSec: normalizeNumInput(idleTimeoutSec.value, 180),
         maxSpeakChars: normalizeNumInput(maxSpeakChars.value, 800),
     });
 
-const dirty = computed(() => !loading.value && currentSnapshot() !== savedSnapshot.value);
+const dirty = computed(() => !loading.value && savedSnapshot.value !== "" && currentSnapshot() !== savedSnapshot.value);
 
-function applyPayload(data: SettingsPayload) {
-    apiKey.value = data.apiKey ?? "";
-    endpoint.value = data.endpoint || "api.deepgram.com";
-    listenModel.value = data.listenModel || "flux-general-multi-v1.5";
-    language.value = data.language || "zh-CN,en";
-    voice.value = data.voice || "flux-lijuan-zh";
-    autoInterrupt.value = data.autoInterrupt !== false;
-    voicePrompt.value = data.voicePrompt !== false;
-    idleTimeoutSec.value = Number(data.idleTimeoutSec ?? 180);
-    maxSpeakChars.value = Number(data.maxSpeakChars ?? 800);
-    if (data.presets?.endpoints?.length) endpoints.value = data.presets.endpoints;
-    if (data.presets?.voices?.length) voices.value = data.presets.voices;
+function applyPayload(data: SettingsPayload): void {
+    asrProviders.value = data.providers?.asr ?? [];
+    ttsProviders.value = data.providers?.tts ?? [];
+    asrEngine.value = data.asrEngine || asrProviders.value[0]?.id || "deepgram";
+    ttsEngine.value = data.ttsEngine || ttsProviders.value[0]?.id || "deepgram";
+
+    const nextAsr: Record<string, AsrEngineForm> = {};
+    for (const [id, entry] of Object.entries(data.asrConfigs ?? {})) {
+        nextAsr[id] = {
+            engine: id,
+            apiKey: entry.apiKey ?? "",
+            endpoint: entry.endpoint ?? "",
+            model: entry.model ?? "",
+            language: entry.language ?? "",
+        };
+    }
+    asrConfigs.value = nextAsr;
+
+    const nextTts: Record<string, TtsEngineForm> = {};
+    for (const [id, entry] of Object.entries(data.ttsConfigs ?? {})) {
+        nextTts[id] = {
+            engine: id,
+            apiKey: entry.apiKey ?? "",
+            endpoint: entry.endpoint ?? "",
+            model: entry.model ?? "",
+            voice: entry.voice ?? "",
+        };
+    }
+    ttsConfigs.value = nextTts;
+
+    autoInterrupt.value = data.autoInterrupt ?? true;
+    voicePrompt.value = data.voicePrompt ?? true;
+    idleTimeoutSec.value = data.idleTimeoutSec ?? 180;
+    maxSpeakChars.value = data.maxSpeakChars ?? 800;
     savedSnapshot.value = currentSnapshot();
 }
 
-async function loadSettings() {
+async function loadSettings(): Promise<void> {
     loading.value = true;
     error.value = "";
     statusMessage.value = "";
     try {
         const data = await ctx.api.ext<SettingsPayload>("/settings", { silent: true });
         applyPayload(data);
-    } catch (e: unknown) {
-        error.value = e instanceof Error ? e.message : tr("加载设置失败", "Failed to load settings");
+    } catch (err) {
+        error.value = err instanceof Error ? err.message : String(err);
     } finally {
         loading.value = false;
     }
 }
 
-async function saveSettings() {
+async function saveSettings(): Promise<void> {
     if (saving.value) return;
     saving.value = true;
     statusMessage.value = "";
@@ -120,11 +203,10 @@ async function saveSettings() {
         const data = await ctx.api.ext<SettingsPayload>("/settings", {
             method: "PUT",
             body: {
-                apiKey: apiKey.value,
-                endpoint: endpoint.value,
-                listenModel: listenModel.value,
-                language: language.value,
-                voice: voice.value,
+                asrEngine: asrEngine.value,
+                ttsEngine: ttsEngine.value,
+                asrConfigs: asrConfigs.value,
+                ttsConfigs: ttsConfigs.value,
                 autoInterrupt: autoInterrupt.value,
                 voicePrompt: voicePrompt.value,
                 idleTimeoutSec: normalizeNumInput(idleTimeoutSec.value, 180),
@@ -134,41 +216,60 @@ async function saveSettings() {
         });
         applyPayload(data);
         statusKind.value = "success";
-        statusMessage.value = tr("设置已保存", "Settings saved");
-    } catch (e: unknown) {
+        statusMessage.value = tr("配置已保存", "Settings saved");
+    } catch (err) {
         statusKind.value = "error";
-        statusMessage.value = e instanceof Error ? e.message : tr("保存失败", "Failed to save");
+        statusMessage.value = err instanceof Error ? err.message : String(err);
     } finally {
         saving.value = false;
     }
 }
 
-async function testConnection() {
-    if (testing.value) return;
-    testing.value = true;
-    testMessage.value = "";
+async function testAsrConnection(): Promise<void> {
+    const form = activeAsrForm.value;
+    if (!form || testingAsr.value) return;
+    testingAsr.value = true;
+    asrTestMessage.value = "";
     try {
-        const res = await ctx.api.ext<{ latencyMs: number }>("/test", {
+        const res = await ctx.api.ext<{ latencyMs: number }>("/test/asr", {
             method: "POST",
-            body: {
-                apiKey: apiKey.value,
-                endpoint: endpoint.value,
-                listenModel: listenModel.value,
-                language: language.value,
-                voice: voice.value,
-            },
+            body: { engine: asrEngine.value, config: form },
             silent: true,
         });
-        testOk.value = true;
-        testMessage.value = tr(
-            `Deepgram STT + TTS 连通正常（${res.latencyMs}ms）`,
-            `Deepgram STT + TTS connected (${res.latencyMs}ms)`,
+        asrTestOk.value = true;
+        asrTestMessage.value = tr(
+            `ASR 连接正常（延迟 ${res.latencyMs}ms）`,
+            `ASR connected (${res.latencyMs}ms)`,
         );
-    } catch (e: unknown) {
-        testOk.value = false;
-        testMessage.value = e instanceof Error ? e.message : tr("连接测试失败", "Connection test failed");
+    } catch (err) {
+        asrTestOk.value = false;
+        asrTestMessage.value = err instanceof Error ? err.message : String(err);
     } finally {
-        testing.value = false;
+        testingAsr.value = false;
+    }
+}
+
+async function testTtsConnection(): Promise<void> {
+    const form = activeTtsForm.value;
+    if (!form || testingTts.value) return;
+    testingTts.value = true;
+    ttsTestMessage.value = "";
+    try {
+        const res = await ctx.api.ext<{ latencyMs: number }>("/test/tts", {
+            method: "POST",
+            body: { engine: ttsEngine.value, config: form },
+            silent: true,
+        });
+        ttsTestOk.value = true;
+        ttsTestMessage.value = tr(
+            `TTS 连接正常（延迟 ${res.latencyMs}ms）`,
+            `TTS connected (${res.latencyMs}ms)`,
+        );
+    } catch (err) {
+        ttsTestOk.value = false;
+        ttsTestMessage.value = err instanceof Error ? err.message : String(err);
+    } finally {
+        testingTts.value = false;
     }
 }
 
@@ -180,173 +281,314 @@ onMounted(() => {
 <template>
     <ExtensionSettingsShell
         :loading="loading"
-        :saving="saving"
         :error="error"
         :dirty="dirty"
+        :saving="saving"
         :status-message="statusMessage"
         :status-kind="statusKind"
-        @save="saveSettings"
         @retry="loadSettings"
+        @save="saveSettings"
     >
-        <!-- 基础连接配置 -->
-        <div class="flex flex-col gap-3">
-            <label class="form-control w-full">
-                <div class="label py-1">
-                    <span class="label-text font-medium">Deepgram API Key</span>
-                </div>
+        <!-- ASR / TTS 双 Tab 切换 -->
+        <div role="tablist" class="tabs tabs-box tabs-sm w-fit">
+            <button
+                type="button"
+                role="tab"
+                class="tab gap-1.5"
+                :class="{ 'tab-active': activeTab === 'asr' }"
+                @click="activeTab = 'asr'"
+            >
+                <MicrophoneIcon class="h-3.5 w-3.5" />
+                <span>{{ tr("语音识别 (ASR)", "Speech Recognition (ASR)") }}</span>
+                <span
+                    class="h-1.5 w-1.5 rounded-full"
+                    :class="asrReady ? 'bg-success' : 'bg-warning'"
+                    :title="asrReady ? tr('已配置密钥', 'Key configured') : tr('未配置密钥', 'Key missing')"
+                />
+            </button>
+            <button
+                type="button"
+                role="tab"
+                class="tab gap-1.5"
+                :class="{ 'tab-active': activeTab === 'tts' }"
+                @click="activeTab = 'tts'"
+            >
+                <SpeakerWaveIcon class="h-3.5 w-3.5" />
+                <span>{{ tr("语音合成 (TTS)", "Speech Synthesis (TTS)") }}</span>
+                <span
+                    class="h-1.5 w-1.5 rounded-full"
+                    :class="ttsReady ? 'bg-success' : 'bg-warning'"
+                    :title="ttsReady ? tr('已配置密钥', 'Key configured') : tr('未配置密钥', 'Key missing')"
+                />
+            </button>
+        </div>
+
+        <!-- Tab 1: ASR 语音识别 -->
+        <div
+            v-if="activeTab === 'asr' && activeAsrForm && activeAsrMeta"
+            class="rounded-box border border-base-300 bg-base-200/40 p-4 flex flex-col gap-3.5"
+        >
+            <div class="flex flex-col gap-1.5">
+                <span class="text-xs font-medium text-base-content/85">
+                    {{ tr("识别引擎", "ASR Engine") }}
+                </span>
+                <select
+                    v-model="asrEngine"
+                    class="select select-bordered select-sm w-full"
+                    :disabled="saving"
+                    @change="asrTestMessage = ''"
+                >
+                    <option v-for="p in asrProviders" :key="p.id" :value="p.id">
+                        {{ tr(p.labelZh, p.labelEn) }}
+                    </option>
+                </select>
+            </div>
+
+            <div class="flex flex-col gap-1.5">
+                <span class="text-xs font-medium text-base-content/85">
+                    {{ tr("API Key（ASR 专用）", "API Key (ASR)") }}
+                </span>
                 <div class="flex gap-2">
-                    <div class="relative flex-1">
+                    <div class="relative flex-1 min-w-0">
                         <input
-                            v-model="apiKey"
-                            :type="showApiKey ? 'text' : 'password'"
+                            v-model="activeAsrForm.apiKey"
+                            :type="showAsrKey ? 'text' : 'password'"
                             autocomplete="off"
                             spellcheck="false"
-                            class="input input-bordered input-sm w-full pr-8 font-mono"
-                            :placeholder="tr('填入 Deepgram API Key', 'Enter Deepgram API Key')"
+                            :placeholder="tr(`填写 ${activeAsrMeta.labelZh} 的 API Key`, `Enter API Key for ${activeAsrMeta.labelEn}`)"
+                            class="input input-bordered input-sm w-full pr-9"
+                            :disabled="saving"
                         />
                         <button
                             type="button"
-                            class="btn btn-ghost btn-xs btn-circle absolute right-1 top-1/2 -translate-y-1/2 text-base-content/60"
-                            :title="showApiKey ? tr('隐藏', 'Hide') : tr('显示', 'Show')"
-                            @click="showApiKey = !showApiKey"
+                            class="btn btn-ghost btn-xs btn-square absolute right-1 top-1/2 -translate-y-1/2 text-base-content/60 hover:text-base-content"
+                            :aria-label="showAsrKey ? tr('隐藏密钥', 'Hide key') : tr('显示密钥', 'Show key')"
+                            @click="showAsrKey = !showAsrKey"
                         >
-                            <EyeSlashIcon v-if="showApiKey" class="h-3.5 w-3.5" />
+                            <EyeSlashIcon v-if="showAsrKey" class="h-3.5 w-3.5" />
                             <EyeIcon v-else class="h-3.5 w-3.5" />
                         </button>
                     </div>
                     <button
                         type="button"
-                        class="btn btn-outline btn-sm gap-1.5 shrink-0"
-                        :disabled="testing"
-                        @click="testConnection"
+                        class="btn btn-sm btn-outline gap-1.5 shrink-0"
+                        :disabled="testingAsr || saving"
+                        @click="testAsrConnection"
                     >
-                        <span v-if="testing" class="loading loading-spinner loading-xs" />
-                        <SignalIcon v-else class="h-4 w-4" />
-                        <span>{{ tr("测试连接", "Test") }}</span>
+                        <span v-if="testingAsr" class="loading loading-spinner loading-xs" />
+                        <SignalIcon v-else class="h-3.5 w-3.5" />
+                        <span>{{ tr("测试 ASR", "Test ASR") }}</span>
                     </button>
                 </div>
                 <p
-                    v-if="testMessage"
-                    class="mt-1.5 text-xs break-words"
-                    :class="testOk ? 'text-success' : 'text-error'"
+                    v-if="asrTestMessage"
+                    class="text-xs break-all"
+                    :class="asrTestOk ? 'text-success' : 'text-error'"
                 >
-                    {{ testMessage }}
+                    {{ asrTestMessage }}
                 </p>
-            </label>
+            </div>
 
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <label class="form-control w-full">
-                    <div class="label py-1">
-                        <span class="label-text font-medium">{{ tr("朗读音色（Flux TTS）", "Voice (Flux TTS)") }}</span>
-                    </div>
-                    <select v-model="voice" class="select select-bordered select-sm w-full">
-                        <option v-if="hasCustomVoice" :value="voice">
-                            {{ voice }} ({{ tr("自定义", "Custom") }})
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <label class="flex flex-col gap-1.5">
+                    <span class="text-xs font-medium text-base-content/85">
+                        {{ tr("识别模型", "Recognition Model") }}
+                    </span>
+                    <select v-model="activeAsrForm.model" class="select select-bordered select-sm w-full" :disabled="saving">
+                        <option v-if="hasCustomAsrModel" :value="activeAsrForm.model">
+                            {{ activeAsrForm.model }}（{{ tr("自定义", "Custom") }}）
                         </option>
-                        <option
-                            v-for="item in voices"
-                            :key="item.value"
-                            :value="item.value"
-                        >
-                            {{ tr(item.labelZh, item.labelEn) }}
+                        <option v-for="m in activeAsrMeta.models" :key="m.value" :value="m.value">
+                            {{ tr(m.labelZh, m.labelEn) }}
                         </option>
                     </select>
                 </label>
 
-                <label class="form-control w-full">
-                    <div class="label py-1">
-                        <span class="label-text font-medium">{{ tr("识别语言提示", "Language hints") }}</span>
-                    </div>
+                <label class="flex flex-col gap-1.5">
+                    <span class="text-xs font-medium text-base-content/85">
+                        {{ tr("语言提示", "Language Hints") }}
+                    </span>
                     <input
-                        v-model="language"
+                        v-model="activeAsrForm.language"
                         type="text"
-                        class="input input-bordered input-sm w-full"
                         placeholder="zh-CN,en"
+                        class="input input-bordered input-sm w-full"
+                        :disabled="saving"
                     />
                 </label>
             </div>
 
-            <div class="flex flex-col gap-2 pt-1">
-                <label class="flex items-center justify-between gap-3 cursor-pointer">
-                    <div>
-                        <div class="font-medium">{{ tr("开口自动打断 AI", "Auto-interrupt AI when speaking") }}</div>
-                        <div class="text-xs text-base-content/60">
-                            {{ tr("AI 播报时开口立即停播；若正在执行工具则自动平滑补充不强杀任务", "Stops playback on speech; safely steers when tools are running") }}
-                        </div>
-                    </div>
-                    <input v-model="autoInterrupt" type="checkbox" class="toggle toggle-primary toggle-sm" />
-                </label>
+            <label class="flex flex-col gap-1.5">
+                <span class="text-xs font-medium text-base-content/85">
+                    {{ tr("服务节点", "API Endpoint") }}
+                </span>
+                <select v-model="activeAsrForm.endpoint" class="select select-bordered select-sm w-full" :disabled="saving">
+                    <option v-for="ep in activeAsrMeta.endpoints" :key="ep" :value="ep">{{ ep }}</option>
+                </select>
+            </label>
+        </div>
 
-                <label class="flex items-center justify-between gap-3 cursor-pointer">
-                    <div>
-                        <div class="font-medium">{{ tr("通话时启用口语风格提示", "Spoken style prompt during call") }}</div>
-                        <div class="text-xs text-base-content/60">
-                            {{ tr("仅在通话期间让 Agent 回答更精炼自然，代码仍照常输出到聊天流", "Concise spoken replies only while in a call; code still renders in chat") }}
-                        </div>
-                    </div>
-                    <input v-model="voicePrompt" type="checkbox" class="toggle toggle-primary toggle-sm" />
-                </label>
+        <!-- Tab 2: TTS 语音合成 -->
+        <div
+            v-if="activeTab === 'tts' && activeTtsForm && activeTtsMeta"
+            class="rounded-box border border-base-300 bg-base-200/40 p-4 flex flex-col gap-3.5"
+        >
+            <div class="flex flex-col gap-1.5">
+                <span class="text-xs font-medium text-base-content/85">
+                    {{ tr("合成引擎", "TTS Engine") }}
+                </span>
+                <select
+                    v-model="ttsEngine"
+                    class="select select-bordered select-sm w-full"
+                    :disabled="saving"
+                    @change="ttsTestMessage = ''"
+                >
+                    <option v-for="p in ttsProviders" :key="p.id" :value="p.id">
+                        {{ tr(p.labelZh, p.labelEn) }}
+                    </option>
+                </select>
             </div>
 
-            <!-- 进阶参数折叠区 -->
-            <details class="collapse collapse-arrow border border-base-300 bg-base-200/40 rounded-lg mt-1">
-                <summary class="collapse-title text-xs font-medium min-h-0 py-2.5">
-                    {{ tr("高级选项（节点 / 模型 / 超时）", "Advanced (Endpoint / Model / Limits)") }}
-                </summary>
-                <div class="collapse-content flex flex-col gap-3 pt-1">
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <label class="form-control w-full">
-                            <div class="label py-1">
-                                <span class="label-text text-xs">{{ tr("Deepgram 节点", "Endpoint") }}</span>
-                            </div>
-                            <select v-model="endpoint" class="select select-bordered select-sm w-full">
-                                <option v-for="ep in endpoints" :key="ep" :value="ep">{{ ep }}</option>
-                            </select>
-                        </label>
-
-                        <label class="form-control w-full">
-                            <div class="label py-1">
-                                <span class="label-text text-xs">{{ tr("识别模型", "STT Model") }}</span>
-                            </div>
-                            <select v-model="listenModel" class="select select-bordered select-sm w-full">
-                                <option v-if="hasCustomListenModel" :value="listenModel">
-                                    {{ listenModel }} ({{ tr("自定义", "Custom") }})
-                                </option>
-                                <option value="flux-general-multi-v1.5">flux-general-multi-v1.5（推荐 · 中英低延迟）</option>
-                                <option value="nova-3">nova-3（传统多语种）</option>
-                            </select>
-                        </label>
+            <div class="flex flex-col gap-1.5">
+                <span class="text-xs font-medium text-base-content/85">
+                    {{ tr("API Key（TTS 专用）", "API Key (TTS)") }}
+                </span>
+                <div class="flex gap-2">
+                    <div class="relative flex-1 min-w-0">
+                        <input
+                            v-model="activeTtsForm.apiKey"
+                            :type="showTtsKey ? 'text' : 'password'"
+                            autocomplete="off"
+                            spellcheck="false"
+                            :placeholder="tr(`填写 ${activeTtsMeta.labelZh} 的 API Key`, `Enter API Key for ${activeTtsMeta.labelEn}`)"
+                            class="input input-bordered input-sm w-full pr-9"
+                            :disabled="saving"
+                        />
+                        <button
+                            type="button"
+                            class="btn btn-ghost btn-xs btn-square absolute right-1 top-1/2 -translate-y-1/2 text-base-content/60 hover:text-base-content"
+                            :aria-label="showTtsKey ? tr('隐藏密钥', 'Hide key') : tr('显示密钥', 'Show key')"
+                            @click="showTtsKey = !showTtsKey"
+                        >
+                            <EyeSlashIcon v-if="showTtsKey" class="h-3.5 w-3.5" />
+                            <EyeIcon v-else class="h-3.5 w-3.5" />
+                        </button>
                     </div>
-
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <label class="form-control w-full">
-                            <div class="label py-1">
-                                <span class="label-text text-xs">{{ tr("静默自动挂断（秒，0=关闭）", "Idle timeout (sec, 0=off)") }}</span>
-                            </div>
-                            <input
-                                v-model.number="idleTimeoutSec"
-                                type="number"
-                                min="0"
-                                max="3600"
-                                class="input input-bordered input-sm w-full"
-                            />
-                        </label>
-
-                        <label class="form-control w-full">
-                            <div class="label py-1">
-                                <span class="label-text text-xs">{{ tr("单轮朗读字数上限", "Max spoken chars per turn") }}</span>
-                            </div>
-                            <input
-                                v-model.number="maxSpeakChars"
-                                type="number"
-                                min="100"
-                                max="4000"
-                                class="input input-bordered input-sm w-full"
-                            />
-                        </label>
-                    </div>
+                    <button
+                        type="button"
+                        class="btn btn-sm btn-outline gap-1.5 shrink-0"
+                        :disabled="testingTts || saving"
+                        @click="testTtsConnection"
+                    >
+                        <span v-if="testingTts" class="loading loading-spinner loading-xs" />
+                        <SignalIcon v-else class="h-3.5 w-3.5" />
+                        <span>{{ tr("测试 TTS", "Test TTS") }}</span>
+                    </button>
                 </div>
-            </details>
+                <p
+                    v-if="ttsTestMessage"
+                    class="text-xs break-all"
+                    :class="ttsTestOk ? 'text-success' : 'text-error'"
+                >
+                    {{ ttsTestMessage }}
+                </p>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <label class="flex flex-col gap-1.5">
+                    <span class="text-xs font-medium text-base-content/85">
+                        {{ tr("朗读音色", "Voice") }}
+                    </span>
+                    <select v-model="activeTtsForm.voice" class="select select-bordered select-sm w-full" :disabled="saving">
+                        <option v-if="hasCustomTtsVoice" :value="activeTtsForm.voice">
+                            {{ activeTtsForm.voice }}（{{ tr("自定义", "Custom") }}）
+                        </option>
+                        <option v-for="v in activeTtsMeta.voices" :key="v.value" :value="v.value">
+                            {{ tr(v.labelZh, v.labelEn) }}
+                        </option>
+                    </select>
+                </label>
+
+                <label class="flex flex-col gap-1.5">
+                    <span class="text-xs font-medium text-base-content/85">
+                        {{ tr("服务节点", "API Endpoint") }}
+                    </span>
+                    <select v-model="activeTtsForm.endpoint" class="select select-bordered select-sm w-full" :disabled="saving">
+                        <option v-for="ep in activeTtsMeta.endpoints" :key="ep" :value="ep">{{ ep }}</option>
+                    </select>
+                </label>
+            </div>
+        </div>
+
+        <!-- 通话行为通用设置 -->
+        <div class="rounded-box border border-base-300 bg-base-200/40 p-4 flex flex-col gap-3">
+            <div class="text-xs font-medium text-base-content/65">
+                {{ tr("通话行为", "Call Behavior") }}
+            </div>
+
+            <label class="flex items-center justify-between gap-4 cursor-pointer">
+                <div class="flex flex-col">
+                    <span class="text-xs font-medium text-base-content/85">
+                        {{ tr("开口自动打断（Barge-in）", "Auto Interrupt (Barge-in)") }}
+                    </span>
+                    <span class="text-[11px] text-base-content/55">
+                        {{ tr("AI 播报时你直接开口说话，自动停播并听取新指令", "Automatically stop AI speech when you start talking") }}
+                    </span>
+                </div>
+                <input
+                    v-model="autoInterrupt"
+                    type="checkbox"
+                    class="toggle toggle-sm toggle-primary shrink-0"
+                    :disabled="saving"
+                />
+            </label>
+
+            <label class="flex items-center justify-between gap-4 cursor-pointer">
+                <div class="flex flex-col">
+                    <span class="text-xs font-medium text-base-content/85">
+                        {{ tr("语音口语风格提示", "Spoken Style Prompt") }}
+                    </span>
+                    <span class="text-[11px] text-base-content/55">
+                        {{ tr("仅在通话期间自动提示 Agent 用更简洁自然的口语回复", "Instruct the Agent to reply concisely while in a call") }}
+                    </span>
+                </div>
+                <input
+                    v-model="voicePrompt"
+                    type="checkbox"
+                    class="toggle toggle-sm toggle-primary shrink-0"
+                    :disabled="saving"
+                />
+            </label>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                <label class="flex flex-col gap-1.5">
+                    <span class="text-xs font-medium text-base-content/85">
+                        {{ tr("静默自动挂断（秒，0 表示不限）", "Idle Auto-Hangup (sec, 0 = off)") }}
+                    </span>
+                    <input
+                        v-model="idleTimeoutSec"
+                        type="number"
+                        min="0"
+                        max="3600"
+                        class="input input-bordered input-sm w-full"
+                        :disabled="saving"
+                    />
+                </label>
+
+                <label class="flex flex-col gap-1.5">
+                    <span class="text-xs font-medium text-base-content/85">
+                        {{ tr("单轮朗读上限（字符）", "Max Spoken Chars / Turn") }}
+                    </span>
+                    <input
+                        v-model="maxSpeakChars"
+                        type="number"
+                        min="100"
+                        max="4000"
+                        class="input input-bordered input-sm w-full"
+                        :disabled="saving"
+                    />
+                </label>
+            </div>
         </div>
     </ExtensionSettingsShell>
 </template>

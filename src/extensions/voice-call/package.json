@@ -2,7 +2,7 @@
   "name": "voice-call",
   "version": "1.0.0",
   "type": "module",
-  "description": "Deepgram 全双工实时语音通话：在任意普通会话中一键拨通，与当前 Agent 低延迟语音对话并实时同步聊天流。",
+  "description": "实时全双工语音通话（ASR / TTS 可插拔双引擎，内置 Deepgram）：在任意普通会话中一键拨通，与当前 Agent 低延迟语音对话并实时同步聊天流。",
   "engines": {
     "seedagent": "^1.0.0"
   },

@@ -6,9 +6,13 @@ import type {
     SessionObserverHandle,
 } from "@seedagent/sdk";
 import { VoiceCallManager } from "@/extensions/voice-call/call-session.js";
-import { buildSttUrl, buildTtsUrl } from "@/extensions/voice-call/deepgram-client.js";
+import { readConfig } from "@/extensions/voice-call/config.js";
 import { createVoiceCallRoutes } from "@/extensions/voice-call/index.js";
-import { parseLanguageHints, type VoiceCallConfig } from "@/extensions/voice-call/config.js";
+import {
+    buildDeepgramAsrUrl,
+    buildDeepgramTtsUrl,
+    parseDeepgramLanguageHints,
+} from "@/extensions/voice-call/providers/deepgram.js";
 
 class FakeOutboundWs implements OutboundWebSocketClient {
     readyState = 1;
@@ -58,8 +62,36 @@ function createFakeClientWs() {
 
 class MockBusyError extends Error {}
 
-function createVoiceTestCtx(configInit: Record<string, unknown> = {}) {
-    let cfg: Record<string, unknown> = { apiKey: "dg-secret-123456", ...configInit };
+function createDefaultVoiceConfig(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+        asrEngine: "deepgram",
+        ttsEngine: "deepgram",
+        asrConfigs: {
+            deepgram: {
+                engine: "deepgram",
+                apiKey: "dg-asr-secret-123456",
+                endpoint: "api.deepgram.com",
+                model: "flux-general-multi-v1.5",
+                language: "zh-CN,en",
+            },
+        },
+        ttsConfigs: {
+            deepgram: {
+                engine: "deepgram",
+                apiKey: "dg-tts-secret-654321",
+                endpoint: "api.deepgram.com",
+                model: "",
+                voice: "flux-lijuan-zh",
+            },
+        },
+        ...overrides,
+    };
+}
+
+function createVoiceTestCtx(configInit?: Record<string, unknown>, rawConfig = false) {
+    let cfg: Record<string, unknown> = rawConfig
+        ? { ...(configInit ?? {}) }
+        : createDefaultVoiceConfig(configInit);
     const outbound: FakeOutboundWs[] = [];
     const promptSpy = vi.fn(async () => undefined);
     const steerSpy = vi.fn(async () => undefined);
@@ -103,29 +135,84 @@ function createVoiceTestCtx(configInit: Record<string, unknown> = {}) {
     return { ctx, outbound, promptSpy, steerSpy, abortSpy, ensureSpy };
 }
 
-describe("voice-call config & Deepgram URL builders", () => {
-    it("normalizes bare zh to zh-CN and builds Flux v2 STT/TTS URLs", () => {
-        expect(parseLanguageHints("zh, en, auto")).toEqual(["zh-CN", "en"]);
-        const cfg: VoiceCallConfig = {
-            apiKey: "k",
+describe("voice-call config & Deepgram provider URL builders", () => {
+    it("normalizes bare zh to zh-CN and builds Flux v2 ASR/TTS URLs", () => {
+        expect(parseDeepgramLanguageHints("zh, en, auto")).toEqual(["zh-CN", "en"]);
+        const stt = buildDeepgramAsrUrl({
+            engine: "deepgram",
+            apiKey: "k-asr",
             endpoint: "api.deepgram.com",
-            listenModel: "flux-general-multi-v1.5",
+            model: "flux-general-multi-v1.5",
             language: "zh,en",
-            voice: "flux-lijuan-zh",
-            autoInterrupt: true,
-            voicePrompt: true,
-            idleTimeoutSec: 180,
-            maxSpeakChars: 800,
-        };
-        const stt = buildSttUrl(cfg);
+        });
         expect(stt.isFlux).toBe(true);
         expect(stt.url).toContain("wss://api.deepgram.com/v2/listen?");
         expect(stt.url).toContain("model=flux-general-multi-v1.5");
         expect(stt.url).toContain("language_hint=zh-CN");
         expect(stt.url).toContain("language_hint=en");
 
-        const ttsUrl = buildTtsUrl(cfg);
+        const ttsUrl = buildDeepgramTtsUrl({
+            engine: "deepgram",
+            apiKey: "k-tts",
+            endpoint: "api.deepgram.com",
+            model: "",
+            voice: "flux-lijuan-zh",
+        });
         expect(ttsUrl).toBe("wss://api.deepgram.com/v2/speak?model=flux-lijuan-zh&encoding=linear16&sample_rate=24000");
+    });
+
+    it("ignores legacy flat apiKey and enforces separate ASR & TTS keys without fallback", async () => {
+        // 仅存在旧扁平字段 apiKey：必须视为未配置，不兼容不回落
+        const legacy = createVoiceTestCtx({ apiKey: "legacy-key-only", voice: "flux-haoran-zh" }, true);
+        const parsed = readConfig(legacy.ctx);
+        expect(parsed.asrConfigs.deepgram.apiKey).toBe("");
+        expect(parsed.ttsConfigs.deepgram.apiKey).toBe("");
+        const legacyMgr = new VoiceCallManager(legacy.ctx);
+        const legacyTicket = await legacyMgr.issueTicket("coder-1");
+        expect(legacyTicket.ok).toBe(false);
+
+        // 仅配了 ASR Key、未配 TTS Key：必须拒绝签发，不借用 ASR Key
+        const partial = createVoiceTestCtx(
+            {
+                asrEngine: "deepgram",
+                ttsEngine: "deepgram",
+                asrConfigs: { deepgram: { engine: "deepgram", apiKey: "dg-asr-only" } },
+                ttsConfigs: { deepgram: { engine: "deepgram", apiKey: "" } },
+            },
+            true,
+        );
+        const partialMgr = new VoiceCallManager(partial.ctx);
+        const partialTicket = await partialMgr.issueTicket("coder-1");
+        expect(partialTicket.ok).toBe(false);
+        if (!partialTicket.ok) {
+            expect(partialTicket.error).toContain("TTS");
+        }
+
+        // 仅配了 TTS Key、未配 ASR Key：同样拒绝签发，不借用 TTS Key
+        const ttsOnly = createVoiceTestCtx(
+            {
+                asrEngine: "deepgram",
+                ttsEngine: "deepgram",
+                asrConfigs: { deepgram: { engine: "deepgram", apiKey: "" } },
+                ttsConfigs: { deepgram: { engine: "deepgram", apiKey: "dg-tts-only" } },
+            },
+            true,
+        );
+        const ttsOnlyMgr = new VoiceCallManager(ttsOnly.ctx);
+        const ttsOnlyTicket = await ttsOnlyMgr.issueTicket("coder-1");
+        expect(ttsOnlyTicket.ok).toBe(false);
+        if (!ttsOnlyTicket.ok) {
+            expect(ttsOnlyTicket.error).toContain("ASR");
+        }
+
+        // ASR 有 Key、TTS 为空时调 /test/tts 必须 400（绝不跨侧借用 ASR Key）
+        const partialApp = createVoiceCallRoutes(partial.ctx, partialMgr);
+        const crossTestRes = await partialApp.request("/test/tts", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ engine: "deepgram", config: {} }),
+        });
+        expect(crossTestRes.status).toBe(400);
     });
 });
 
@@ -162,11 +249,10 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         mgr.disposeAll();
     });
 
-    it("streams STT EndOfTurn to prompt, assembles message_start + message_update + message_end while filtering thinking, and protects running tools on barge-in", async () => {
+    it("uses isolated ASR/TTS keys, streams STT EndOfTurn to prompt, filters thinking, and protects running tools on barge-in", async () => {
         const { ctx, outbound, promptSpy, steerSpy, abortSpy } = createVoiceTestCtx();
         const mgr = new VoiceCallManager(ctx);
 
-        // 挂载 sessionObserver
         let emitAgentEvent: (ev: Record<string, unknown>) => void = () => {};
         const observerHandle = {
             id: "coder-1",
@@ -187,7 +273,8 @@ describe("VoiceCallManager full-duplex orchestration", () => {
 
         expect(outbound).toHaveLength(2);
         const [sttWs, ttsWs] = outbound as [FakeOutboundWs, FakeOutboundWs];
-        expect(sttWs.headers?.Authorization).toBe("Token dg-secret-123456");
+        expect(sttWs.headers?.Authorization).toBe("Token dg-asr-secret-123456");
+        expect(ttsWs.headers?.Authorization).toBe("Token dg-tts-secret-654321");
 
         // STT & TTS 握手就绪 → 通知客户端 ready
         sttWs.emitOpen();
@@ -350,7 +437,6 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         emitAgentEvent({ type: "run_start" });
         emitAgentEvent({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash" });
 
-        // 手动点声波球打断（abort 先 resolve，随后 run_end 才到达）
         await handler.onMessage?.(JSON.stringify({ type: "interrupt", playedMs: 0 }), client.ws);
         await Promise.resolve();
         expect(abortSpy).toHaveBeenCalledWith("coder-1");
@@ -365,7 +451,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         mgr.disposeAll();
     });
 
-    it("stays in speaking & honors barge-in after Deepgram SpeechMetadata until browser reports playback_ended", async () => {
+    it("stays in speaking & honors barge-in after SpeechMetadata until browser reports playback_ended", async () => {
         const { ctx, outbound } = createVoiceTestCtx();
         const mgr = new VoiceCallManager(ctx);
         let emitAgentEvent: (ev: Record<string, unknown>) => void = () => {};
@@ -398,7 +484,6 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         ttsWs.emitMessage(JSON.stringify({ type: "SpeechStarted" }));
         ttsWs.emitMessage(new Uint8Array([1, 2, 3, 4]));
 
-        // Deepgram 合成完毕早于浏览器播放完毕：此时不得切回 listening
         const countBeforeMeta = client.sent.length;
         ttsWs.emitMessage(JSON.stringify({ type: "SpeechMetadata" }));
         const listeningEarly = client.sent
@@ -407,7 +492,6 @@ describe("VoiceCallManager full-duplex orchestration", () => {
             .some((s) => s.includes('"state":"listening"'));
         expect(listeningEarly).toBe(false);
 
-        // 在浏览器余音播放期间用户开口 → 必须立即发 clear_audio 停播
         const countBeforeBarge = client.sent.length;
         sttWs.emitMessage(JSON.stringify({ type: "TurnInfo", event: "StartOfTurn", transcript: "停一下" }));
         const cleared = client.sent
@@ -416,7 +500,6 @@ describe("VoiceCallManager full-duplex orchestration", () => {
             .some((s) => s.includes('"type":"clear_audio"'));
         expect(cleared).toBe(true);
 
-        // 下一轮播完且收到 playback_ended 后，正常收敛回 listening
         emitAgentEvent({ type: "run_start" });
         emitAgentEvent({
             type: "message_end",
@@ -466,7 +549,6 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         ttsWs.emitOpen();
         ttsWs.emitMessage(JSON.stringify({ type: "Connected" }));
 
-        // 工具开跑前的无标点预告应立即送 TTS 并 Flush，同时不让 SpeechStarted 覆盖 tool_running
         emitAgentEvent({ type: "run_start" });
         emitAgentEvent({
             type: "message_start",
@@ -485,7 +567,6 @@ describe("VoiceCallManager full-duplex orchestration", () => {
             .some((s) => s.includes('"state":"speaking"'));
         expect(overwroteTool).toBe(false);
 
-        // 工具结束后打断：abort 尚未 resolve 时用户立刻 EndOfTurn，应等待 abort 落定再调 prompt（不误走 steer）
         emitAgentEvent({ type: "tool_execution_end", toolCallId: "t1" });
         sttWs.emitMessage(JSON.stringify({ type: "TurnInfo", event: "StartOfTurn", transcript: "换个问题" }));
         sttWs.emitMessage(JSON.stringify({ type: "TurnInfo", event: "EndOfTurn", transcript: "换个问题" }));
@@ -497,7 +578,6 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         await new Promise((r) => setTimeout(r, 10));
         expect(promptSpy).toHaveBeenCalledWith("coder-1", "换个问题");
 
-        // 同帧顺序：tool_execution_start 先于 message_end 到达时，message_end 应补发 Flush 并在 playback_ended 后从 thinking 收敛到 listening
         emitAgentEvent({ type: "run_start" });
         emitAgentEvent({ type: "tool_execution_start", toolCallId: "t2", toolName: "grep" });
         const flushCountBeforeMsgEnd = ttsWs.sent.filter((x) => typeof x === "string" && x.includes('"type":"Flush"')).length;
@@ -523,41 +603,124 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         mgr.disposeAll();
     });
 
-    it("masks apiKey in GET/PUT /settings and preserves existing secret when masked value is sent back", async () => {
-        const { ctx } = createVoiceTestCtx({ apiKey: "dg-super-secret-value" });
+    it("masks ASR/TTS apiKeys independently in GET/PUT /settings and supports separate /test/asr & /test/tts", async () => {
+        const { ctx, outbound } = createVoiceTestCtx();
         const mgr = new VoiceCallManager(ctx);
         const app = createVoiceCallRoutes(ctx, mgr);
 
         const getRes = await app.request("/settings");
-        const getEnv = (await getRes.json()) as { ok: boolean; payload: { apiKey: string; hasApiKey: boolean } };
+        const getEnv = (await getRes.json()) as {
+            ok: boolean;
+            payload: {
+                asrEngine: string;
+                ttsEngine: string;
+                asrConfigs: { deepgram: { apiKey: string; hasApiKey: boolean } };
+                ttsConfigs: { deepgram: { apiKey: string; hasApiKey: boolean } };
+                providers: { asr: Array<{ id: string }>; tts: Array<{ id: string }> };
+            };
+        };
         expect(getEnv.ok).toBe(true);
-        const getJson = getEnv.payload;
-        expect(getJson.hasApiKey).toBe(true);
-        expect(getJson.apiKey).not.toBe("dg-super-secret-value");
-        expect(getJson.apiKey).toContain("•");
+        const p = getEnv.payload;
+        expect(p.asrEngine).toBe("deepgram");
+        expect(p.ttsEngine).toBe("deepgram");
+        expect(p.asrConfigs.deepgram.hasApiKey).toBe(true);
+        expect(p.ttsConfigs.deepgram.hasApiKey).toBe(true);
+        expect(p.asrConfigs.deepgram.apiKey).toContain("•");
+        expect(p.ttsConfigs.deepgram.apiKey).toContain("•");
+        expect(p.providers.asr.map((x) => x.id)).toEqual(["deepgram"]);
+        expect(p.providers.tts.map((x) => x.id)).toEqual(["deepgram"]);
 
-        // 回传脱敏值修改音色 → 不覆盖原密钥
+        // 回传脱敏值并修改音色与模型 → 各自密钥互不覆盖
         const putRes = await app.request("/settings", {
             method: "PUT",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ apiKey: getJson.apiKey, voice: "flux-haoran-zh" }),
+            body: JSON.stringify({
+                asrEngine: "deepgram",
+                ttsEngine: "deepgram",
+                asrConfigs: {
+                    deepgram: {
+                        apiKey: p.asrConfigs.deepgram.apiKey,
+                        model: "nova-3",
+                    },
+                },
+                ttsConfigs: {
+                    deepgram: {
+                        apiKey: p.ttsConfigs.deepgram.apiKey,
+                        voice: "flux-haoran-zh",
+                    },
+                },
+            }),
         });
         expect(putRes.status).toBe(200);
-        expect((ctx.config.get<Record<string, unknown>>() ?? {}).apiKey).toBe("dg-super-secret-value");
-        expect((ctx.config.get<Record<string, unknown>>() ?? {}).voice).toBe("flux-haoran-zh");
+        const saved = readConfig(ctx);
+        expect(saved.asrConfigs.deepgram.apiKey).toBe("dg-asr-secret-123456");
+        expect(saved.asrConfigs.deepgram.model).toBe("nova-3");
+        expect(saved.ttsConfigs.deepgram.apiKey).toBe("dg-tts-secret-654321");
+        expect(saved.ttsConfigs.deepgram.voice).toBe("flux-haoran-zh");
 
-        // 含中文/空白的非法 API Key 应被 400 拦截，避免落盘后报 HTTP Authorization header 错误
-        const badPut = await app.request("/settings", {
+        // 非法 API Key、非字符串 apiKey 或未知引擎应 400 拒绝
+        const badAsrPut = await app.request("/settings", {
             method: "PUT",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ apiKey: "测试123456" }),
+            body: JSON.stringify({ asrConfigs: { deepgram: { apiKey: "测试123456" } } }),
         });
-        expect(badPut.status).toBe(400);
-        const badTest = await app.request("/test", {
+        expect(badAsrPut.status).toBe(400);
+
+        const nonStringKeyPut = await app.request("/settings", {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ asrConfigs: { deepgram: { apiKey: null } } }),
+        });
+        expect(nonStringKeyPut.status).toBe(400);
+        expect(readConfig(ctx).asrConfigs.deepgram.apiKey).toBe("dg-asr-secret-123456");
+
+        const badEnginePut = await app.request("/settings", {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ ttsEngine: "unknown-engine" }),
+        });
+        expect(badEnginePut.status).toBe(400);
+
+        // 独立测试 ASR（使用已存脱敏密钥回传，Nova-3 onOpen 即成功）
+        const testAsrPromise = app.request("/test/asr", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ apiKey: "测试123456" }),
+            body: JSON.stringify({
+                engine: "deepgram",
+                config: { apiKey: p.asrConfigs.deepgram.apiKey, model: "nova-3" },
+            }),
         });
-        expect(badTest.status).toBe(400);
+        await new Promise((r) => setTimeout(r, 0));
+        const asrProbeWs = outbound.at(-1)!;
+        expect(asrProbeWs.headers?.Authorization).toBe("Token dg-asr-secret-123456");
+        asrProbeWs.emitOpen();
+        const testAsrRes = await testAsrPromise;
+        expect(testAsrRes.status).toBe(200);
+
+        // 独立测试 TTS（使用新填草稿密钥，Flux TTS 收到 Connected 成功）
+        const testTtsPromise = app.request("/test/tts", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                engine: "deepgram",
+                config: { apiKey: "dg-draft-tts-key", voice: "flux-wenjing-zh" },
+            }),
+        });
+        await new Promise((r) => setTimeout(r, 0));
+        const ttsProbeWs = outbound.at(-1)!;
+        expect(ttsProbeWs.headers?.Authorization).toBe("Token dg-draft-tts-key");
+        expect(ttsProbeWs.url).toContain("model=flux-wenjing-zh");
+        ttsProbeWs.emitOpen();
+        ttsProbeWs.emitMessage(JSON.stringify({ type: "Connected" }));
+        const testTtsRes = await testTtsPromise;
+        expect(testTtsRes.status).toBe(200);
+
+        // 非法密钥测试直接 400
+        const badTtsTest = await app.request("/test/tts", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ engine: "deepgram", config: { apiKey: "含空格 123" } }),
+        });
+        expect(badTtsTest.status).toBe(400);
     });
 });
