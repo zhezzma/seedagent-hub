@@ -269,9 +269,9 @@ describe("extension UI regression guards", () => {
 		expect(drawerSrc).not.toContain('outcome === "failed"');
 
 		const acpSrc = readExtFile("acp-agents/ui-src/AcpToolCard.vue");
-		// 7.4 AcpToolCard done 字段显式 boolean（非终态传 false，不再传 undefined）
+		// 7.4 AcpToolCard：fetchEntries 显式 boolean；subscribeDelta 在 ext.acp_trace 仅含元信息更新时不强制写 false 覆盖终态
 		expect(acpSrc).toContain("done: Boolean(res?.done),");
-		expect(acpSrc).toContain("done: Boolean(p?.done),");
+		expect(acpSrc).toContain("done: typeof p?.done === \"boolean\" ? p.done : undefined,");
 		expect(acpSrc).not.toContain("done: res?.done === true ? true : undefined");
 		expect(acpSrc).not.toContain("done: p?.done === true ? true : undefined");
 
