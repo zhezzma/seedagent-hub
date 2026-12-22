@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { cleanInlineMarkdown, StreamSpeechSanitizer } from "@/extensions/voice-call/speech-sanitizer.js";
 import { resampleContinuousStep } from "@/extensions/voice-call/ui-src/audio-io.js";
+import {
+    clampX,
+    clampY,
+    resolveDockedPosition,
+    snapToNearestEdge,
+} from "@/extensions/voice-call/ui-src/dock-drag.js";
 
 describe("StreamSpeechSanitizer", () => {
     it("strips inline markdown, images, links, and bare URLs", () => {
@@ -130,5 +136,63 @@ describe("resampleContinuousStep", () => {
         // 2560 / (44100/16000) ≈ 928.8
         expect(total).toBeGreaterThanOrEqual(927);
         expect(total).toBeLessThanOrEqual(929);
+    });
+});
+
+describe("dock-drag edge snapping", () => {
+    const mobileRect = {
+        viewportWidth: 390,
+        viewportHeight: 844,
+        boxWidth: 50,
+        boxHeight: 196,
+    };
+
+    it("snaps to left or right edge based on capsule center relative to viewport midpoint", () => {
+        // 中心 120 + 25 = 145 < 195 → 贴左边缘
+        const left = snapToNearestEdge(120, 300, mobileRect);
+        expect(left).toEqual({ side: "left", x: 10, y: 300 });
+
+        // 中心 200 + 25 = 225 >= 195 → 贴右边缘 (390 - 50 - 10 = 330)
+        const right = snapToNearestEdge(200, 300, mobileRect);
+        expect(right).toEqual({ side: "right", x: 330, y: 300 });
+    });
+
+    it("clamps coordinates inside safe viewport bounds and re-snaps cleanly on resize", () => {
+        expect(clampX(-50, mobileRect)).toBe(10);
+        expect(clampX(999, mobileRect)).toBe(330);
+        expect(clampY(-20, mobileRect)).toBe(72);
+        expect(clampY(999, mobileRect)).toBe(844 - 196 - 96);
+
+        // 桌面宽屏切到窄屏仍维持停靠边与安全纵向范围
+        const desktop = resolveDockedPosition({ side: "right", yRatio: 0.5 }, {
+            viewportWidth: 1440,
+            viewportHeight: 900,
+            boxWidth: 50,
+            boxHeight: 196,
+        });
+        expect(desktop).toEqual({ side: "right", x: 1380, y: 450 });
+
+        const shrunk = resolveDockedPosition({ side: "right", yRatio: 0.95 }, mobileRect);
+        expect(shrunk.side).toBe("right");
+        expect(shrunk.x).toBe(330);
+        expect(shrunk.y).toBe(844 - 196 - 96);
+
+        // 软键盘弹出导致超矮视口（vh=240 < 72+196）时自动收缩 topInset，防止胶囊底部裁出可视区
+        const shortRect = { viewportWidth: 390, viewportHeight: 240, boxWidth: 50, boxHeight: 196 };
+        const shortY = clampY(150, shortRect);
+        expect(shortY).toBe(44);
+        expect(shortY + shortRect.boxHeight).toBeLessThanOrEqual(shortRect.viewportHeight);
+
+        // iOS 横屏刘海/灵动岛安全区（leftInset/rightInset=54）自动避让
+        const notchRect = {
+            viewportWidth: 844,
+            viewportHeight: 390,
+            boxWidth: 50,
+            boxHeight: 196,
+            leftInset: 54,
+            rightInset: 54,
+        };
+        expect(snapToNearestEdge(10, 120, notchRect).x).toBe(54);
+        expect(snapToNearestEdge(780, 120, notchRect).x).toBe(844 - 50 - 54);
     });
 });

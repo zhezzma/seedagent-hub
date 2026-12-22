@@ -1,27 +1,195 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import {
+    ArrowsPointingInIcon,
     ArrowsPointingOutIcon,
-    ChevronDownIcon,
-    CodeBracketIcon,
     MicrophoneIcon,
     PhoneXMarkIcon,
 } from "@heroicons/vue/24/outline";
 import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
 import { getVoiceCallStore } from "./call-store";
+import {
+    clampX,
+    clampY,
+    DRAG_THRESHOLD_PX,
+    loadSavedDockPosition,
+    resolveDockedPosition,
+    saveDockPosition,
+    snapToNearestEdge,
+    type DockSide,
+} from "./dock-drag";
 
 const ctx = useHostContext();
 const store = getVoiceCallStore(ctx);
 const tr = (zh: string, en: string) => pickLocaleText(ctx.locale, { zh, en });
 
-const currentSessionKey = ref(ctx.state.get().sessionKey ?? "");
-const offState = ctx.state.onChange((next) => {
-    currentSessionKey.value = next.sessionKey ?? "";
-});
+// ─── 可拖动自动贴边竖胶囊状态（PC 与移动端统一） ────────────────────────────
+const capsuleRef = ref<HTMLElement | null>(null);
+const dockSide = ref<DockSide>("right");
+const dockX = ref(0);
+const dockY = ref(160);
+const isDragging = ref(false);
+const isSnapping = ref(false);
 
-// 静音按钮长按手势（>220ms 视为按住临时说话，松手发 ForceEndTurn；短按切换静音）
+let dragPointerId: number | null = null;
+let dragStartX = 0;
+let dragStartY = 0;
+let dragOriginX = 0;
+let dragOriginY = 0;
+let dockYRatio = 0.24;
+let didDragMove = false;
+let lastDragEndAt = 0;
+
+function readCssPx(style: CSSStyleDeclaration | null, varName: string): number {
+    if (!style) return 0;
+    const n = Number.parseFloat(style.getPropertyValue(varName));
+    return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function measureDockRect() {
+    const vw = typeof window !== "undefined" ? window.innerWidth : 390;
+    const vh = typeof window !== "undefined" ? window.innerHeight : 844;
+    const el = capsuleRef.value;
+    const rect = el?.getBoundingClientRect();
+    const style = el && typeof window !== "undefined" ? window.getComputedStyle(el) : null;
+    const sal = readCssPx(style, "--vc-sal");
+    const sar = readCssPx(style, "--vc-sar");
+    const sat = readCssPx(style, "--vc-sat");
+    const sab = readCssPx(style, "--vc-sab");
+    return {
+        viewportWidth: vw,
+        viewportHeight: vh,
+        boxWidth: rect && rect.width > 0 ? rect.width : 50,
+        boxHeight: rect && rect.height > 0 ? rect.height : 196,
+        leftInset: 10 + sal,
+        rightInset: 10 + sar,
+        topInset: Math.max(72, 12 + sat),
+        bottomInset: Math.max(96, 16 + sab),
+    };
+}
+
+function syncDockedPosition(saved: { side: DockSide; yRatio: number } | null) {
+    const rect = measureDockRect();
+    const pos = resolveDockedPosition(saved, rect);
+    dockSide.value = pos.side;
+    dockX.value = pos.x;
+    dockY.value = pos.y;
+    if (saved) {
+        dockYRatio = saved.yRatio;
+    } else if (rect.viewportHeight > 0) {
+        dockYRatio = pos.y / rect.viewportHeight;
+    }
+}
+
+function snapAndPersistCurrentPosition() {
+    const rect = measureDockRect();
+    const snapped = snapToNearestEdge(dockX.value, dockY.value, rect);
+    isSnapping.value = true;
+    dockSide.value = snapped.side;
+    dockX.value = snapped.x;
+    dockY.value = snapped.y;
+    if (rect.viewportHeight > 0) {
+        dockYRatio = snapped.y / rect.viewportHeight;
+    }
+    saveDockPosition(snapped.side, snapped.y, rect.viewportHeight);
+}
+
+function onCapsulePointerDown(ev: PointerEvent) {
+    if (ev.button !== 0 && ev.pointerType === "mouse") return;
+    // 多指触控保护：已有活跃拖拽指针时忽略第二根手指，避免覆盖状态导致胶囊悬停屏中
+    if (dragPointerId !== null) return;
+    dragPointerId = ev.pointerId;
+    dragStartX = ev.clientX;
+    dragStartY = ev.clientY;
+    dragOriginX = dockX.value;
+    dragOriginY = dockY.value;
+    didDragMove = false;
+    isSnapping.value = false;
+}
+
+function onWindowPointerMove(ev: PointerEvent) {
+    if (dragPointerId !== ev.pointerId) return;
+    // 静音长按临时说话已激活时锁定手势，防止手指轻微抖动误触发拖拽并切断发言
+    if (didLongPress) {
+        dragPointerId = null;
+        return;
+    }
+    const dx = ev.clientX - dragStartX;
+    const dy = ev.clientY - dragStartY;
+    if (!didDragMove) {
+        if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+        didDragMove = true;
+        isDragging.value = true;
+        // 拖动一旦生效立刻取消静音长按定时器，避免拖动误触发临时说话
+        cancelMuteGesture();
+        try {
+            capsuleRef.value?.setPointerCapture?.(ev.pointerId);
+        } catch {
+            // ignore
+        }
+    }
+    const rect = measureDockRect();
+    dockX.value = clampX(dragOriginX + dx, rect);
+    dockY.value = clampY(dragOriginY + dy, rect);
+}
+
+function finishCapsuleDrag(ev: PointerEvent) {
+    // 胶囊态未抢 capture 时，手指若滑出静音键外才抬起，由 window 兜底结束长按 PTT 或取消短按计时
+    if (mutePointerId === ev.pointerId) {
+        if (didLongPress) {
+            cancelMuteGesture();
+        } else {
+            mutePointerId = null;
+            clearPressTimer();
+        }
+    }
+    if (dragPointerId !== ev.pointerId) return;
+    dragPointerId = null;
+    try {
+        capsuleRef.value?.releasePointerCapture?.(ev.pointerId);
+    } catch {
+        // ignore
+    }
+    if (!didDragMove) return;
+    didDragMove = false;
+    isDragging.value = false;
+    lastDragEndAt = performance.now();
+    snapAndPersistCurrentPosition();
+}
+
+function justFinishedDragging(): boolean {
+    // 对齐移动端 WebView 合成 click 滞后窗（最高 ~300ms），避免拖完误触挂断/静音
+    return performance.now() - lastDragEndAt < 400;
+}
+
+function onViewportResize() {
+    if (!store.isActive.value || store.fullscreen.value || isDragging.value) return;
+    isSnapping.value = false;
+    syncDockedPosition({ side: dockSide.value, yRatio: dockYRatio });
+}
+
+watch(
+    () => store.isActive.value && !store.fullscreen.value,
+    async (visible) => {
+        if (!visible) {
+            // 胶囊隐藏/卸载（远端挂断或切全屏）时彻底复位拖拽与静音手势，防残留脏指针锁死下次操作
+            dragPointerId = null;
+            didDragMove = false;
+            isDragging.value = false;
+            isSnapping.value = false;
+            cancelMuteGesture();
+            return;
+        }
+        isSnapping.value = false;
+        await nextTick();
+        syncDockedPosition(loadSavedDockPosition());
+    },
+    { immediate: true },
+);
+
+// ─── 静音按钮长按手势（>220ms 临时说话 PTT，松手发 ForceEndTurn；短按切换静音） ──
 let pressTimer: ReturnType<typeof setTimeout> | null = null;
-let activePointerId: number | null = null;
+let mutePointerId: number | null = null;
 let didLongPress = false;
 let lastPointerUpAt = 0;
 
@@ -32,33 +200,51 @@ function clearPressTimer() {
     }
 }
 
+function cancelMuteGesture() {
+    mutePointerId = null;
+    clearPressTimer();
+    if (didLongPress) {
+        didLongPress = false;
+        store.endPushToTalk();
+    }
+}
+
 function onMutePointerDown(ev: PointerEvent) {
     if (ev.button !== 0 && ev.pointerType === "mouse") return;
-    activePointerId = ev.pointerId;
+    if (mutePointerId !== null) return;
+    mutePointerId = ev.pointerId;
     didLongPress = false;
-    try {
-        (ev.currentTarget as HTMLElement | null)?.setPointerCapture?.(ev.pointerId);
-    } catch {
-        // ignore
+    // 全屏态大按钮需要 pointerCapture；贴边胶囊态留给外层拖拽接管，不抢 capture
+    if (store.fullscreen.value) {
+        try {
+            (ev.currentTarget as HTMLElement | null)?.setPointerCapture?.(ev.pointerId);
+        } catch {
+            // ignore
+        }
     }
     if (!store.muted.value) return;
     clearPressTimer();
     pressTimer = setTimeout(() => {
+        if (isDragging.value) return;
         didLongPress = true;
+        dragPointerId = null;
         store.beginPushToTalk();
     }, 220);
 }
 
 function onMutePointerUp(ev: PointerEvent) {
-    if (activePointerId !== ev.pointerId) return;
-    activePointerId = null;
+    if (mutePointerId !== ev.pointerId) return;
+    mutePointerId = null;
     clearPressTimer();
-    try {
-        (ev.currentTarget as HTMLElement | null)?.releasePointerCapture?.(ev.pointerId);
-    } catch {
-        // ignore
+    if (store.fullscreen.value) {
+        try {
+            (ev.currentTarget as HTMLElement | null)?.releasePointerCapture?.(ev.pointerId);
+        } catch {
+            // ignore
+        }
     }
-    // 移动端 WebView 合成 click 可能滞后 50~300ms，用时间戳窗去重，避免双击反转静音
+    if (isDragging.value || justFinishedDragging()) return;
+    // 移动端 WebView 合成 click 可能滞后 50~300ms，用时间戳窗去重避免双击反转静音
     lastPointerUpAt = performance.now();
     if (didLongPress) {
         didLongPress = false;
@@ -69,18 +255,13 @@ function onMutePointerUp(ev: PointerEvent) {
 }
 
 function onMutePointerCancel(ev: PointerEvent) {
-    if (activePointerId !== ev.pointerId) return;
-    activePointerId = null;
-    clearPressTimer();
-    if (didLongPress) {
-        didLongPress = false;
-        store.endPushToTalk();
-    }
+    if (mutePointerId !== ev.pointerId) return;
+    cancelMuteGesture();
 }
 
-/** 键盘焦点触发 click（Enter / Space）仍可正常切换静音，同时过滤 pointerup 后的合成 click。 */
+/** 键盘焦点触发 click（Enter / Space）仍可正常切换静音，同时过滤 pointerup / 拖拽后的合成 click。 */
 function onMuteClick() {
-    if (performance.now() - lastPointerUpAt < 400) return;
+    if (justFinishedDragging() || performance.now() - lastPointerUpAt < 400) return;
     store.toggleMute();
 }
 
@@ -116,21 +297,35 @@ function onKeyUp(ev: KeyboardEvent) {
 }
 
 function onWindowBlur() {
+    if (dragPointerId !== null) {
+        dragPointerId = null;
+        if (didDragMove) {
+            didDragMove = false;
+            isDragging.value = false;
+            snapAndPersistCurrentPosition();
+        }
+    }
+    cancelMuteGesture();
     if (store.pttActive.value) {
         store.endPushToTalk();
     }
 }
 
 onMounted(() => {
-    store.setOverlayMounted(true);
+    window.addEventListener("pointermove", onWindowPointerMove);
+    window.addEventListener("pointerup", finishCapsuleDrag);
+    window.addEventListener("pointercancel", finishCapsuleDrag);
+    window.addEventListener("resize", onViewportResize);
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", onWindowBlur);
 });
 
 onUnmounted(() => {
-    store.setOverlayMounted(false);
-    offState();
+    window.removeEventListener("pointermove", onWindowPointerMove);
+    window.removeEventListener("pointerup", finishCapsuleDrag);
+    window.removeEventListener("pointercancel", finishCapsuleDrag);
+    window.removeEventListener("resize", onViewportResize);
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("keyup", onKeyUp);
     window.removeEventListener("blur", onWindowBlur);
@@ -179,10 +374,6 @@ const canInterrupt = computed(
         || store.state.value === "tool_running",
 );
 
-const isOtherSession = computed(
-    () => Boolean(store.activeSessionId.value) && currentSessionKey.value !== store.activeSessionId.value,
-);
-
 const orbScale = computed(() => {
     const level = store.state.value === "speaking" ? store.aiLevel.value : store.micLevel.value;
     return 1 + Math.min(0.28, level * 0.28);
@@ -209,219 +400,221 @@ const orbToneClass = computed(() => {
     }
 });
 
+function onCapsuleOrbClick() {
+    if (justFinishedDragging()) return;
+    if (canInterrupt.value) {
+        store.interrupt();
+        return;
+    }
+    store.jumpToCallSession();
+}
+
+function onCapsuleHangupClick() {
+    if (justFinishedDragging()) return;
+    store.hangup();
+}
+
+function onCapsuleExpandClick() {
+    if (justFinishedDragging()) return;
+    store.setFullscreen(true);
+}
+
 function onOrbClick() {
     if (canInterrupt.value) {
         store.interrupt();
     }
 }
-
-function viewChatCode() {
-    store.setFullscreen(false);
-    if (isOtherSession.value) store.jumpToCallSession();
-}
 </script>
 
 <template>
     <div v-if="store.isActive.value">
-        <!-- 紧凑底部通话条（PC 默认 / 移动端最小化后展示） -->
+        <!-- 最小化态：全局可拖动、松手自动吸贴左右边的竖向悬浮胶囊（PC 与移动端统一） -->
         <div
             v-if="!store.fullscreen.value"
-            class="vc-dock flex items-center gap-2.5 rounded-2xl border border-base-300/80 bg-base-200/90 px-3 py-2 shadow-sm backdrop-blur"
+            ref="capsuleRef"
+            class="vc-capsule"
+            :class="{
+                'vc-capsule-snapping': isSnapping,
+                'vc-capsule-dragging': isDragging,
+            }"
+            :style="{
+                transform: `translate3d(${dockX}px, ${dockY}px, 0)`,
+            }"
+            @pointerdown="onCapsulePointerDown"
         >
+            <!-- 迷你声波头像/状态球：AI 说话中轻点打断，空闲轻点回到通话会话 -->
             <button
                 type="button"
-                class="vc-mini-orb shrink-0"
+                class="vc-capsule-orb"
                 :class="orbToneClass"
-                :style="{ transform: `scale(${Math.min(1.18, orbScale)})` }"
-                :title="canInterrupt ? tr('点击打断', 'Tap to interrupt') : tr('展开全屏通话', 'Expand voice call')"
-                @click="canInterrupt ? store.interrupt() : store.setFullscreen(true)"
-            />
+                :style="{ transform: `scale(${Math.min(1.14, orbScale)})` }"
+                :title="`${store.activeAgentName.value} · ${formattedTime} · ${statusText}`"
+                :aria-label="canInterrupt ? tr('打断 AI', 'Interrupt AI') : tr('回到通话会话', 'Return to call session')"
+                @click="onCapsuleOrbClick"
+            >
+                <img
+                    v-if="store.activeAgentAvatar.value"
+                    :src="store.activeAgentAvatar.value"
+                    alt=""
+                    class="h-7 w-7 rounded-full object-cover pointer-events-none"
+                />
+                <span
+                    v-else-if="store.activeAgentEmoji.value"
+                    class="text-sm leading-none select-none pointer-events-none"
+                >{{ store.activeAgentEmoji.value }}</span>
+            </button>
 
-            <div class="min-w-0 flex-1">
-                <div class="flex items-center gap-2 text-xs">
-                    <span class="font-medium truncate">{{ store.activeAgentName.value }}</span>
-                    <span class="text-base-content/50 tabular-nums">{{ formattedTime }}</span>
-                    <span class="text-base-content/60 truncate">{{ statusText }}</span>
-                    <button
-                        v-if="isOtherSession"
-                        type="button"
-                        class="link link-primary text-[11px] shrink-0"
-                        @click="store.jumpToCallSession()"
-                    >
-                        {{ tr("回到通话会话", "Return to call") }}
-                    </button>
-                </div>
-                <p
-                    v-if="store.subtitle.value.text"
-                    class="mt-0.5 truncate text-xs text-base-content/75"
-                >
-                    <span class="opacity-55 mr-1">
-                        {{ store.subtitle.value.role === "user" ? tr("我：", "Me: ") : "" }}
-                    </span>
-                    {{ store.subtitle.value.text }}
-                </p>
-            </div>
+            <!-- 挂断电话 -->
+            <button
+                type="button"
+                class="vc-capsule-btn vc-capsule-hangup"
+                :title="tr('挂断通话', 'Hang up')"
+                :aria-label="tr('挂断通话', 'Hang up')"
+                @click="onCapsuleHangupClick"
+            >
+                <PhoneXMarkIcon class="h-5 w-5" />
+            </button>
 
-            <div class="flex items-center gap-1 shrink-0">
-                <button
-                    type="button"
-                    class="btn btn-circle btn-xs select-none"
-                    :class="store.pttActive.value ? 'btn-success' : store.muted.value ? 'btn-warning' : 'btn-ghost'"
-                    :title="store.muted.value ? tr('取消静音（长按或按住空格临时说话）', 'Unmute (hold or Space to PTT)') : tr('静音', 'Mute')"
-                    @pointerdown="onMutePointerDown"
-                    @pointerup="onMutePointerUp"
-                    @pointercancel="onMutePointerCancel"
-                    @contextmenu.prevent
-                    @click="onMuteClick"
-                >
-                    <MicrophoneIcon class="h-4 w-4" />
-                </button>
+            <!-- 静音 / 长按临时插话 -->
+            <button
+                type="button"
+                class="vc-capsule-btn"
+                :class="store.pttActive.value ? 'vc-capsule-ptt' : store.muted.value ? 'vc-capsule-muted' : ''"
+                :title="store.muted.value ? tr('取消静音（长按或按住空格临时说话）', 'Unmute (hold or Space to PTT)') : tr('静音', 'Mute')"
+                :aria-label="store.muted.value ? tr('取消静音', 'Unmute') : tr('静音', 'Mute')"
+                @pointerdown="onMutePointerDown"
+                @pointerup="onMutePointerUp"
+                @pointercancel="onMutePointerCancel"
+                @contextmenu.prevent
+                @click="onMuteClick"
+            >
+                <MicrophoneIcon class="h-5 w-5" />
+            </button>
 
-                <button
-                    type="button"
-                    class="btn btn-ghost btn-circle btn-xs"
-                    :title="tr('展开沉浸通话界面', 'Expand fullscreen')"
-                    @click="store.setFullscreen(true)"
-                >
-                    <ArrowsPointingOutIcon class="h-4 w-4" />
-                </button>
-
-                <button
-                    type="button"
-                    class="btn btn-error btn-circle btn-xs text-error-content"
-                    :title="tr('挂断通话', 'Hang up')"
-                    @click="store.hangup()"
-                >
-                    <PhoneXMarkIcon class="h-4 w-4" />
-                </button>
-            </div>
+            <!-- 展开全屏沉浸声波球 -->
+            <button
+                type="button"
+                class="vc-capsule-btn"
+                :title="tr('展开沉浸通话界面', 'Expand fullscreen')"
+                :aria-label="tr('展开沉浸通话界面', 'Expand fullscreen')"
+                @click="onCapsuleExpandClick"
+            >
+                <ArrowsPointingOutIcon class="h-5 w-5" />
+            </button>
         </div>
 
-        <!-- 沉浸全屏通话层（移动端默认 / PC 点击展开；外层挂 data-seed-ext-scope 以匹配后代作用域 CSS） -->
-        <Teleport to="body">
-            <div
-                v-if="store.isActive.value && store.fullscreen.value"
-                data-seed-ext-scope="voice-call"
-            >
-                <div class="vc-fullscreen fixed inset-0 z-[70] flex flex-col justify-between bg-base-100/95 text-base-content backdrop-blur-xl">
-                <!-- 顶栏：收起查看聊天 + Agent 名称与时长（顶部内边距由 vc-safe-top 统一控制，避免 Tailwind utilities 覆盖 safe-area） -->
-                <header class="vc-safe-top flex items-center justify-between px-4 pb-2">
+        <!-- 沉浸全屏通话层（移动端默认 / 点击胶囊展开） -->
+        <div
+            v-else
+            class="vc-fullscreen fixed inset-0 z-[70] flex flex-col justify-between bg-base-100/95 text-base-content backdrop-blur-xl"
+        >
+            <!-- 顶栏：居中 Agent 名称与时长，右上角极简收起图标 -->
+            <header class="vc-safe-top flex items-center justify-between px-4 pb-2">
+                <div class="w-9 shrink-0" />
+
+                <div class="flex min-w-0 flex-1 flex-col items-center px-2">
+                    <span class="max-w-full truncate text-sm font-semibold">{{ store.activeAgentName.value }}</span>
+                    <span class="text-xs text-base-content/55 tabular-nums">{{ formattedTime }}</span>
+                </div>
+
+                <button
+                    type="button"
+                    class="btn btn-ghost btn-circle btn-sm w-9 h-9 shrink-0"
+                    :title="tr('收起为悬浮胶囊', 'Minimize to floating capsule')"
+                    :aria-label="tr('收起为悬浮胶囊', 'Minimize to floating capsule')"
+                    @click="store.setFullscreen(false)"
+                >
+                    <ArrowsPointingInIcon class="h-5 w-5" />
+                </button>
+            </header>
+
+            <!-- 中央呼吸声波球 + 实时字幕 -->
+            <main class="flex flex-1 flex-col items-center justify-center px-6 text-center">
+                <div class="relative flex items-center justify-center">
+                    <div
+                        class="vc-orb-ring"
+                        :class="orbToneClass"
+                        :style="{ transform: `scale(${orbRingScale})` }"
+                    />
                     <button
                         type="button"
-                        class="btn btn-ghost btn-sm gap-1 rounded-full"
-                        @click="store.setFullscreen(false)"
+                        class="vc-orb"
+                        :class="orbToneClass"
+                        :style="{ transform: `scale(${orbScale})` }"
+                        :aria-label="statusText"
+                        @click="onOrbClick"
                     >
-                        <ChevronDownIcon class="h-4 w-4" />
-                        <span>{{ tr("收起看聊天", "Minimize") }}</span>
-                    </button>
-
-                    <div class="flex flex-col items-center">
-                        <span class="text-sm font-semibold">{{ store.activeAgentName.value }}</span>
-                        <span class="text-xs text-base-content/55 tabular-nums">{{ formattedTime }}</span>
-                    </div>
-
-                    <div class="w-20 flex justify-end">
-                        <button
-                            v-if="store.hasCodeHint.value"
-                            type="button"
-                            class="btn btn-ghost btn-xs gap-1 text-primary"
-                            @click="viewChatCode"
-                        >
-                            <CodeBracketIcon class="h-3.5 w-3.5" />
-                            <span>{{ tr("看代码", "Code") }}</span>
-                        </button>
-                    </div>
-                </header>
-
-                <!-- 中央呼吸声波球 + 实时字幕 -->
-                <main class="flex flex-1 flex-col items-center justify-center px-6 text-center">
-                    <div class="relative flex items-center justify-center">
-                        <div
-                            class="vc-orb-ring"
-                            :class="orbToneClass"
-                            :style="{ transform: `scale(${orbRingScale})` }"
+                        <img
+                            v-if="store.activeAgentAvatar.value"
+                            :src="store.activeAgentAvatar.value"
+                            alt=""
+                            class="h-20 w-20 rounded-full object-cover opacity-90 shadow-inner pointer-events-none"
                         />
+                        <span
+                            v-else-if="store.activeAgentEmoji.value"
+                            class="text-4xl select-none pointer-events-none"
+                        >{{ store.activeAgentEmoji.value }}</span>
+                    </button>
+                </div>
+
+                <p class="mt-8 text-sm font-medium text-base-content/75">
+                    {{ statusText }}
+                </p>
+
+                <div class="mt-5 min-h-[4.5rem] max-w-md px-2">
+                    <p
+                        v-if="store.subtitle.value.text"
+                        class="line-clamp-3 text-base leading-relaxed text-base-content/90"
+                    >
+                        <span
+                            v-if="store.subtitle.value.role === 'user'"
+                            class="text-xs text-base-content/50 mr-1.5"
+                        >{{ tr("我", "You") }}</span>
+                        {{ store.subtitle.value.text }}
+                    </p>
+                </div>
+            </main>
+
+            <!-- 底部操作区：大圆按钮（静音/长按插话 + 红色挂断），单手拇指友好 -->
+            <footer class="vc-safe-bottom flex flex-col items-center gap-3 px-6 pt-2">
+                <div class="flex items-center justify-center gap-12">
+                    <div class="flex flex-col items-center gap-1.5">
                         <button
                             type="button"
-                            class="vc-orb"
-                            :class="orbToneClass"
-                            :style="{ transform: `scale(${orbScale})` }"
-                            :aria-label="statusText"
-                            @click="onOrbClick"
+                            class="vc-ctrl-btn select-none"
+                            :class="store.pttActive.value
+                                ? 'bg-success text-success-content scale-105'
+                                : store.muted.value
+                                    ? 'bg-warning/20 text-warning border border-warning/50'
+                                    : 'bg-base-200 text-base-content hover:bg-base-300'"
+                            @pointerdown="onMutePointerDown"
+                            @pointerup="onMutePointerUp"
+                            @pointercancel="onMutePointerCancel"
+                            @contextmenu.prevent
+                            @click="onMuteClick"
                         >
-                            <img
-                                v-if="store.activeAgentAvatar.value"
-                                :src="store.activeAgentAvatar.value"
-                                alt=""
-                                class="h-20 w-20 rounded-full object-cover opacity-90 shadow-inner pointer-events-none"
-                            />
-                            <span
-                                v-else-if="store.activeAgentEmoji.value"
-                                class="text-4xl select-none pointer-events-none"
-                            >{{ store.activeAgentEmoji.value }}</span>
+                            <MicrophoneIcon class="h-7 w-7" />
                         </button>
+                        <span class="text-xs text-base-content/60">
+                            {{ store.pttActive.value ? tr("松开发送", "Release") : store.muted.value ? tr("已静音", "Muted") : tr("静音", "Mute") }}
+                        </span>
                     </div>
 
-                    <p class="mt-8 text-sm font-medium text-base-content/75">
-                        {{ statusText }}
-                    </p>
-
-                    <div class="mt-5 min-h-[4.5rem] max-w-md px-2">
-                        <p
-                            v-if="store.subtitle.value.text"
-                            class="line-clamp-3 text-base leading-relaxed text-base-content/90"
+                    <div class="flex flex-col items-center gap-1.5">
+                        <button
+                            type="button"
+                            class="vc-ctrl-btn bg-error text-error-content hover:brightness-110"
+                            @click="store.hangup()"
                         >
-                            <span
-                                v-if="store.subtitle.value.role === 'user'"
-                                class="text-xs text-base-content/50 mr-1.5"
-                            >{{ tr("我", "You") }}</span>
-                            {{ store.subtitle.value.text }}
-                        </p>
+                            <PhoneXMarkIcon class="h-7 w-7" />
+                        </button>
+                        <span class="text-xs text-base-content/60">
+                            {{ tr("挂断", "End") }}
+                        </span>
                     </div>
-                </main>
-
-                <!-- 底部操作区：大圆按钮（静音/长按插话 + 红色挂断），底部内边距由 vc-safe-bottom 统一控制 -->
-                <footer class="vc-safe-bottom flex flex-col items-center gap-3 px-6 pt-2">
-                    <div class="flex items-center justify-center gap-12">
-                        <div class="flex flex-col items-center gap-1.5">
-                            <button
-                                type="button"
-                                class="vc-ctrl-btn select-none"
-                                :class="store.pttActive.value
-                                    ? 'bg-success text-success-content scale-105'
-                                    : store.muted.value
-                                        ? 'bg-warning/20 text-warning border border-warning/50'
-                                        : 'bg-base-200 text-base-content hover:bg-base-300'"
-                                @pointerdown="onMutePointerDown"
-                                @pointerup="onMutePointerUp"
-                                @pointercancel="onMutePointerCancel"
-                                @contextmenu.prevent
-                                @click="onMuteClick"
-                            >
-                                <MicrophoneIcon class="h-7 w-7" />
-                            </button>
-                            <span class="text-xs text-base-content/60">
-                                {{ store.pttActive.value ? tr("松开发送", "Release") : store.muted.value ? tr("已静音", "Muted") : tr("静音", "Mute") }}
-                            </span>
-                        </div>
-
-                        <div class="flex flex-col items-center gap-1.5">
-                            <button
-                                type="button"
-                                class="vc-ctrl-btn bg-error text-error-content hover:brightness-110"
-                                @click="store.hangup()"
-                            >
-                                <PhoneXMarkIcon class="h-7 w-7" />
-                            </button>
-                            <span class="text-xs text-base-content/60">
-                                {{ tr("挂断", "End") }}
-                            </span>
-                        </div>
-                    </div>
-                </footer>
                 </div>
-            </div>
-        </Teleport>
+            </footer>
+        </div>
     </div>
 </template>
 
@@ -433,11 +626,95 @@ function viewChatCode() {
     padding-bottom: max(2rem, env(safe-area-inset-bottom));
 }
 
-.vc-mini-orb {
-    width: 1.75rem;
-    height: 1.75rem;
+.vc-capsule {
+    --vc-sal: env(safe-area-inset-left, 0px);
+    --vc-sar: env(safe-area-inset-right, 0px);
+    --vc-sat: env(safe-area-inset-top, 0px);
+    --vc-sab: env(safe-area-inset-bottom, 0px);
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: 75;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.45rem 0.35rem;
     border-radius: 9999px;
+    background: rgba(32, 34, 42, 0.84);
+    color: #f8fafc;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    touch-action: none;
+    user-select: none;
+    cursor: grab;
+    will-change: transform;
+}
+
+.vc-capsule-dragging {
+    cursor: grabbing;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+}
+
+.vc-capsule-snapping {
+    transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.vc-capsule-orb {
+    width: 2.25rem;
+    height: 2.25rem;
+    border-radius: 9999px;
+    border: none;
+    padding: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
     transition: transform 90ms ease-out, background 250ms ease, box-shadow 250ms ease;
+}
+
+.vc-capsule-btn {
+    width: 2.35rem;
+    height: 2.35rem;
+    border-radius: 9999px;
+    border: none;
+    padding: 0;
+    background: transparent;
+    color: rgba(248, 250, 252, 0.92);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    touch-action: none;
+    transition: background-color 150ms ease, color 150ms ease, transform 120ms ease;
+}
+
+.vc-capsule-btn:hover {
+    background: rgba(255, 255, 255, 0.12);
+}
+
+.vc-capsule-btn:active {
+    transform: scale(0.92);
+}
+
+.vc-capsule-hangup {
+    color: #f87171;
+}
+
+.vc-capsule-hangup:hover {
+    background: rgba(239, 68, 68, 0.2);
+}
+
+.vc-capsule-muted {
+    background: rgba(245, 158, 11, 0.22);
+    color: #fbbf24;
+}
+
+.vc-capsule-ptt {
+    background: #22c55e;
+    color: #052e16;
 }
 
 .vc-orb {

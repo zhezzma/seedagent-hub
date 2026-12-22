@@ -2,7 +2,7 @@
  * call-store.ts — 跨视图共享的实时语音通话状态机（经 `useExtensionStore` 绑定扩展作用域）。
  *
  * 协调：
- * - CallHeaderButton（顶栏通话入口）与 CallOverlay（底部通话条 / 全屏沉浸声波球）
+ * - CallHeaderButton（顶栏通话入口）与全局 CallOverlay（贴边悬浮竖胶囊 / 全屏沉浸声波球）
  * - 一次性 ticket 申请 + 服务端 WS 全双工音视频流
  * - 与宿主聊天录音 / TTS 的互斥（`ctx.ui.takeAudioControl`）
  * - 移动端屏幕常亮（best-effort WakeLock）与按住静音键/空格临时插话（Push-to-Talk）
@@ -35,13 +35,10 @@ export interface VoiceCallStore {
     muted: Ref<boolean>;
     pttActive: Ref<boolean>;
     fullscreen: Ref<boolean>;
-    /** 当前是否有 CallOverlay 挂载在聊天区；切到 /new 或 /settings 等非聊天路由时为 false，由全局悬浮胶囊兜底控制。 */
-    overlayMounted: Ref<boolean>;
     aiPlaying: Ref<boolean>;
     micLevel: Ref<number>;
     aiLevel: Ref<number>;
     subtitle: Ref<SubtitleState>;
-    hasCodeHint: Ref<boolean>;
     elapsedSec: Ref<number>;
     errorMessage: Ref<string>;
     isActive: ComputedRef<boolean>;
@@ -52,7 +49,6 @@ export interface VoiceCallStore {
     endPushToTalk(): void;
     interrupt(): void;
     setFullscreen(full: boolean): void;
-    setOverlayMounted(mounted: boolean): void;
     jumpToCallSession(): void;
     dispose(): void;
 }
@@ -72,12 +68,10 @@ export function getVoiceCallStore(ctx: ExtensionHostContext): VoiceCallStore {
         const muted = ref(false);
         const pttActive = ref(false);
         const fullscreen = ref(false);
-        const overlayMounted = ref(false);
         const aiPlaying = ref(false);
         const micLevel = ref(0);
         const aiLevel = ref(0);
         const subtitle = ref<SubtitleState>({ role: "", text: "" });
-        const hasCodeHint = ref(false);
         const elapsedSec = ref(0);
         const errorMessage = ref("");
 
@@ -150,7 +144,6 @@ export function getVoiceCallStore(ctx: ExtensionHostContext): VoiceCallStore {
             micLevel.value = 0;
             aiLevel.value = 0;
             subtitle.value = { role: "", text: "" };
-            hasCodeHint.value = false;
             elapsedSec.value = 0;
             if (!keepError) errorMessage.value = "";
         };
@@ -217,7 +210,6 @@ export function getVoiceCallStore(ctx: ExtensionHostContext): VoiceCallStore {
 
             const token = ++callToken;
             errorMessage.value = "";
-            hasCodeHint.value = false;
             subtitle.value = { role: "", text: "" };
             toolName.value = "";
             muted.value = false;
@@ -237,7 +229,7 @@ export function getVoiceCallStore(ctx: ExtensionHostContext): VoiceCallStore {
                 activeAgentEmoji.value = rawAvatar;
             }
 
-            // 移动端默认进沉浸声波球，PC 端默认底部紧凑通话条
+            // 移动端默认进沉浸声波球，PC 端默认右侧贴边悬浮竖胶囊
             fullscreen.value = ctx.env.get().isMobile;
             state.value = "connecting";
 
@@ -370,7 +362,6 @@ export function getVoiceCallStore(ctx: ExtensionHostContext): VoiceCallStore {
                 } else {
                     subtitle.value = { role, text };
                 }
-                if (role === "user") hasCodeHint.value = false;
                 return;
             }
             if (type === "clear_audio") {
@@ -382,10 +373,6 @@ export function getVoiceCallStore(ctx: ExtensionHostContext): VoiceCallStore {
                 const sid = typeof msg.sessionId === "string" && msg.sessionId ? msg.sessionId : activeSessionId.value;
                 // 通知宿主附着当前会话的聊天 SSE，使语音发起的对话实时上屏
                 if (sid) ctx.ui.attachToSession(sid);
-                return;
-            }
-            if (type === "code_hint") {
-                hasCodeHint.value = true;
                 return;
             }
             if (type === "notice") {
@@ -443,16 +430,23 @@ export function getVoiceCallStore(ctx: ExtensionHostContext): VoiceCallStore {
             fullscreen.value = full;
         };
 
-        const setOverlayMounted = (mounted: boolean) => {
-            overlayMounted.value = mounted;
-        };
-
         const jumpToCallSession = () => {
             if (!activeSessionId.value) return;
+            const targetPath = `/chat/${encodeURIComponent(activeSessionId.value)}`;
+            const currentPath = typeof window !== "undefined" ? window.location.pathname : "";
             const currentKey = ctx.state.get().sessionKey;
-            // 在 /settings 等非聊天路由时 state.sessionKey 仍保留旧值，需结合 !overlayMounted 强制跳回聊天页
-            if (!overlayMounted.value || currentKey !== activeSessionId.value) {
-                ctx.ui.navigate(`/chat/${encodeURIComponent(activeSessionId.value)}`);
+            // 解析末尾 /chat/:id 并解码，兼容反代子路径、尾斜杠与 Vue Router 未编码字符
+            const match = /\/chat\/([^/]+)\/?$/.exec(currentPath);
+            let routeSessionId = "";
+            if (match?.[1]) {
+                try {
+                    routeSessionId = decodeURIComponent(match[1]);
+                } catch {
+                    routeSessionId = match[1];
+                }
+            }
+            if (currentKey !== activeSessionId.value || routeSessionId !== activeSessionId.value) {
+                ctx.ui.navigate(targetPath);
             } else {
                 ctx.ui.attachToSession(activeSessionId.value);
             }
@@ -468,12 +462,10 @@ export function getVoiceCallStore(ctx: ExtensionHostContext): VoiceCallStore {
             muted,
             pttActive,
             fullscreen,
-            overlayMounted,
             aiPlaying,
             micLevel,
             aiLevel,
             subtitle,
-            hasCodeHint,
             elapsedSec,
             errorMessage,
             isActive,
@@ -484,7 +476,6 @@ export function getVoiceCallStore(ctx: ExtensionHostContext): VoiceCallStore {
             endPushToTalk,
             interrupt,
             setFullscreen,
-            setOverlayMounted,
             jumpToCallSession,
             dispose: () => cleanupCall(),
         };

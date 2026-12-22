@@ -24,14 +24,6 @@
         "order": 15
       },
       {
-        "id": "call-overlay",
-        "slot": "chat-dock",
-        "mode": "bundle",
-        "src": "./ui-src/call-overlay.ts",
-        "entry": "./ui/call-overlay.mjs",
-        "order": 15
-      },
-      {
         "id": "settings",
         "slot": "extension-settings",
         "mode": "bundle",
