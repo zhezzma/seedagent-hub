@@ -6,22 +6,24 @@
  * - Nova-3 (/v1/listen) 静音期间发送 JSON `{"type":"KeepAlive"}`，收尾发送 `{"type":"Finalize"}`。
  * - Flux STT 拒绝裸 `zh`（400），自动规范为 `zh-CN`。
  */
-import type { ExtensionHostDomain, OutboundWebSocketClient } from "@seedagent/sdk";
+import type { ExtensionHostDomain } from "@seedagent/sdk";
 import type {
     AsrCallbacks,
     AsrEngineConfig,
     AsrSessionHandle,
     PresetOption,
-    ProbeResult,
     TtsCallbacks,
     TtsEngineConfig,
     TtsSessionHandle,
+    TtsSynthesizeResult,
     VoiceAsrProvider,
     VoiceTtsProvider,
 } from "./types.js";
 
 const PING_INTERVAL_MS = 20_000;
-const PROBE_TIMEOUT_MS = 10_000;
+const SYNTHESIZE_TIMEOUT_MS = 15_000;
+const MAX_SYNTHESIZE_PCM_BYTES = 4 * 1024 * 1024;
+const DEEPGRAM_TTS_SAMPLE_RATE = 24_000;
 
 export type DeepgramEndpoint = "api.deepgram.com" | "api.eu.deepgram.com" | "api.au.deepgram.com";
 
@@ -136,7 +138,7 @@ export function buildDeepgramTtsUrl(cfg: TtsEngineConfig): string {
     const params = new URLSearchParams({
         model: voice,
         encoding: "linear16",
-        sample_rate: "24000",
+        sample_rate: String(DEEPGRAM_TTS_SAMPLE_RATE),
     });
     return `wss://${endpoint}/v2/speak?${params.toString()}`;
 }
@@ -152,56 +154,14 @@ function extractErrorText(msg: Record<string, unknown>, fallback: string): strin
     return desc || code || fallback;
 }
 
-function probeSingleWs(
-    createWebSocket: ExtensionHostDomain["createWebSocket"],
-    label: "ASR" | "TTS",
-    url: string,
-    apiKey: string,
-    waitConnectedMsg: boolean,
-): Promise<ProbeResult> {
-    const start = Date.now();
-    return new Promise((resolve) => {
-        let settled = false;
-        let ws: OutboundWebSocketClient;
-        try {
-            ws = createWebSocket(url, {
-                headers: { Authorization: `Token ${apiKey}` },
-                handshakeTimeoutMs: PROBE_TIMEOUT_MS,
-            });
-        } catch (err) {
-            resolve({ ok: false, error: `${label}: ${err instanceof Error ? err.message : String(err)}` });
-            return;
-        }
-        const finish = (res: ProbeResult) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            try { ws.close(1000, "Probe done"); } catch { /* ignore */ }
-            resolve(res);
-        };
-        const timer = setTimeout(() => finish({ ok: false, error: `${label} 连接超时` }), PROBE_TIMEOUT_MS);
-        ws.onOpen(() => {
-            if (!waitConnectedMsg) finish({ ok: true, latencyMs: Date.now() - start });
-        });
-        ws.onMessage((data) => {
-            if (typeof data !== "string") return;
-            try {
-                const msg = JSON.parse(data) as Record<string, unknown>;
-                if (msg.type === "Connected") finish({ ok: true, latencyMs: Date.now() - start });
-                else if (msg.type === "Error") finish({ ok: false, error: `${label}: ${extractErrorText(msg, "连接失败")}` });
-            } catch {
-                // ignore
-            }
-        });
-        ws.onError((err) =>
-            finish({ ok: false, error: `${label}: ${err.message || "握手被拒绝（请检查 API Key、节点与模型）"}` }),
-        );
-        ws.onClose((code, reason) => {
-            if (!settled) {
-                finish({ ok: false, error: `${label}: 连接关闭 (${code}${reason ? `: ${reason}` : ""})` });
-            }
-        });
-    });
+function concatUint8Arrays(chunks: Uint8Array[], totalLength: number): Uint8Array {
+    const out = new Uint8Array(totalLength);
+    let offset = 0;
+    for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return out;
 }
 
 function handleFluxAsrMessage(
@@ -377,13 +337,8 @@ export const deepgramAsrProvider: VoiceAsrProvider = {
                 if (isFlux) {
                     ws.send(JSON.stringify({ type: "ForceEndTurn" }));
                 } else {
+                    // 发送 Finalize 让 Nova-3 吐出缓冲的最终 Results / UtteranceEnd，避免同步提前冲掉未落盘的尾字
                     ws.send(JSON.stringify({ type: "Finalize" }));
-                    if (novaBuffer.trim()) {
-                        const finalTurn = novaBuffer.trim();
-                        novaBuffer = "";
-                        novaSpoken = false;
-                        cb.onTurnEnd?.(finalTurn);
-                    }
                 }
             },
             close() {
@@ -398,13 +353,6 @@ export const deepgramAsrProvider: VoiceAsrProvider = {
                 ws.close(1000, "Call ended");
             },
         };
-    },
-
-    probe(createWebSocket, cfg): Promise<ProbeResult> {
-        const keyErr = this.validateConfig(cfg);
-        if (keyErr) return Promise.resolve({ ok: false, error: keyErr });
-        const { url, isFlux } = buildDeepgramAsrUrl(cfg);
-        return probeSingleWs(createWebSocket, "ASR", url, cfg.apiKey, isFlux);
     },
 };
 
@@ -510,7 +458,10 @@ export const deepgramTtsProvider: VoiceTtsProvider = {
                 cb.onInterrupted?.();
             } else if (type === "Warning") {
                 const code = typeof msg.code === "string" ? msg.code : "";
-                if (code === "NO_AUDIO_GENERATED" || code === "INVALID_INTERRUPT_OFFSET") {
+                if (code === "NO_AUDIO_GENERATED") {
+                    awaitingInterrupt = false;
+                    cb.onNoAudio?.();
+                } else if (code === "INVALID_INTERRUPT_OFFSET") {
                     awaitingInterrupt = false;
                 }
             } else if (type === "Error") {
@@ -571,10 +522,80 @@ export const deepgramTtsProvider: VoiceTtsProvider = {
         };
     },
 
-    probe(createWebSocket, cfg): Promise<ProbeResult> {
+    synthesize(
+        createWebSocket: ExtensionHostDomain["createWebSocket"],
+        cfg: TtsEngineConfig,
+        text: string,
+    ): Promise<TtsSynthesizeResult> {
         const keyErr = this.validateConfig(cfg);
         if (keyErr) return Promise.resolve({ ok: false, error: keyErr });
-        const url = buildDeepgramTtsUrl(cfg);
-        return probeSingleWs(createWebSocket, "TTS", url, cfg.apiKey, true);
+        const sample = text.trim();
+        if (!sample) return Promise.resolve({ ok: false, error: "试听文本不能为空" });
+
+        const start = Date.now();
+        return new Promise((resolve) => {
+            let settled = false;
+            let totalBytes = 0;
+            const chunks: Uint8Array[] = [];
+            let handle: TtsSessionHandle | null = null;
+
+            const finish = (res: TtsSynthesizeResult) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                try { handle?.close(); } catch { /* ignore */ }
+                resolve(res);
+            };
+
+            const timer = setTimeout(() => {
+                finish({ ok: false, error: "TTS 合成超时" });
+            }, SYNTHESIZE_TIMEOUT_MS);
+
+            try {
+                handle = this.connect(createWebSocket, cfg, {
+                    onReady: () => {
+                        handle?.speak(sample);
+                        handle?.flush();
+                    },
+                    onAudio: (pcm) => {
+                        if (settled || pcm.byteLength === 0) return;
+                        totalBytes += pcm.byteLength;
+                        if (totalBytes > MAX_SYNTHESIZE_PCM_BYTES) {
+                            finish({ ok: false, error: "试听音频过长，已中止" });
+                            return;
+                        }
+                        chunks.push(pcm);
+                    },
+                    onNoAudio: () => {
+                        finish({ ok: false, error: "试听文本无可朗读内容，请换一段包含文字的文本" });
+                    },
+                    onSpeechEnd: () => {
+                        if (totalBytes === 0) {
+                            finish({ ok: false, error: "TTS 未返回音频数据" });
+                            return;
+                        }
+                        finish({
+                            ok: true,
+                            pcm: concatUint8Arrays(chunks, totalBytes),
+                            sampleRate: DEEPGRAM_TTS_SAMPLE_RATE,
+                            latencyMs: Date.now() - start,
+                        });
+                    },
+                    onError: (msg) => {
+                        finish({ ok: false, error: `TTS: ${msg}` });
+                    },
+                    onClose: (code, reason) => {
+                        if (!settled) {
+                            finish({
+                                ok: false,
+                                error: `TTS: 连接关闭 (${code}${reason ? `: ${reason}` : ""})`,
+                            });
+                        }
+                    },
+                });
+            } catch (err) {
+                finish({ ok: false, error: `TTS: ${err instanceof Error ? err.message : String(err)}` });
+            }
+        });
     },
 };

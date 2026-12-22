@@ -22,7 +22,7 @@ import {
     type VoiceCallConfig,
 } from "./config.js";
 import { getAsrProvider, getTtsProvider } from "./providers/registry.js";
-import type { AsrSessionHandle, TtsSessionHandle } from "./providers/types.js";
+import type { AsrEngineConfig, AsrEngineId, AsrSessionHandle, TtsSessionHandle } from "./providers/types.js";
 import { StreamSpeechSanitizer } from "./speech-sanitizer.js";
 
 export type CallState =
@@ -39,13 +39,23 @@ interface WsTicket {
     expiresAt: number;
 }
 
+interface AsrTestTicket {
+    engine: AsrEngineId;
+    cfg: AsrEngineConfig;
+    expiresAt: number;
+}
+
 const TICKET_TTL_MS = 15_000;
 const CONNECT_TIMEOUT_MS = 15_000;
+const ASR_TEST_MAX_DURATION_MS = 30_000;
+const ASR_TEST_STOP_GRACE_MS = 2_000;
 const MAX_TICKETS = 128;
 
 export class VoiceCallManager {
     private readonly tickets = new Map<string, WsTicket>();
+    private readonly asrTestTickets = new Map<string, AsrTestTicket>();
     private readonly callsBySession = new Map<string, ActiveVoiceCall>();
+    private readonly asrTestSessions = new Set<ActiveAsrTestSession>();
 
     constructor(private readonly ctx: ExtensionContext) {}
 
@@ -109,8 +119,39 @@ export class VoiceCallManager {
         };
     }
 
-    /** 处理 `/ws/extensions/voice-call/call?ticket=...` 入站连接。 */
+    /** 签发设置页 ASR 实时识别测试的一次性 WS 票据（支持未保存草稿直测）。 */
+    issueAsrTestTicket(
+        engine: AsrEngineId,
+        cfg: AsrEngineConfig,
+    ): { ok: true; ticket: string; wsPath: string } | { ok: false; error: string; status: number } {
+        const provider = getAsrProvider(engine);
+        const cfgErr = provider.validateConfig(cfg);
+        if (cfgErr) {
+            return { ok: false, error: cfgErr, status: 400 };
+        }
+        this.sweepExpiredTickets();
+        if (this.asrTestTickets.size >= MAX_TICKETS) {
+            const oldest = this.asrTestTickets.keys().next().value;
+            if (oldest !== undefined) this.asrTestTickets.delete(oldest);
+        }
+        const ticket = randomBytes(24).toString("base64url");
+        this.asrTestTickets.set(ticket, {
+            engine,
+            cfg: { ...cfg },
+            expiresAt: Date.now() + TICKET_TTL_MS,
+        });
+        return {
+            ok: true,
+            ticket,
+            wsPath: `/ws/extensions/${encodeURIComponent(this.ctx.id)}/test-asr`,
+        };
+    }
+
+    /** 处理 `/ws/extensions/voice-call/call` 与 `/test-asr` 入站连接。 */
     createWebSocketHandler(subPath: string, ticketRaw: string | null): ExtensionWebSocketHandler {
+        if (subPath === "/test-asr") {
+            return this.createAsrTestWebSocketHandler(ticketRaw);
+        }
         if (subPath !== "/call") {
             return {
                 onOpen(ws) {
@@ -176,22 +217,66 @@ export class VoiceCallManager {
         };
     }
 
+    private createAsrTestWebSocketHandler(ticketRaw: string | null): ExtensionWebSocketHandler {
+        this.sweepExpiredTickets();
+        const entry = ticketRaw ? this.asrTestTickets.get(ticketRaw) : undefined;
+        if (ticketRaw) this.asrTestTickets.delete(ticketRaw);
+
+        if (!entry || entry.expiresAt < Date.now()) {
+            return {
+                onOpen(ws) {
+                    ws.close(4401, "Invalid or expired ASR test ticket");
+                },
+            };
+        }
+
+        let session: ActiveAsrTestSession | null = null;
+        return {
+            onOpen: (ws) => {
+                session = new ActiveAsrTestSession(this.ctx, entry.engine, entry.cfg, ws, () => {
+                    if (session) this.asrTestSessions.delete(session);
+                });
+                this.asrTestSessions.add(session);
+                session.start();
+            },
+            onMessage: (data) => {
+                session?.onClientMessage(data);
+            },
+            onClose: () => {
+                session?.close();
+                session = null;
+            },
+            onError: () => {
+                session?.close();
+                session = null;
+            },
+        };
+    }
+
     endSessionCall(sessionId: string, reason = "session_ended"): void {
         this.callsBySession.get(sessionId)?.end(reason);
     }
 
     disposeAll(): void {
         this.tickets.clear();
+        this.asrTestTickets.clear();
         for (const call of [...this.callsBySession.values()]) {
             call.end("extension_disposed");
         }
         this.callsBySession.clear();
+        for (const test of [...this.asrTestSessions]) {
+            test.close();
+        }
+        this.asrTestSessions.clear();
     }
 
     private sweepExpiredTickets(): void {
         const now = Date.now();
         for (const [k, v] of this.tickets) {
             if (v.expiresAt <= now) this.tickets.delete(k);
+        }
+        for (const [k, v] of this.asrTestTickets) {
+            if (v.expiresAt <= now) this.asrTestTickets.delete(k);
         }
     }
 }
@@ -817,4 +902,159 @@ function extractRawAssistantText(message: { content?: unknown } | undefined): st
         )
         .map((part) => part.text)
         .join("");
+}
+
+/**
+ * 设置页 ASR 实时语音识别测试会话：
+ * 将浏览器 16kHz PCM 实时送入当前表单选中的 ASR Provider，实时回传识别字幕并在停止后收尾。
+ */
+class ActiveAsrTestSession {
+    private asr: AsrSessionHandle | null = null;
+    private closed = false;
+    private ready = false;
+    private stopping = false;
+    private connectTimer: ReturnType<typeof setTimeout> | null = null;
+    private maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
+    private stopTimer: ReturnType<typeof setTimeout> | null = null;
+
+    constructor(
+        private readonly ctx: ExtensionContext,
+        private readonly engine: AsrEngineId,
+        private readonly cfg: AsrEngineConfig,
+        private readonly clientWs: ExtensionWebSocketSocket,
+        private readonly onClosed: () => void,
+    ) {}
+
+    start(): void {
+        this.connectTimer = setTimeout(() => {
+            if (!this.ready && !this.closed) {
+                this.failAndClose("ASR 连接超时，请检查 API Key、节点或网络");
+            }
+        }, CONNECT_TIMEOUT_MS);
+
+        this.maxDurationTimer = setTimeout(() => {
+            if (!this.closed) {
+                this.requestStop();
+            }
+        }, ASR_TEST_MAX_DURATION_MS);
+
+        try {
+            const provider = getAsrProvider(this.engine);
+            this.asr = provider.connect(this.ctx.host.createWebSocket, this.cfg, {
+                onReady: () => {
+                    if (this.closed) return;
+                    this.ready = true;
+                    if (this.connectTimer) {
+                        clearTimeout(this.connectTimer);
+                        this.connectTimer = null;
+                    }
+                    this.sendJson({ type: "ready" });
+                },
+                onTranscriptUpdate: (transcript) => {
+                    if (this.closed) return;
+                    this.sendJson({ type: "transcript", text: transcript, final: false });
+                },
+                onTurnEnd: (transcript) => {
+                    if (this.closed) return;
+                    this.sendJson({ type: "transcript", text: transcript, final: true });
+                    if (this.stopping) {
+                        this.finishAndClose();
+                    }
+                },
+                onError: (msg) => {
+                    this.failAndClose(`ASR 识别异常：${msg}`);
+                },
+                onClose: () => {
+                    if (!this.closed) {
+                        if (this.stopping) this.finishAndClose();
+                        else this.failAndClose("ASR 连接已断开");
+                    }
+                },
+            });
+        } catch (err) {
+            this.failAndClose(`初始化 ASR 测试失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+    }
+
+    onClientMessage(data: string | Uint8Array): void {
+        if (this.closed) return;
+        if (data instanceof Uint8Array) {
+            if (!this.ready || this.stopping) return;
+            try {
+                this.asr?.sendAudio(data);
+            } catch {
+                // ignore
+            }
+            return;
+        }
+        let msg: Record<string, unknown>;
+        try {
+            msg = JSON.parse(data) as Record<string, unknown>;
+        } catch {
+            return;
+        }
+        if (msg.type === "stop") {
+            this.requestStop();
+        }
+    }
+
+    private requestStop(): void {
+        if (this.closed || this.stopping) return;
+        this.stopping = true;
+        try {
+            this.asr?.forceEndTurn();
+        } catch {
+            // ignore
+        }
+        if (this.closed) return;
+        this.stopTimer = setTimeout(() => {
+            this.finishAndClose();
+        }, ASR_TEST_STOP_GRACE_MS);
+    }
+
+    private finishAndClose(): void {
+        if (this.closed) return;
+        this.sendJson({ type: "done" });
+        this.close();
+    }
+
+    private failAndClose(message: string): void {
+        if (this.closed) return;
+        this.sendJson({ type: "error", message });
+        this.close();
+    }
+
+    close(): void {
+        if (this.closed) return;
+        this.closed = true;
+        if (this.connectTimer) {
+            clearTimeout(this.connectTimer);
+            this.connectTimer = null;
+        }
+        if (this.maxDurationTimer) {
+            clearTimeout(this.maxDurationTimer);
+            this.maxDurationTimer = null;
+        }
+        if (this.stopTimer) {
+            clearTimeout(this.stopTimer);
+            this.stopTimer = null;
+        }
+        this.asr?.close();
+        this.asr = null;
+        try {
+            this.clientWs.close(1000, "ASR test ended");
+        } catch {
+            // ignore
+        }
+        this.onClosed();
+    }
+
+    private sendJson(payload: Record<string, unknown>): void {
+        if (this.closed) return;
+        try {
+            this.clientWs.send(JSON.stringify(payload));
+        } catch {
+            // ignore
+        }
+    }
 }

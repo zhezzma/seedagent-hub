@@ -45,6 +45,7 @@ export interface TtsCallbacks {
     /** 24kHz linear16 PCM 音频帧（引擎输出统一对齐该格式）。 */
     onAudio?: (pcm24k: Uint8Array) => void;
     onSpeechEnd?: () => void;
+    onNoAudio?: () => void;
     onInterrupted?: () => void;
     onError?: (message: string) => void;
     onClose?: (code: number, reason: string) => void;
@@ -65,8 +66,8 @@ export interface TtsSessionHandle {
     close(): void;
 }
 
-export type ProbeResult =
-    | { ok: true; latencyMs: number }
+export type TtsSynthesizeResult =
+    | { ok: true; pcm: Uint8Array; sampleRate: number; latencyMs: number }
     | { ok: false; error: string };
 
 export interface PresetOption {
@@ -102,10 +103,6 @@ export interface VoiceAsrProvider {
         cfg: AsrEngineConfig,
         cb: AsrCallbacks,
     ): AsrSessionHandle;
-    probe(
-        createWebSocket: ExtensionHostDomain["createWebSocket"],
-        cfg: AsrEngineConfig,
-    ): Promise<ProbeResult>;
 }
 
 export interface VoiceTtsProvider {
@@ -119,8 +116,10 @@ export interface VoiceTtsProvider {
         cfg: TtsEngineConfig,
         cb: TtsCallbacks,
     ): TtsSessionHandle;
-    probe(
+    /** 合成一段试听文本为单声道 16-bit linear PCM，用于设置页语音合成真实试听。 */
+    synthesize(
         createWebSocket: ExtensionHostDomain["createWebSocket"],
         cfg: TtsEngineConfig,
-    ): Promise<ProbeResult>;
+        text: string,
+    ): Promise<TtsSynthesizeResult>;
 }

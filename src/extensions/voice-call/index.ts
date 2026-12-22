@@ -1,8 +1,8 @@
 /**
  * index.ts — voice-call 扩展入口：
  * - 动态语音口语化 prompt section（仅在当前正通话的会话注入，非通话 0 开销）
- * - REST 路由：GET/PUT /settings、POST /test/asr、POST /test/tts、POST /ticket
- * - 扩展私有 WS：/ws/extensions/voice-call/call?ticket=...（wsAuth: "custom"）
+ * - REST 路由：GET/PUT /settings、POST /test/asr/ticket、POST /test/tts、POST /ticket
+ * - 扩展私有 WS：/ws/extensions/voice-call/call（实时通话）与 /test-asr（设置页实时识别测试）
  * - sessionObserver 实时捕获 Agent 流式输出并推送给可插拔 TTS 引擎
  */
 import { Hono } from "hono";
@@ -106,6 +106,38 @@ function serializeSettings(cfg: VoiceCallConfig) {
     };
 }
 
+/** 将单声道 16-bit signed linear PCM 封装为标准 RIFF WAV 字节流。 */
+function encodePcm16ToWav(pcm: Uint8Array, sampleRate: number): Uint8Array {
+    const numChannels = 1;
+    const bitsPerSample = 16;
+    const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+    const blockAlign = (numChannels * bitsPerSample) / 8;
+    const headerSize = 44;
+    const out = new Uint8Array(headerSize + pcm.byteLength);
+    const view = new DataView(out.buffer);
+
+    const writeAscii = (offset: number, text: string) => {
+        for (let i = 0; i < text.length; i++) out[offset + i] = text.charCodeAt(i);
+    };
+    writeAscii(0, "RIFF");
+    view.setUint32(4, 36 + pcm.byteLength, true);
+    writeAscii(8, "WAVE");
+    writeAscii(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM
+    view.setUint16(22, numChannels, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, byteRate, true);
+    view.setUint16(32, blockAlign, true);
+    view.setUint16(34, bitsPerSample, true);
+    writeAscii(36, "data");
+    view.setUint32(40, pcm.byteLength, true);
+    out.set(pcm, headerSize);
+    return out;
+}
+
+const MAX_TTS_PREVIEW_CHARS = 300;
+
 export function createVoiceCallRoutes(ctx: ExtensionContext, manager: VoiceCallManager): Hono {
     const app = new Hono();
 
@@ -193,7 +225,7 @@ export function createVoiceCallRoutes(ctx: ExtensionContext, manager: VoiceCallM
         return reply(c, serializeSettings(readConfig(ctx)));
     });
 
-    app.post("/test/asr", async (c) => {
+    app.post("/test/asr/ticket", async (c) => {
         const parsed = await parseJsonBody(c);
         if (!parsed.ok) return parsed.response;
         const prev = readConfig(ctx);
@@ -215,9 +247,9 @@ export function createVoiceCallRoutes(ctx: ExtensionContext, manager: VoiceCallM
             rawEntry ? { ...rawEntry, apiKey: resolvedKey } : undefined,
             prevEntry,
         );
-        const result = await provider.probe(ctx.host.createWebSocket, probeCfg);
-        if (!result.ok) return fail(c, result.error, 400);
-        return reply(c, { latencyMs: result.latencyMs });
+        const res = manager.issueAsrTestTicket(engine, probeCfg);
+        if (!res.ok) return fail(c, res.error, res.status);
+        return reply(c, { ticket: res.ticket, wsPath: res.wsPath });
     });
 
     app.post("/test/tts", async (c) => {
@@ -229,6 +261,12 @@ export function createVoiceCallRoutes(ctx: ExtensionContext, manager: VoiceCallM
         if (!isTtsEngineId(engine)) {
             return fail(c, `不支持的 TTS 引擎：${String(engine)}`, 400);
         }
+        const text = typeof body.text === "string" ? body.text.trim() : "";
+        if (!text) return fail(c, "试听文本不能为空", 400);
+        if (text.length > MAX_TTS_PREVIEW_CHARS) {
+            return fail(c, `试听文本不能超过 ${MAX_TTS_PREVIEW_CHARS} 个字符`, 400);
+        }
+
         const provider = getTtsProvider(engine);
         const prevEntry = prev.ttsConfigs[engine];
         const rawEntry = asRecord(body.config);
@@ -238,13 +276,19 @@ export function createVoiceCallRoutes(ctx: ExtensionContext, manager: VoiceCallM
         const resolvedKey = rawEntry && typeof rawEntry.apiKey === "string"
             ? resolveMaskedSecret(rawEntry.apiKey, prevEntry.apiKey)
             : prevEntry.apiKey;
-        const probeCfg = provider.normalizeConfig(
+        const synthCfg = provider.normalizeConfig(
             rawEntry ? { ...rawEntry, apiKey: resolvedKey } : undefined,
             prevEntry,
         );
-        const result = await provider.probe(ctx.host.createWebSocket, probeCfg);
+        const result = await provider.synthesize(ctx.host.createWebSocket, synthCfg, text);
         if (!result.ok) return fail(c, result.error, 400);
-        return reply(c, { latencyMs: result.latencyMs });
+
+        const wav = encodePcm16ToWav(result.pcm, result.sampleRate);
+        return reply(c, {
+            audioBase64: Buffer.from(wav.buffer, wav.byteOffset, wav.byteLength).toString("base64"),
+            mimeType: "audio/wav",
+            latencyMs: result.latencyMs,
+        });
     });
 
     app.post("/ticket", async (c) => {

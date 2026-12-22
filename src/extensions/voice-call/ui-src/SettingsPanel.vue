@@ -1,14 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import {
     EyeIcon,
     EyeSlashIcon,
     MicrophoneIcon,
-    SignalIcon,
     SpeakerWaveIcon,
+    StopIcon,
 } from "@heroicons/vue/24/outline";
 import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
 import ExtensionSettingsShell from "../../../shared/ui/ExtensionSettingsShell.vue";
+import { VoiceAudioIO } from "./audio-io";
 
 interface PresetOption {
     value: string;
@@ -51,8 +52,8 @@ interface TtsEngineForm {
 interface SettingsPayload {
     asrEngine: string;
     ttsEngine: string;
-    asrConfigs: Record<string, AsrEngineForm & { hasApiKey?: boolean }>;
-    ttsConfigs: Record<string, TtsEngineForm & { hasApiKey?: boolean }>;
+    asrConfigs: Record<string, AsrEngineForm>;
+    ttsConfigs: Record<string, TtsEngineForm>;
     autoInterrupt: boolean;
     voicePrompt: boolean;
     idleTimeoutSec: number;
@@ -64,6 +65,8 @@ interface SettingsPayload {
 }
 
 type SettingsTab = "asr" | "tts";
+type AsrTestState = "idle" | "connecting" | "recording" | "stopping";
+type TtsTestState = "idle" | "synthesizing" | "playing";
 
 const ctx = useHostContext();
 const tr = (zh: string, en: string) => pickLocaleText(ctx.locale, { zh, en });
@@ -74,15 +77,6 @@ const saving = ref(false);
 const error = ref("");
 const statusMessage = ref("");
 const statusKind = ref<"info" | "success" | "error" | "warning">("info");
-
-// ASR / TTS 独立连接测试状态（未保存也可直接拿当前草稿探测）
-const testingAsr = ref(false);
-const asrTestMessage = ref("");
-const asrTestOk = ref(false);
-
-const testingTts = ref(false);
-const ttsTestMessage = ref("");
-const ttsTestOk = ref(false);
 
 const showAsrKey = ref(false);
 const showTtsKey = ref(false);
@@ -99,6 +93,26 @@ const voicePrompt = ref(true);
 const idleTimeoutSec = ref<number | string>(180);
 const maxSpeakChars = ref<number | string>(800);
 const savedSnapshot = ref("");
+
+// ---------- ASR 真实录音识别测试状态 ----------
+const asrTestState = ref<AsrTestState>("idle");
+const asrTestResult = ref("");
+const asrTestError = ref("");
+let asrTestToken = 0;
+let asrTestWs: WebSocket | null = null;
+let asrTestAudio: VoiceAudioIO | null = null;
+let asrStopFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+let asrCommittedTurns: string[] = [];
+let asrLiveInterim = "";
+
+// ---------- TTS 真实语音合成试听状态 ----------
+const ttsTestState = ref<TtsTestState>("idle");
+const ttsTestText = ref("");
+const ttsTestTextTouched = ref(false);
+const ttsTestError = ref("");
+let ttsTestToken = 0;
+let ttsPreviewAudio: HTMLAudioElement | null = null;
+let ttsPreviewObjectUrl: string | null = null;
 
 const activeAsrMeta = computed(
     () => asrProviders.value.find((p) => p.id === asrEngine.value) ?? asrProviders.value[0],
@@ -128,6 +142,37 @@ const normalizeNumInput = (val: number | string, fallback: number): number => {
     if (val === "" || val === null || val === undefined) return fallback;
     const n = Number(val);
     return Number.isFinite(n) ? n : fallback;
+};
+
+const getDefaultTtsSampleText = (): string => {
+    const voice = (activeTtsForm.value?.voice ?? "").toLowerCase();
+    if (voice.endsWith("-en") || voice.startsWith("en-")) {
+        return "Hello, this is a voice synthesis preview test for real-time voice calling.";
+    }
+    return tr(
+        "你好，这是一段语音合成试听测试，欢迎使用实时语音通话。",
+        "Hello, this is a voice synthesis preview test for real-time voice calling.",
+    );
+};
+
+const syncDefaultTtsTestText = (): void => {
+    if (!ttsTestTextTouched.value) {
+        ttsTestText.value = getDefaultTtsSampleText();
+    }
+};
+
+/** 保留反向代理子路径构建扩展 WS 地址。 */
+const buildWsUrl = (wsPath: string, ticket: string): string => {
+    const rawBase = ctx.api.getBaseUrl() || window.location.origin;
+    const url = new URL(rawBase, window.location.origin);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    const basePath = url.pathname.replace(/\/+$/, "");
+    const normalizedWsPath = wsPath.startsWith("/") ? wsPath : `/${wsPath}`;
+    url.pathname = `${basePath}${normalizedWsPath}`;
+    url.search = "";
+    url.hash = "";
+    url.searchParams.set("ticket", ticket);
+    return url.toString();
 };
 
 const currentSnapshot = () =>
@@ -178,7 +223,305 @@ function applyPayload(data: SettingsPayload): void {
     voicePrompt.value = data.voicePrompt ?? true;
     idleTimeoutSec.value = data.idleTimeoutSec ?? 180;
     maxSpeakChars.value = data.maxSpeakChars ?? 800;
+    syncDefaultTtsTestText();
     savedSnapshot.value = currentSnapshot();
+}
+
+function cleanupAsrTestResources(): void {
+    if (asrStopFallbackTimer) {
+        clearTimeout(asrStopFallbackTimer);
+        asrStopFallbackTimer = null;
+    }
+    if (asrTestAudio) {
+        asrTestAudio.dispose();
+        asrTestAudio = null;
+    }
+    if (asrTestWs) {
+        const ws = asrTestWs;
+        asrTestWs = null;
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        try {
+            if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+                ws.close(1000, "ASR test cancelled");
+            }
+        } catch {
+            // ignore
+        }
+    }
+}
+
+function cancelAsrTest(): void {
+    asrTestToken++;
+    cleanupAsrTestResources();
+    asrTestState.value = "idle";
+}
+
+function stopTtsPreview(): void {
+    ttsTestToken++;
+    if (ttsPreviewAudio) {
+        ttsPreviewAudio.onended = null;
+        ttsPreviewAudio.onerror = null;
+        try {
+            ttsPreviewAudio.pause();
+            ttsPreviewAudio.src = "";
+        } catch {
+            // ignore
+        }
+        ttsPreviewAudio = null;
+    }
+    if (ttsPreviewObjectUrl) {
+        URL.revokeObjectURL(ttsPreviewObjectUrl);
+        ttsPreviewObjectUrl = null;
+    }
+    ttsTestState.value = "idle";
+}
+
+function switchTab(tab: SettingsTab): void {
+    if (activeTab.value === tab) return;
+    cancelAsrTest();
+    stopTtsPreview();
+    activeTab.value = tab;
+}
+
+function onAsrEngineChange(): void {
+    cancelAsrTest();
+    asrTestError.value = "";
+    asrTestResult.value = "";
+}
+
+function onTtsEngineChange(): void {
+    stopTtsPreview();
+    ttsTestError.value = "";
+    syncDefaultTtsTestText();
+}
+
+function onTtsVoiceChange(): void {
+    stopTtsPreview();
+    ttsTestError.value = "";
+    syncDefaultTtsTestText();
+}
+
+function renderAsrTranscript(): void {
+    const parts = asrLiveInterim
+        ? [...asrCommittedTurns, asrLiveInterim]
+        : asrCommittedTurns;
+    asrTestResult.value = parts.join(" ").trim();
+}
+
+async function toggleAsrTest(): Promise<void> {
+    if (asrTestState.value === "recording") {
+        // 停止采集，通知服务端 ForceEndTurn 收尾最后一句，并加 4s 前端兜底防半开连接卡死
+        asrTestState.value = "stopping";
+        if (asrTestAudio) {
+            asrTestAudio.dispose();
+            asrTestAudio = null;
+        }
+        try {
+            if (asrTestWs && asrTestWs.readyState === WebSocket.OPEN) {
+                const stopToken = asrTestToken;
+                asrTestWs.send(JSON.stringify({ type: "stop" }));
+                asrStopFallbackTimer = setTimeout(() => {
+                    if (stopToken !== asrTestToken) return;
+                    const empty = !asrTestResult.value.trim();
+                    cancelAsrTest();
+                    if (empty && !asrTestError.value) {
+                        asrTestError.value = tr(
+                            "未检测到有效语音，请靠近麦克风说话后重试",
+                            "No speech detected. Please speak into the microphone and try again.",
+                        );
+                    }
+                }, 4_000);
+            } else {
+                cancelAsrTest();
+            }
+        } catch {
+            cancelAsrTest();
+        }
+        return;
+    }
+
+    if (asrTestState.value !== "idle") {
+        cancelAsrTest();
+        return;
+    }
+
+    const form = activeAsrForm.value;
+    if (!form) return;
+    stopTtsPreview();
+    asrTestError.value = "";
+    asrTestResult.value = "";
+    asrCommittedTurns = [];
+    asrLiveInterim = "";
+
+    const token = ++asrTestToken;
+    asrTestState.value = "connecting";
+
+    let wsReady = false;
+    let receivedError = false;
+
+    const audio = new VoiceAudioIO({
+        onMicFrame: (pcm16k) => {
+            if (token !== asrTestToken || !wsReady) return;
+            if (asrTestWs && asrTestWs.readyState === WebSocket.OPEN && asrTestState.value === "recording") {
+                asrTestWs.send(pcm16k);
+            }
+        },
+        onMicLevel: () => {},
+        onAiLevel: () => {},
+    });
+    asrTestAudio = audio;
+
+    try {
+        // 先解锁音频并完成麦克风授权，再申请 15s 一次性票据，避免用户在权限弹窗停留导致票据过期
+        audio.unlockAudio();
+        await audio.startCapture();
+        if (token !== asrTestToken) return;
+
+        const ticketRes = await ctx.api.ext<{ ticket: string; wsPath: string }>("/test/asr/ticket", {
+            method: "POST",
+            body: { engine: asrEngine.value, config: form },
+            silent: true,
+        });
+        if (token !== asrTestToken) return;
+
+        const ws = new WebSocket(buildWsUrl(ticketRes.wsPath, ticketRes.ticket));
+        ws.binaryType = "arraybuffer";
+        asrTestWs = ws;
+
+        ws.onmessage = (ev) => {
+            if (token !== asrTestToken || typeof ev.data !== "string") return;
+            let msg: Record<string, unknown>;
+            try {
+                msg = JSON.parse(ev.data) as Record<string, unknown>;
+            } catch {
+                return;
+            }
+            const type = typeof msg.type === "string" ? msg.type : "";
+            if (type === "ready") {
+                wsReady = true;
+                if (asrTestState.value === "connecting") {
+                    asrTestState.value = "recording";
+                }
+            } else if (type === "transcript") {
+                const text = typeof msg.text === "string" ? msg.text.trim() : "";
+                if (!text) return;
+                if (msg.final === true) {
+                    asrCommittedTurns.push(text);
+                    asrLiveInterim = "";
+                } else {
+                    asrLiveInterim = text;
+                }
+                renderAsrTranscript();
+            } else if (type === "error") {
+                receivedError = true;
+                asrTestError.value = typeof msg.message === "string"
+                    ? msg.message
+                    : tr("ASR 识别测试失败", "ASR test failed");
+                cancelAsrTest();
+            } else if (type === "done") {
+                renderAsrTranscript();
+                const empty = !asrTestResult.value.trim();
+                cancelAsrTest();
+                if (empty && !receivedError) {
+                    asrTestError.value = tr(
+                        "未检测到有效语音，请靠近麦克风说话后重试",
+                        "No speech detected. Please speak into the microphone and try again.",
+                    );
+                }
+            }
+        };
+
+        ws.onerror = () => {
+            if (token !== asrTestToken) return;
+            receivedError = true;
+            asrTestError.value = tr("ASR 测试连接失败", "Failed to connect ASR test stream");
+            cancelAsrTest();
+        };
+
+        ws.onclose = (ev) => {
+            if (token !== asrTestToken) return;
+            cleanupAsrTestResources();
+            asrTestState.value = "idle";
+            if (!receivedError && ev.code !== 1000) {
+                asrTestError.value = ev.reason || tr("ASR 测试连接已断开", "ASR test connection closed");
+            } else if (!receivedError && !asrTestResult.value.trim()) {
+                asrTestError.value = tr(
+                    "未检测到有效语音，请靠近麦克风说话后重试",
+                    "No speech detected. Please speak into the microphone and try again.",
+                );
+            }
+        };
+    } catch (err) {
+        if (token !== asrTestToken) return;
+        asrTestError.value = err instanceof Error ? err.message : String(err);
+        cancelAsrTest();
+    }
+}
+
+function decodeBase64ToBlob(base64: string, mimeType: string): Blob {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mimeType });
+}
+
+async function toggleTtsTest(): Promise<void> {
+    if (ttsTestState.value !== "idle") {
+        stopTtsPreview();
+        return;
+    }
+
+    const form = activeTtsForm.value;
+    if (!form) return;
+    cancelAsrTest();
+    ttsTestError.value = "";
+
+    const sample = ttsTestText.value.trim() || getDefaultTtsSampleText();
+    if (!ttsTestText.value.trim()) {
+        ttsTestText.value = sample;
+    }
+
+    const token = ++ttsTestToken;
+    ttsTestState.value = "synthesizing";
+    // 在用户点击同步调用栈内预创建 Audio 实例，减少移动端手势策略拦截
+    const audio = new Audio();
+    ttsPreviewAudio = audio;
+
+    try {
+        const res = await ctx.api.ext<{ audioBase64: string; mimeType: string; latencyMs: number }>("/test/tts", {
+            method: "POST",
+            body: { engine: ttsEngine.value, config: form, text: sample },
+            silent: true,
+        });
+        if (token !== ttsTestToken) return;
+
+        const blob = decodeBase64ToBlob(res.audioBase64, res.mimeType || "audio/wav");
+        const url = URL.createObjectURL(blob);
+        ttsPreviewObjectUrl = url;
+
+        audio.src = url;
+        ttsTestState.value = "playing";
+
+        audio.onended = () => {
+            if (token === ttsTestToken) stopTtsPreview();
+        };
+        audio.onerror = () => {
+            if (token === ttsTestToken) {
+                ttsTestError.value = tr("试听音频播放失败", "Failed to play preview audio");
+                stopTtsPreview();
+            }
+        };
+        await audio.play();
+    } catch (err) {
+        if (token !== ttsTestToken) return;
+        ttsTestError.value = err instanceof Error ? err.message : String(err);
+        stopTtsPreview();
+    }
 }
 
 async function loadSettings(): Promise<void> {
@@ -197,6 +540,8 @@ async function loadSettings(): Promise<void> {
 
 async function saveSettings(): Promise<void> {
     if (saving.value) return;
+    cancelAsrTest();
+    stopTtsPreview();
     saving.value = true;
     statusMessage.value = "";
     try {
@@ -225,56 +570,13 @@ async function saveSettings(): Promise<void> {
     }
 }
 
-async function testAsrConnection(): Promise<void> {
-    const form = activeAsrForm.value;
-    if (!form || testingAsr.value) return;
-    testingAsr.value = true;
-    asrTestMessage.value = "";
-    try {
-        const res = await ctx.api.ext<{ latencyMs: number }>("/test/asr", {
-            method: "POST",
-            body: { engine: asrEngine.value, config: form },
-            silent: true,
-        });
-        asrTestOk.value = true;
-        asrTestMessage.value = tr(
-            `ASR 连接正常（延迟 ${res.latencyMs}ms）`,
-            `ASR connected (${res.latencyMs}ms)`,
-        );
-    } catch (err) {
-        asrTestOk.value = false;
-        asrTestMessage.value = err instanceof Error ? err.message : String(err);
-    } finally {
-        testingAsr.value = false;
-    }
-}
-
-async function testTtsConnection(): Promise<void> {
-    const form = activeTtsForm.value;
-    if (!form || testingTts.value) return;
-    testingTts.value = true;
-    ttsTestMessage.value = "";
-    try {
-        const res = await ctx.api.ext<{ latencyMs: number }>("/test/tts", {
-            method: "POST",
-            body: { engine: ttsEngine.value, config: form },
-            silent: true,
-        });
-        ttsTestOk.value = true;
-        ttsTestMessage.value = tr(
-            `TTS 连接正常（延迟 ${res.latencyMs}ms）`,
-            `TTS connected (${res.latencyMs}ms)`,
-        );
-    } catch (err) {
-        ttsTestOk.value = false;
-        ttsTestMessage.value = err instanceof Error ? err.message : String(err);
-    } finally {
-        testingTts.value = false;
-    }
-}
-
 onMounted(() => {
     void loadSettings();
+});
+
+onUnmounted(() => {
+    cancelAsrTest();
+    stopTtsPreview();
 });
 </script>
 
@@ -289,238 +591,7 @@ onMounted(() => {
         @retry="loadSettings"
         @save="saveSettings"
     >
-        <!-- ASR / TTS 双 Tab 切换 -->
-        <div role="tablist" class="tabs tabs-box tabs-sm w-fit">
-            <button
-                type="button"
-                role="tab"
-                class="tab gap-1.5"
-                :class="{ 'tab-active': activeTab === 'asr' }"
-                @click="activeTab = 'asr'"
-            >
-                <MicrophoneIcon class="h-3.5 w-3.5" />
-                <span>{{ tr("语音识别 (ASR)", "Speech Recognition (ASR)") }}</span>
-                <span
-                    class="h-1.5 w-1.5 rounded-full"
-                    :class="asrReady ? 'bg-success' : 'bg-warning'"
-                    :title="asrReady ? tr('已配置密钥', 'Key configured') : tr('未配置密钥', 'Key missing')"
-                />
-            </button>
-            <button
-                type="button"
-                role="tab"
-                class="tab gap-1.5"
-                :class="{ 'tab-active': activeTab === 'tts' }"
-                @click="activeTab = 'tts'"
-            >
-                <SpeakerWaveIcon class="h-3.5 w-3.5" />
-                <span>{{ tr("语音合成 (TTS)", "Speech Synthesis (TTS)") }}</span>
-                <span
-                    class="h-1.5 w-1.5 rounded-full"
-                    :class="ttsReady ? 'bg-success' : 'bg-warning'"
-                    :title="ttsReady ? tr('已配置密钥', 'Key configured') : tr('未配置密钥', 'Key missing')"
-                />
-            </button>
-        </div>
-
-        <!-- Tab 1: ASR 语音识别 -->
-        <div
-            v-if="activeTab === 'asr' && activeAsrForm && activeAsrMeta"
-            class="rounded-box border border-base-300 bg-base-200/40 p-4 flex flex-col gap-3.5"
-        >
-            <div class="flex flex-col gap-1.5">
-                <span class="text-xs font-medium text-base-content/85">
-                    {{ tr("识别引擎", "ASR Engine") }}
-                </span>
-                <select
-                    v-model="asrEngine"
-                    class="select select-bordered select-sm w-full"
-                    :disabled="saving"
-                    @change="asrTestMessage = ''"
-                >
-                    <option v-for="p in asrProviders" :key="p.id" :value="p.id">
-                        {{ tr(p.labelZh, p.labelEn) }}
-                    </option>
-                </select>
-            </div>
-
-            <div class="flex flex-col gap-1.5">
-                <span class="text-xs font-medium text-base-content/85">
-                    {{ tr("API Key（ASR 专用）", "API Key (ASR)") }}
-                </span>
-                <div class="flex gap-2">
-                    <div class="relative flex-1 min-w-0">
-                        <input
-                            v-model="activeAsrForm.apiKey"
-                            :type="showAsrKey ? 'text' : 'password'"
-                            autocomplete="off"
-                            spellcheck="false"
-                            :placeholder="tr(`填写 ${activeAsrMeta.labelZh} 的 API Key`, `Enter API Key for ${activeAsrMeta.labelEn}`)"
-                            class="input input-bordered input-sm w-full pr-9"
-                            :disabled="saving"
-                        />
-                        <button
-                            type="button"
-                            class="btn btn-ghost btn-xs btn-square absolute right-1 top-1/2 -translate-y-1/2 text-base-content/60 hover:text-base-content"
-                            :aria-label="showAsrKey ? tr('隐藏密钥', 'Hide key') : tr('显示密钥', 'Show key')"
-                            @click="showAsrKey = !showAsrKey"
-                        >
-                            <EyeSlashIcon v-if="showAsrKey" class="h-3.5 w-3.5" />
-                            <EyeIcon v-else class="h-3.5 w-3.5" />
-                        </button>
-                    </div>
-                    <button
-                        type="button"
-                        class="btn btn-sm btn-outline gap-1.5 shrink-0"
-                        :disabled="testingAsr || saving"
-                        @click="testAsrConnection"
-                    >
-                        <span v-if="testingAsr" class="loading loading-spinner loading-xs" />
-                        <SignalIcon v-else class="h-3.5 w-3.5" />
-                        <span>{{ tr("测试 ASR", "Test ASR") }}</span>
-                    </button>
-                </div>
-                <p
-                    v-if="asrTestMessage"
-                    class="text-xs break-all"
-                    :class="asrTestOk ? 'text-success' : 'text-error'"
-                >
-                    {{ asrTestMessage }}
-                </p>
-            </div>
-
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <label class="flex flex-col gap-1.5">
-                    <span class="text-xs font-medium text-base-content/85">
-                        {{ tr("识别模型", "Recognition Model") }}
-                    </span>
-                    <select v-model="activeAsrForm.model" class="select select-bordered select-sm w-full" :disabled="saving">
-                        <option v-if="hasCustomAsrModel" :value="activeAsrForm.model">
-                            {{ activeAsrForm.model }}（{{ tr("自定义", "Custom") }}）
-                        </option>
-                        <option v-for="m in activeAsrMeta.models" :key="m.value" :value="m.value">
-                            {{ tr(m.labelZh, m.labelEn) }}
-                        </option>
-                    </select>
-                </label>
-
-                <label class="flex flex-col gap-1.5">
-                    <span class="text-xs font-medium text-base-content/85">
-                        {{ tr("语言提示", "Language Hints") }}
-                    </span>
-                    <input
-                        v-model="activeAsrForm.language"
-                        type="text"
-                        placeholder="zh-CN,en"
-                        class="input input-bordered input-sm w-full"
-                        :disabled="saving"
-                    />
-                </label>
-            </div>
-
-            <label class="flex flex-col gap-1.5">
-                <span class="text-xs font-medium text-base-content/85">
-                    {{ tr("服务节点", "API Endpoint") }}
-                </span>
-                <select v-model="activeAsrForm.endpoint" class="select select-bordered select-sm w-full" :disabled="saving">
-                    <option v-for="ep in activeAsrMeta.endpoints" :key="ep" :value="ep">{{ ep }}</option>
-                </select>
-            </label>
-        </div>
-
-        <!-- Tab 2: TTS 语音合成 -->
-        <div
-            v-if="activeTab === 'tts' && activeTtsForm && activeTtsMeta"
-            class="rounded-box border border-base-300 bg-base-200/40 p-4 flex flex-col gap-3.5"
-        >
-            <div class="flex flex-col gap-1.5">
-                <span class="text-xs font-medium text-base-content/85">
-                    {{ tr("合成引擎", "TTS Engine") }}
-                </span>
-                <select
-                    v-model="ttsEngine"
-                    class="select select-bordered select-sm w-full"
-                    :disabled="saving"
-                    @change="ttsTestMessage = ''"
-                >
-                    <option v-for="p in ttsProviders" :key="p.id" :value="p.id">
-                        {{ tr(p.labelZh, p.labelEn) }}
-                    </option>
-                </select>
-            </div>
-
-            <div class="flex flex-col gap-1.5">
-                <span class="text-xs font-medium text-base-content/85">
-                    {{ tr("API Key（TTS 专用）", "API Key (TTS)") }}
-                </span>
-                <div class="flex gap-2">
-                    <div class="relative flex-1 min-w-0">
-                        <input
-                            v-model="activeTtsForm.apiKey"
-                            :type="showTtsKey ? 'text' : 'password'"
-                            autocomplete="off"
-                            spellcheck="false"
-                            :placeholder="tr(`填写 ${activeTtsMeta.labelZh} 的 API Key`, `Enter API Key for ${activeTtsMeta.labelEn}`)"
-                            class="input input-bordered input-sm w-full pr-9"
-                            :disabled="saving"
-                        />
-                        <button
-                            type="button"
-                            class="btn btn-ghost btn-xs btn-square absolute right-1 top-1/2 -translate-y-1/2 text-base-content/60 hover:text-base-content"
-                            :aria-label="showTtsKey ? tr('隐藏密钥', 'Hide key') : tr('显示密钥', 'Show key')"
-                            @click="showTtsKey = !showTtsKey"
-                        >
-                            <EyeSlashIcon v-if="showTtsKey" class="h-3.5 w-3.5" />
-                            <EyeIcon v-else class="h-3.5 w-3.5" />
-                        </button>
-                    </div>
-                    <button
-                        type="button"
-                        class="btn btn-sm btn-outline gap-1.5 shrink-0"
-                        :disabled="testingTts || saving"
-                        @click="testTtsConnection"
-                    >
-                        <span v-if="testingTts" class="loading loading-spinner loading-xs" />
-                        <SignalIcon v-else class="h-3.5 w-3.5" />
-                        <span>{{ tr("测试 TTS", "Test TTS") }}</span>
-                    </button>
-                </div>
-                <p
-                    v-if="ttsTestMessage"
-                    class="text-xs break-all"
-                    :class="ttsTestOk ? 'text-success' : 'text-error'"
-                >
-                    {{ ttsTestMessage }}
-                </p>
-            </div>
-
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <label class="flex flex-col gap-1.5">
-                    <span class="text-xs font-medium text-base-content/85">
-                        {{ tr("朗读音色", "Voice") }}
-                    </span>
-                    <select v-model="activeTtsForm.voice" class="select select-bordered select-sm w-full" :disabled="saving">
-                        <option v-if="hasCustomTtsVoice" :value="activeTtsForm.voice">
-                            {{ activeTtsForm.voice }}（{{ tr("自定义", "Custom") }}）
-                        </option>
-                        <option v-for="v in activeTtsMeta.voices" :key="v.value" :value="v.value">
-                            {{ tr(v.labelZh, v.labelEn) }}
-                        </option>
-                    </select>
-                </label>
-
-                <label class="flex flex-col gap-1.5">
-                    <span class="text-xs font-medium text-base-content/85">
-                        {{ tr("服务节点", "API Endpoint") }}
-                    </span>
-                    <select v-model="activeTtsForm.endpoint" class="select select-bordered select-sm w-full" :disabled="saving">
-                        <option v-for="ep in activeTtsMeta.endpoints" :key="ep" :value="ep">{{ ep }}</option>
-                    </select>
-                </label>
-            </div>
-        </div>
-
-        <!-- 通话行为通用设置 -->
+        <!-- 1. 通话行为（置顶） -->
         <div class="rounded-box border border-base-300 bg-base-200/40 p-4 flex flex-col gap-3">
             <div class="text-xs font-medium text-base-content/65">
                 {{ tr("通话行为", "Call Behavior") }}
@@ -588,6 +659,319 @@ onMounted(() => {
                         :disabled="saving"
                     />
                 </label>
+            </div>
+        </div>
+
+        <!-- 2. 模型选择（ASR / TTS 双 Tab） -->
+        <div class="flex flex-col gap-3">
+            <div role="tablist" class="tabs tabs-box tabs-sm w-fit">
+                <button
+                    type="button"
+                    role="tab"
+                    class="tab gap-1.5"
+                    :class="{ 'tab-active': activeTab === 'asr' }"
+                    @click="switchTab('asr')"
+                >
+                    <MicrophoneIcon class="h-3.5 w-3.5" />
+                    <span>{{ tr("语音识别 (ASR)", "Speech Recognition (ASR)") }}</span>
+                    <span
+                        class="h-1.5 w-1.5 rounded-full"
+                        :class="asrReady ? 'bg-success' : 'bg-warning'"
+                        :title="asrReady ? tr('已配置密钥', 'Key configured') : tr('未配置密钥', 'Key missing')"
+                    />
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    class="tab gap-1.5"
+                    :class="{ 'tab-active': activeTab === 'tts' }"
+                    @click="switchTab('tts')"
+                >
+                    <SpeakerWaveIcon class="h-3.5 w-3.5" />
+                    <span>{{ tr("语音合成 (TTS)", "Speech Synthesis (TTS)") }}</span>
+                    <span
+                        class="h-1.5 w-1.5 rounded-full"
+                        :class="ttsReady ? 'bg-success' : 'bg-warning'"
+                        :title="ttsReady ? tr('已配置密钥', 'Key configured') : tr('未配置密钥', 'Key missing')"
+                    />
+                </button>
+            </div>
+
+            <!-- Tab 1: ASR 语音识别 -->
+            <div
+                v-if="activeTab === 'asr' && activeAsrForm && activeAsrMeta"
+                class="rounded-box border border-base-300 bg-base-200/40 p-4 flex flex-col gap-3.5"
+            >
+                <label class="flex flex-col gap-1.5">
+                    <span class="text-xs font-medium text-base-content/85">
+                        {{ tr("识别引擎", "ASR Engine") }}
+                    </span>
+                    <select
+                        v-model="asrEngine"
+                        class="select select-bordered select-sm w-full"
+                        :disabled="saving"
+                        @change="onAsrEngineChange"
+                    >
+                        <option v-for="p in asrProviders" :key="p.id" :value="p.id">
+                            {{ tr(p.labelZh, p.labelEn) }}
+                        </option>
+                    </select>
+                </label>
+
+                <label class="flex flex-col gap-1.5">
+                    <span class="text-xs font-medium text-base-content/85">
+                        {{ tr("API Key（ASR 专用）", "API Key (ASR)") }}
+                    </span>
+                    <div class="relative">
+                        <input
+                            v-model="activeAsrForm.apiKey"
+                            :type="showAsrKey ? 'text' : 'password'"
+                            autocomplete="off"
+                            spellcheck="false"
+                            :placeholder="tr(`填写 ${activeAsrMeta.labelZh} 的 API Key`, `Enter API Key for ${activeAsrMeta.labelEn}`)"
+                            class="input input-bordered input-sm w-full pr-9"
+                            :disabled="saving"
+                        />
+                        <button
+                            type="button"
+                            class="btn btn-ghost btn-xs btn-square absolute right-1 top-1/2 -translate-y-1/2 text-base-content/60 hover:text-base-content"
+                            :aria-label="showAsrKey ? tr('隐藏密钥', 'Hide key') : tr('显示密钥', 'Show key')"
+                            @click="showAsrKey = !showAsrKey"
+                        >
+                            <EyeSlashIcon v-if="showAsrKey" class="h-3.5 w-3.5" />
+                            <EyeIcon v-else class="h-3.5 w-3.5" />
+                        </button>
+                    </div>
+                </label>
+
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <label class="flex flex-col gap-1.5">
+                        <span class="text-xs font-medium text-base-content/85">
+                            {{ tr("识别模型", "Recognition Model") }}
+                        </span>
+                        <select
+                            v-model="activeAsrForm.model"
+                            class="select select-bordered select-sm w-full"
+                            :disabled="saving"
+                            @change="cancelAsrTest()"
+                        >
+                            <option v-if="hasCustomAsrModel" :value="activeAsrForm.model">
+                                {{ activeAsrForm.model }}（{{ tr("自定义", "Custom") }}）
+                            </option>
+                            <option v-for="m in activeAsrMeta.models" :key="m.value" :value="m.value">
+                                {{ tr(m.labelZh, m.labelEn) }}
+                            </option>
+                        </select>
+                    </label>
+
+                    <label class="flex flex-col gap-1.5">
+                        <span class="text-xs font-medium text-base-content/85">
+                            {{ tr("语言提示", "Language Hints") }}
+                        </span>
+                        <input
+                            v-model="activeAsrForm.language"
+                            type="text"
+                            placeholder="zh-CN,en"
+                            class="input input-bordered input-sm w-full"
+                            :disabled="saving"
+                        />
+                    </label>
+                </div>
+
+                <label class="flex flex-col gap-1.5">
+                    <span class="text-xs font-medium text-base-content/85">
+                        {{ tr("服务节点", "API Endpoint") }}
+                    </span>
+                    <select
+                        v-model="activeAsrForm.endpoint"
+                        class="select select-bordered select-sm w-full"
+                        :disabled="saving"
+                        @change="cancelAsrTest()"
+                    >
+                        <option v-for="ep in activeAsrMeta.endpoints" :key="ep" :value="ep">{{ ep }}</option>
+                    </select>
+                </label>
+
+                <!-- 参照客户端：独立语音识别测试区块 -->
+                <div class="divider text-xs text-base-content/50 my-0.5">
+                    {{ tr("语音识别测试", "ASR Test") }}
+                </div>
+                <div class="flex flex-col gap-1.5">
+                    <div class="flex items-center gap-2">
+                        <input
+                            :value="asrTestResult"
+                            type="text"
+                            readonly
+                            class="input input-bordered input-sm flex-1 min-w-0 bg-base-100/80"
+                            :placeholder="asrTestState === 'recording'
+                                ? tr('正在聆听，请对着麦克风说话…', 'Listening, please speak into the mic...')
+                                : tr('点击右侧按钮说话，实时查看识别结果', 'Click test and speak to see live transcript')"
+                        />
+                        <button
+                            type="button"
+                            class="btn btn-sm gap-1.5 shrink-0"
+                            :class="asrTestState === 'recording'
+                                ? 'btn-success'
+                                : asrTestState === 'connecting' || asrTestState === 'stopping'
+                                    ? 'btn-outline'
+                                    : 'btn-primary btn-outline'"
+                            :disabled="saving || asrTestState === 'stopping'"
+                            @click="toggleAsrTest"
+                        >
+                            <span
+                                v-if="asrTestState === 'connecting' || asrTestState === 'stopping'"
+                                class="loading loading-spinner loading-xs"
+                            />
+                            <StopIcon v-else-if="asrTestState === 'recording'" class="h-3.5 w-3.5" />
+                            <MicrophoneIcon v-else class="h-3.5 w-3.5" />
+                            <span>
+                                {{
+                                    asrTestState === 'recording'
+                                        ? tr("停止", "Stop")
+                                        : asrTestState === 'connecting'
+                                            ? tr("连接中", "Connecting")
+                                            : asrTestState === 'stopping'
+                                                ? tr("识别中", "Finalizing")
+                                                : tr("开始测试", "Start Test")
+                                }}
+                            </span>
+                        </button>
+                    </div>
+                    <p v-if="asrTestError" class="text-xs text-error break-all">
+                        {{ asrTestError }}
+                    </p>
+                </div>
+            </div>
+
+            <!-- Tab 2: TTS 语音合成 -->
+            <div
+                v-if="activeTab === 'tts' && activeTtsForm && activeTtsMeta"
+                class="rounded-box border border-base-300 bg-base-200/40 p-4 flex flex-col gap-3.5"
+            >
+                <label class="flex flex-col gap-1.5">
+                    <span class="text-xs font-medium text-base-content/85">
+                        {{ tr("合成引擎", "TTS Engine") }}
+                    </span>
+                    <select
+                        v-model="ttsEngine"
+                        class="select select-bordered select-sm w-full"
+                        :disabled="saving"
+                        @change="onTtsEngineChange"
+                    >
+                        <option v-for="p in ttsProviders" :key="p.id" :value="p.id">
+                            {{ tr(p.labelZh, p.labelEn) }}
+                        </option>
+                    </select>
+                </label>
+
+                <label class="flex flex-col gap-1.5">
+                    <span class="text-xs font-medium text-base-content/85">
+                        {{ tr("API Key（TTS 专用）", "API Key (TTS)") }}
+                    </span>
+                    <div class="relative">
+                        <input
+                            v-model="activeTtsForm.apiKey"
+                            :type="showTtsKey ? 'text' : 'password'"
+                            autocomplete="off"
+                            spellcheck="false"
+                            :placeholder="tr(`填写 ${activeTtsMeta.labelZh} 的 API Key`, `Enter API Key for ${activeTtsMeta.labelEn}`)"
+                            class="input input-bordered input-sm w-full pr-9"
+                            :disabled="saving"
+                        />
+                        <button
+                            type="button"
+                            class="btn btn-ghost btn-xs btn-square absolute right-1 top-1/2 -translate-y-1/2 text-base-content/60 hover:text-base-content"
+                            :aria-label="showTtsKey ? tr('隐藏密钥', 'Hide key') : tr('显示密钥', 'Show key')"
+                            @click="showTtsKey = !showTtsKey"
+                        >
+                            <EyeSlashIcon v-if="showTtsKey" class="h-3.5 w-3.5" />
+                            <EyeIcon v-else class="h-3.5 w-3.5" />
+                        </button>
+                    </div>
+                </label>
+
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <label class="flex flex-col gap-1.5">
+                        <span class="text-xs font-medium text-base-content/85">
+                            {{ tr("朗读音色", "Voice") }}
+                        </span>
+                        <select
+                            v-model="activeTtsForm.voice"
+                            class="select select-bordered select-sm w-full"
+                            :disabled="saving"
+                            @change="onTtsVoiceChange"
+                        >
+                            <option v-if="hasCustomTtsVoice" :value="activeTtsForm.voice">
+                                {{ activeTtsForm.voice }}（{{ tr("自定义", "Custom") }}）
+                            </option>
+                            <option v-for="v in activeTtsMeta.voices" :key="v.value" :value="v.value">
+                                {{ tr(v.labelZh, v.labelEn) }}
+                            </option>
+                        </select>
+                    </label>
+
+                    <label class="flex flex-col gap-1.5">
+                        <span class="text-xs font-medium text-base-content/85">
+                            {{ tr("服务节点", "API Endpoint") }}
+                        </span>
+                        <select
+                            v-model="activeTtsForm.endpoint"
+                            class="select select-bordered select-sm w-full"
+                            :disabled="saving"
+                            @change="stopTtsPreview()"
+                        >
+                            <option v-for="ep in activeTtsMeta.endpoints" :key="ep" :value="ep">{{ ep }}</option>
+                        </select>
+                    </label>
+                </div>
+
+                <!-- 参照客户端：独立语音合成试听区块 -->
+                <div class="divider text-xs text-base-content/50 my-0.5">
+                    {{ tr("语音合成测试", "TTS Test") }}
+                </div>
+                <div class="flex flex-col gap-1.5">
+                    <div class="flex items-center gap-2">
+                        <input
+                            v-model="ttsTestText"
+                            type="text"
+                            maxlength="300"
+                            class="input input-bordered input-sm flex-1 min-w-0"
+                            :placeholder="tr('输入一段要试听的文本', 'Enter text to preview speech')"
+                            :disabled="saving"
+                            @input="ttsTestTextTouched = true"
+                        />
+                        <button
+                            type="button"
+                            class="btn btn-sm gap-1.5 shrink-0"
+                            :class="ttsTestState === 'playing'
+                                ? 'btn-error btn-outline'
+                                : ttsTestState === 'synthesizing'
+                                    ? 'btn-outline'
+                                    : 'btn-primary btn-outline'"
+                            :disabled="saving"
+                            @click="toggleTtsTest"
+                        >
+                            <span
+                                v-if="ttsTestState === 'synthesizing'"
+                                class="loading loading-spinner loading-xs"
+                            />
+                            <StopIcon v-else-if="ttsTestState === 'playing'" class="h-3.5 w-3.5" />
+                            <SpeakerWaveIcon v-else class="h-3.5 w-3.5" />
+                            <span>
+                                {{
+                                    ttsTestState === 'playing'
+                                        ? tr("停止", "Stop")
+                                        : ttsTestState === 'synthesizing'
+                                            ? tr("合成中", "Synthesizing")
+                                            : tr("试听", "Preview")
+                                }}
+                            </span>
+                        </button>
+                    </div>
+                    <p v-if="ttsTestError" class="text-xs text-error break-all">
+                        {{ ttsTestError }}
+                    </p>
+                </div>
             </div>
         </div>
     </ExtensionSettingsShell>

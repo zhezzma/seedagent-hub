@@ -210,7 +210,7 @@ describe("voice-call config & Deepgram provider URL builders", () => {
         const crossTestRes = await partialApp.request("/test/tts", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ engine: "deepgram", config: {} }),
+            body: JSON.stringify({ engine: "deepgram", config: {}, text: "你好试听" }),
         });
         expect(crossTestRes.status).toBe(400);
     });
@@ -681,8 +681,94 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         });
         expect(badEnginePut.status).toBe(400);
 
-        // 独立测试 ASR（使用已存脱敏密钥回传，Nova-3 onOpen 即成功）
-        const testAsrPromise = app.request("/test/asr", {
+        // 独立测试 ASR（签发一次性测试票据 + 实时流式识别 + stop 收尾）
+        const testAsrTicketRes = await app.request("/test/asr/ticket", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                engine: "deepgram",
+                config: { apiKey: p.asrConfigs.deepgram.apiKey, model: "flux-general-multi-v1.5" },
+            }),
+        });
+        expect(testAsrTicketRes.status).toBe(200);
+        const asrTicketEnv = (await testAsrTicketRes.json()) as {
+            ok: boolean;
+            payload: { ticket: string; wsPath: string };
+        };
+        expect(asrTicketEnv.payload.wsPath).toBe("/ws/extensions/voice-call/test-asr");
+
+        const asrTestHandler = mgr.createWebSocketHandler("/test-asr", asrTicketEnv.payload.ticket);
+        const asrClient = createFakeClientWs();
+        await asrTestHandler.onOpen?.(asrClient.ws);
+
+        const asrTestWs = outbound.at(-1)!;
+        expect(asrTestWs.headers?.Authorization).toBe("Token dg-asr-secret-123456");
+        asrTestWs.emitOpen();
+        asrTestWs.emitMessage(JSON.stringify({ type: "Connected" }));
+        expect(asrClient.sent.some((s) => typeof s === "string" && s.includes('"type":"ready"'))).toBe(true);
+
+        const sampleMic = new Uint8Array([10, 20, 30, 40]);
+        await asrTestHandler.onMessage?.(sampleMic, asrClient.ws);
+        expect(asrTestWs.sent.some((x) => x instanceof Uint8Array && x.byteLength === 4)).toBe(true);
+
+        asrTestWs.emitMessage(JSON.stringify({ type: "TurnInfo", event: "Update", transcript: "你好测试" }));
+        expect(asrClient.sent.some((s) => typeof s === "string" && s.includes('"text":"你好测试"') && s.includes('"final":false'))).toBe(true);
+
+        await asrTestHandler.onMessage?.(JSON.stringify({ type: "stop" }), asrClient.ws);
+        expect(asrTestWs.sent.some((s) => typeof s === "string" && s.includes('"type":"ForceEndTurn"'))).toBe(true);
+        asrTestWs.emitMessage(JSON.stringify({ type: "TurnInfo", event: "EndOfTurn", transcript: "你好测试成功" }));
+        expect(asrClient.sent.some((s) => typeof s === "string" && s.includes('"text":"你好测试成功"') && s.includes('"final":true'))).toBe(true);
+        expect(asrClient.sent.some((s) => typeof s === "string" && s.includes('"type":"done"'))).toBe(true);
+        expect(asrClient.closed[0]?.code).toBe(1000);
+
+        // 测试票据用完即焚，再次复用必须 4401 拒绝
+        const reuseClient = createFakeClientWs();
+        await mgr.createWebSocketHandler("/test-asr", asrTicketEnv.payload.ticket).onOpen?.(reuseClient.ws);
+        expect(reuseClient.closed[0]?.code).toBe(4401);
+
+        // 独立测试 TTS（使用新填草稿密钥真正合成音频并返回标准 WAV Base64）
+        const testTtsPromise = app.request("/test/tts", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                engine: "deepgram",
+                config: { apiKey: "dg-draft-tts-key", voice: "flux-wenjing-zh" },
+                text: "你好，这是试听测试。",
+            }),
+        });
+        await new Promise((r) => setTimeout(r, 0));
+        const ttsSynthWs = outbound.at(-1)!;
+        expect(ttsSynthWs.headers?.Authorization).toBe("Token dg-draft-tts-key");
+        expect(ttsSynthWs.url).toContain("model=flux-wenjing-zh");
+        ttsSynthWs.emitOpen();
+        ttsSynthWs.emitMessage(JSON.stringify({ type: "Connected" }));
+        expect(ttsSynthWs.sent.some((s) => typeof s === "string" && s.includes("你好，这是试听测试。"))).toBe(true);
+        expect(ttsSynthWs.sent.some((s) => typeof s === "string" && s.includes('"type":"Flush"'))).toBe(true);
+        ttsSynthWs.emitMessage(new Uint8Array([1, 2, 3, 4, 5, 6]));
+        ttsSynthWs.emitMessage(JSON.stringify({ type: "SpeechMetadata" }));
+        const testTtsRes = await testTtsPromise;
+        expect(testTtsRes.status).toBe(200);
+        const testTtsEnv = (await testTtsRes.json()) as {
+            ok: boolean;
+            payload: { audioBase64: string; mimeType: string; latencyMs: number };
+        };
+        expect(testTtsEnv.ok).toBe(true);
+        expect(testTtsEnv.payload.mimeType).toBe("audio/wav");
+        const wavBuf = Buffer.from(testTtsEnv.payload.audioBase64, "base64");
+        expect(wavBuf.subarray(0, 4).toString("ascii")).toBe("RIFF");
+        expect(wavBuf.readUInt32LE(4)).toBe(36 + 6);
+        expect(wavBuf.subarray(8, 12).toString("ascii")).toBe("WAVE");
+        expect(wavBuf.subarray(12, 16).toString("ascii")).toBe("fmt ");
+        expect(wavBuf.readUInt16LE(20)).toBe(1); // PCM
+        expect(wavBuf.readUInt16LE(22)).toBe(1); // mono
+        expect(wavBuf.readUInt32LE(24)).toBe(24000); // sampleRate
+        expect(wavBuf.readUInt16LE(34)).toBe(16); // bitsPerSample
+        expect(wavBuf.subarray(36, 40).toString("ascii")).toBe("data");
+        expect(wavBuf.readUInt32LE(40)).toBe(6);
+        expect(Array.from(wavBuf.subarray(44))).toEqual([1, 2, 3, 4, 5, 6]);
+
+        // Nova-3 ASR 测试：stop 发送 Finalize，不提前丢尾字，收到 speech_final 才返回 done
+        const novaTicketRes = await app.request("/test/asr/ticket", {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({
@@ -690,37 +776,91 @@ describe("VoiceCallManager full-duplex orchestration", () => {
                 config: { apiKey: p.asrConfigs.deepgram.apiKey, model: "nova-3" },
             }),
         });
-        await new Promise((r) => setTimeout(r, 0));
-        const asrProbeWs = outbound.at(-1)!;
-        expect(asrProbeWs.headers?.Authorization).toBe("Token dg-asr-secret-123456");
-        asrProbeWs.emitOpen();
-        const testAsrRes = await testAsrPromise;
-        expect(testAsrRes.status).toBe(200);
+        expect(novaTicketRes.status).toBe(200);
+        const novaTicket = ((await novaTicketRes.json()) as { payload: { ticket: string } }).payload.ticket;
+        const novaHandler = mgr.createWebSocketHandler("/test-asr", novaTicket);
+        const novaClient = createFakeClientWs();
+        await novaHandler.onOpen?.(novaClient.ws);
+        const novaWs = outbound.at(-1)!;
+        novaWs.emitOpen();
+        novaWs.emitMessage(JSON.stringify({
+            type: "Results",
+            is_final: true,
+            speech_final: false,
+            channel: { alternatives: [{ transcript: "前半句" }] },
+        }));
+        await novaHandler.onMessage?.(JSON.stringify({ type: "stop" }), novaClient.ws);
+        // 发 Finalize 后不应同步关闭，等待上游返回尾字
+        expect(novaWs.sent.some((s) => typeof s === "string" && s.includes('"type":"Finalize"'))).toBe(true);
+        expect(novaClient.closed.length).toBe(0);
+        novaWs.emitMessage(JSON.stringify({
+            type: "Results",
+            is_final: true,
+            speech_final: true,
+            channel: { alternatives: [{ transcript: "后半句" }] },
+        }));
+        expect(novaClient.sent.some((s) => typeof s === "string" && s.includes("前半句 后半句") && s.includes('"final":true'))).toBe(true);
+        expect(novaClient.sent.some((s) => typeof s === "string" && s.includes('"type":"done"'))).toBe(true);
+        expect(novaClient.closed[0]?.code).toBe(1000);
 
-        // 独立测试 TTS（使用新填草稿密钥，Flux TTS 收到 Connected 成功）
-        const testTtsPromise = app.request("/test/tts", {
+        // Flux TTS 返回 NO_AUDIO_GENERATED 警告时快速失败，不空等超时
+        const noAudioPromise = app.request("/test/tts", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-                engine: "deepgram",
-                config: { apiKey: "dg-draft-tts-key", voice: "flux-wenjing-zh" },
-            }),
+            body: JSON.stringify({ engine: "deepgram", config: { apiKey: "dg-draft-tts-key" }, text: "..." }),
         });
         await new Promise((r) => setTimeout(r, 0));
-        const ttsProbeWs = outbound.at(-1)!;
-        expect(ttsProbeWs.headers?.Authorization).toBe("Token dg-draft-tts-key");
-        expect(ttsProbeWs.url).toContain("model=flux-wenjing-zh");
-        ttsProbeWs.emitOpen();
-        ttsProbeWs.emitMessage(JSON.stringify({ type: "Connected" }));
-        const testTtsRes = await testTtsPromise;
-        expect(testTtsRes.status).toBe(200);
+        const noAudioWs = outbound.at(-1)!;
+        noAudioWs.emitOpen();
+        noAudioWs.emitMessage(JSON.stringify({ type: "Connected" }));
+        noAudioWs.emitMessage(JSON.stringify({ type: "Warning", code: "NO_AUDIO_GENERATED" }));
+        expect((await noAudioPromise).status).toBe(400);
 
-        // 非法密钥测试直接 400
+        // 0 字节音频（收到 SpeechMetadata 但无音频帧）应报 400
+        const zeroAudioPromise = app.request("/test/tts", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ engine: "deepgram", config: { apiKey: "dg-draft-tts-key" }, text: "你好" }),
+        });
+        await new Promise((r) => setTimeout(r, 0));
+        const zeroAudioWs = outbound.at(-1)!;
+        zeroAudioWs.emitOpen();
+        zeroAudioWs.emitMessage(JSON.stringify({ type: "Connected" }));
+        zeroAudioWs.emitMessage(JSON.stringify({ type: "SpeechMetadata" }));
+        expect((await zeroAudioPromise).status).toBe(400);
+
+        // 空文本、超 300 字与非法密钥测试直接 400
+        const emptyTextTts = await app.request("/test/tts", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ engine: "deepgram", config: { apiKey: "dg-draft-tts-key" }, text: "   " }),
+        });
+        expect(emptyTextTts.status).toBe(400);
+
+        const tooLongTts = await app.request("/test/tts", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ engine: "deepgram", config: { apiKey: "dg-draft-tts-key" }, text: "测".repeat(301) }),
+        });
+        expect(tooLongTts.status).toBe(400);
+
         const badTtsTest = await app.request("/test/tts", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ engine: "deepgram", config: { apiKey: "含空格 123" } }),
+            body: JSON.stringify({ engine: "deepgram", config: { apiKey: "含空格 123" }, text: "测试" }),
         });
         expect(badTtsTest.status).toBe(400);
+
+        // disposeAll 正确关闭未结束的活跃 ASR 测试会话，且不影响其他隔离状态
+        const danglingTicketRes = await app.request("/test/asr/ticket", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ engine: "deepgram", config: { apiKey: p.asrConfigs.deepgram.apiKey } }),
+        });
+        const danglingTicket = ((await danglingTicketRes.json()) as { payload: { ticket: string } }).payload.ticket;
+        const danglingClient = createFakeClientWs();
+        await mgr.createWebSocketHandler("/test-asr", danglingTicket).onOpen?.(danglingClient.ws);
+        mgr.disposeAll();
+        expect(danglingClient.closed.length).toBe(1);
     });
 });
