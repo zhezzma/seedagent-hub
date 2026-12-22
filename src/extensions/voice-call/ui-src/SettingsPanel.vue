@@ -49,13 +49,20 @@ interface TtsEngineForm {
     voice: string;
 }
 
+type VoiceDisplayMode = "capsule" | "fullscreen";
+
 interface SettingsPayload {
     asrEngine: string;
     ttsEngine: string;
     asrConfigs: Record<string, AsrEngineForm>;
     ttsConfigs: Record<string, TtsEngineForm>;
+    defaultDisplayMode: VoiceDisplayMode;
     autoInterrupt: boolean;
+    voiceCommandHangup: boolean;
+    aiToolHangup: boolean;
     voicePrompt: boolean;
+    voicePromptText: string;
+    defaultVoicePrompt: string;
     idleTimeoutSec: number;
     maxSpeakChars: number;
     providers: {
@@ -88,8 +95,13 @@ const ttsConfigs = ref<Record<string, TtsEngineForm>>({});
 const asrProviders = ref<AsrProviderMeta[]>([]);
 const ttsProviders = ref<TtsProviderMeta[]>([]);
 
+const defaultDisplayMode = ref<VoiceDisplayMode>("capsule");
 const autoInterrupt = ref(true);
+const voiceCommandHangup = ref(true);
+const aiToolHangup = ref(true);
 const voicePrompt = ref(true);
+const voicePromptText = ref("");
+const defaultVoicePrompt = ref("");
 const idleTimeoutSec = ref<number | string>(180);
 const maxSpeakChars = ref<number | string>(800);
 const savedSnapshot = ref("");
@@ -181,8 +193,12 @@ const currentSnapshot = () =>
         ttsEngine: ttsEngine.value,
         asrConfigs: asrConfigs.value,
         ttsConfigs: ttsConfigs.value,
+        defaultDisplayMode: defaultDisplayMode.value,
         autoInterrupt: autoInterrupt.value,
+        voiceCommandHangup: voiceCommandHangup.value,
+        aiToolHangup: aiToolHangup.value,
         voicePrompt: voicePrompt.value,
+        voicePromptText: voicePromptText.value.trim(),
         idleTimeoutSec: normalizeNumInput(idleTimeoutSec.value, 180),
         maxSpeakChars: normalizeNumInput(maxSpeakChars.value, 800),
     });
@@ -219,12 +235,23 @@ function applyPayload(data: SettingsPayload): void {
     }
     ttsConfigs.value = nextTts;
 
+    defaultDisplayMode.value = data.defaultDisplayMode === "fullscreen" ? "fullscreen" : "capsule";
     autoInterrupt.value = data.autoInterrupt ?? true;
+    voiceCommandHangup.value = data.voiceCommandHangup ?? true;
+    aiToolHangup.value = data.aiToolHangup ?? true;
     voicePrompt.value = data.voicePrompt ?? true;
+    defaultVoicePrompt.value = data.defaultVoicePrompt ?? "";
+    voicePromptText.value = data.voicePromptText ?? defaultVoicePrompt.value;
     idleTimeoutSec.value = data.idleTimeoutSec ?? 180;
     maxSpeakChars.value = data.maxSpeakChars ?? 800;
     syncDefaultTtsTestText();
     savedSnapshot.value = currentSnapshot();
+}
+
+function resetVoicePromptToDefault(): void {
+    if (defaultVoicePrompt.value) {
+        voicePromptText.value = defaultVoicePrompt.value;
+    }
 }
 
 function cleanupAsrTestResources(): void {
@@ -552,8 +579,12 @@ async function saveSettings(): Promise<void> {
                 ttsEngine: ttsEngine.value,
                 asrConfigs: asrConfigs.value,
                 ttsConfigs: ttsConfigs.value,
+                defaultDisplayMode: defaultDisplayMode.value,
                 autoInterrupt: autoInterrupt.value,
+                voiceCommandHangup: voiceCommandHangup.value,
+                aiToolHangup: aiToolHangup.value,
                 voicePrompt: voicePrompt.value,
+                voicePromptText: voicePromptText.value,
                 idleTimeoutSec: normalizeNumInput(idleTimeoutSec.value, 180),
                 maxSpeakChars: normalizeNumInput(maxSpeakChars.value, 800),
             },
@@ -597,13 +628,32 @@ onUnmounted(() => {
                 {{ tr("通话行为", "Call Behavior") }}
             </div>
 
+            <div class="flex items-center justify-between gap-4">
+                <div class="flex flex-col">
+                    <span class="text-xs font-medium text-base-content/85">
+                        {{ tr("默认打开形态", "Default Call View") }}
+                    </span>
+                    <span class="text-[11px] text-base-content/55">
+                        {{ tr("点击顶部电话按钮接通后，默认以侧边胶囊还是全屏声波球展示", "Choose capsule or fullscreen orb when starting a call from the top phone button") }}
+                    </span>
+                </div>
+                <select
+                    v-model="defaultDisplayMode"
+                    class="select select-bordered select-sm w-36 shrink-0"
+                    :disabled="saving"
+                >
+                    <option value="capsule">{{ tr("侧边胶囊", "Side Capsule") }}</option>
+                    <option value="fullscreen">{{ tr("全屏声波球", "Fullscreen Orb") }}</option>
+                </select>
+            </div>
+
             <label class="flex items-center justify-between gap-4 cursor-pointer">
                 <div class="flex flex-col">
                     <span class="text-xs font-medium text-base-content/85">
                         {{ tr("开口自动打断（Barge-in）", "Auto Interrupt (Barge-in)") }}
                     </span>
                     <span class="text-[11px] text-base-content/55">
-                        {{ tr("AI 播报时你直接开口说话，自动停播并听取新指令", "Automatically stop AI speech when you start talking") }}
+                        {{ tr("AI 播报时直接开口即自动停播；仅说「闭嘴 / 停 / 别说了」会静默停播不回嘴", "Stop AI speech on barge-in; pure stop commands like 'stop' or 'shut up' stay silent") }}
                     </span>
                 </div>
                 <input
@@ -617,19 +667,80 @@ onUnmounted(() => {
             <label class="flex items-center justify-between gap-4 cursor-pointer">
                 <div class="flex flex-col">
                     <span class="text-xs font-medium text-base-content/85">
-                        {{ tr("语音口语风格提示", "Spoken Style Prompt") }}
+                        {{ tr("口令快捷挂断", "Voice Command Hangup") }}
                     </span>
                     <span class="text-[11px] text-base-content/55">
-                        {{ tr("仅在通话期间自动提示 Agent 用更简洁自然的口语回复", "Instruct the Agent to reply concisely while in a call") }}
+                        {{ tr("整句说出「挂断 / 结束通话 / 关闭语音」时由服务端零延迟直接挂断，不经 AI", "Hang up immediately on exact voice commands like 'hang up' or 'end call' without LLM round-trip") }}
                     </span>
                 </div>
                 <input
-                    v-model="voicePrompt"
+                    v-model="voiceCommandHangup"
                     type="checkbox"
                     class="toggle toggle-sm toggle-primary shrink-0"
                     :disabled="saving"
                 />
             </label>
+
+            <label class="flex items-center justify-between gap-4 cursor-pointer">
+                <div class="flex flex-col">
+                    <span class="text-xs font-medium text-base-content/85">
+                        {{ tr("AI 语义挂断（end_voice_call 工具）", "AI Semantic Hangup (Tool)") }}
+                    </span>
+                    <span class="text-[11px] text-base-content/55">
+                        {{ tr("自然告别语由 AI 理解并调用挂断工具，待告别语音播报结束后自动挂断", "Let the Agent call end_voice_call on natural goodbyes and hang up after farewell playback") }}
+                    </span>
+                </div>
+                <input
+                    v-model="aiToolHangup"
+                    type="checkbox"
+                    class="toggle toggle-sm toggle-primary shrink-0"
+                    :disabled="saving"
+                />
+            </label>
+
+            <div class="flex flex-col gap-2">
+                <label class="flex items-center justify-between gap-4 cursor-pointer">
+                    <div class="flex flex-col">
+                        <span class="text-xs font-medium text-base-content/85">
+                            {{ tr("语音模式临时提示词", "Voice Mode Prompt Injection") }}
+                        </span>
+                        <span class="text-[11px] text-base-content/55">
+                            {{ tr("仅在通话期间于请求前临时注入，不落盘、不污染对话历史", "Injected transiently before LLM requests during calls without polluting chat history") }}
+                        </span>
+                    </div>
+                    <input
+                        v-model="voicePrompt"
+                        type="checkbox"
+                        class="toggle toggle-sm toggle-primary shrink-0"
+                        :disabled="saving"
+                    />
+                </label>
+
+                <div v-if="voicePrompt" class="flex flex-col gap-1.5 pl-0.5">
+                    <div class="flex items-center justify-between gap-2">
+                        <span class="text-[11px] text-base-content/60">
+                            {{ tr("注入内容（自定义）", "Prompt Content") }}
+                        </span>
+                        <button
+                            v-if="defaultVoicePrompt && voicePromptText.trim() !== defaultVoicePrompt.trim()"
+                            type="button"
+                            class="btn btn-ghost btn-xs text-[11px] h-6 min-h-6 px-2"
+                            :disabled="saving"
+                            @click="resetVoicePromptToDefault"
+                        >
+                            {{ tr("恢复默认", "Reset Default") }}
+                        </button>
+                    </div>
+                    <textarea
+                        v-model="voicePromptText"
+                        rows="3"
+                        maxlength="2000"
+                        class="textarea textarea-bordered textarea-sm w-full text-xs leading-relaxed"
+                        :placeholder="tr('输入通话期间注入给 AI 的临时指引...', 'Enter transient voice-mode instructions...')"
+                        :disabled="saving"
+                    />
+                </div>
+            </div>
 
             <div class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
                 <label class="flex flex-col gap-1.5">

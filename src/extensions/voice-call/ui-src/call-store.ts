@@ -85,6 +85,8 @@ export function getVoiceCallStore(ctx: ExtensionHostContext): VoiceCallStore {
         let elapsedTimer: ReturnType<typeof setInterval> | null = null;
         let callStartedAt = 0;
         let callToken = 0;
+        let lastDisplayMode: "capsule" | "fullscreen" = "capsule";
+        let userToggledDisplay = false;
 
         const tr = (zh: string, en: string) => pickLocaleText(ctx.locale, { zh, en });
 
@@ -229,8 +231,9 @@ export function getVoiceCallStore(ctx: ExtensionHostContext): VoiceCallStore {
                 activeAgentEmoji.value = rawAvatar;
             }
 
-            // 移动端默认进沉浸声波球，PC 端默认右侧贴边悬浮竖胶囊
-            fullscreen.value = ctx.env.get().isMobile;
+            // 先按上次记忆的默认形态（首次默认侧边胶囊）展示连接态，拿回票据后再按后端设置精确对齐
+            userToggledDisplay = false;
+            fullscreen.value = lastDisplayMode === "fullscreen";
             state.value = "connecting";
 
             // 同步解锁 Web Audio（必须在点击手势同步栈内执行）
@@ -279,13 +282,19 @@ export function getVoiceCallStore(ctx: ExtensionHostContext): VoiceCallStore {
                 // 并行申请麦克风权限与服务端一次性通话票据，缩短接通耗时
                 const [, ticketRes] = await Promise.all([
                     io.startCapture(),
-                    ctx.api.ext<{ ticket: string; wsPath: string }>("/ticket", {
+                    ctx.api.ext<{ ticket: string; wsPath: string; defaultDisplayMode?: "capsule" | "fullscreen" }>("/ticket", {
                         method: "POST",
                         body: { sessionId },
                         silent: true,
                     }),
                 ]);
                 if (token !== callToken) return;
+                if (ticketRes.defaultDisplayMode === "fullscreen" || ticketRes.defaultDisplayMode === "capsule") {
+                    lastDisplayMode = ticketRes.defaultDisplayMode;
+                    if (!userToggledDisplay) {
+                        fullscreen.value = ticketRes.defaultDisplayMode === "fullscreen";
+                    }
+                }
 
                 const wsUrl = buildWsUrl(ticketRes.wsPath, ticketRes.ticket);
                 const sock = new WebSocket(wsUrl);
@@ -354,7 +363,11 @@ export function getVoiceCallStore(ctx: ExtensionHostContext): VoiceCallStore {
             if (type === "transcript") {
                 const role = msg.role === "user" || msg.role === "assistant" ? msg.role : "";
                 const text = typeof msg.text === "string" ? msg.text : "";
-                if (!role || !text) return;
+                if (!role) return;
+                if (!text) {
+                    if (subtitle.value.role === role) subtitle.value = { role: "", text: "" };
+                    return;
+                }
                 if (role === "assistant" && subtitle.value.role === "assistant" && msg.final !== true) {
                     const combined = `${subtitle.value.text}${text}`;
                     // 保留最新 160 字供 2~3 行字幕流畅滚屏
@@ -427,6 +440,7 @@ export function getVoiceCallStore(ctx: ExtensionHostContext): VoiceCallStore {
 
         const setFullscreen = (full: boolean) => {
             if (state.value === "idle") return;
+            userToggledDisplay = true;
             fullscreen.value = full;
         };
 

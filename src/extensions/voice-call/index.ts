@@ -1,12 +1,23 @@
 /**
  * index.ts — voice-call 扩展入口：
- * - 动态语音口语化 prompt section（仅在当前正通话的会话注入，非通话 0 开销）
+ * - GenerationTask.beforeRequest 零污染运行时提示注入（仅当前正通话会话生效，不落盘、不破坏 Prompt Cache）
+ * - end_voice_call 工具（开启 AI 语义挂断时，允许模型在自然告别语播报完毕后优雅挂断）
  * - REST 路由：GET/PUT /settings、POST /test/asr/ticket、POST /test/tts、POST /ticket
  * - 扩展私有 WS：/ws/extensions/voice-call/call（实时通话）与 /test-asr（设置页实时识别测试）
  * - sessionObserver 实时捕获 Agent 流式输出并推送给可插拔 TTS 引擎
  */
 import { Hono } from "hono";
-import { defineExtension, section, type Extension } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
+import type { Message } from "@earendil-works/pi-ai";
+import {
+    defineExtension,
+    defineTool,
+    GenerationTask,
+    hook,
+    type Extension,
+    type HookApi,
+    type ToolExecutionApi,
+} from "@earendil-works/pi-durable";
 import {
     definePlugin,
     encodeSessionId,
@@ -15,9 +26,17 @@ import {
     type ExtensionActivation,
     type ExtensionContext,
 } from "@seedagent/sdk";
+import { Type } from "typebox";
 import { maskSecret, parseJsonBody, resolveMaskedSecret } from "../../shared/model-selection.js";
 import { VoiceCallManager } from "./call-session.js";
-import { clampInt, readConfig, type VoiceCallConfig } from "./config.js";
+import {
+    clampInt,
+    DEFAULT_VOICE_PROMPT,
+    isVoiceDisplayMode,
+    normalizeVoicePromptText,
+    readConfig,
+    type VoiceCallConfig,
+} from "./config.js";
 import {
     ASR_ENGINE_IDS,
     getAsrProvider,
@@ -30,37 +49,132 @@ import {
 } from "./providers/registry.js";
 import type { AsrEngineConfig, AsrEngineId, TtsEngineConfig, TtsEngineId } from "./providers/types.js";
 
-const VOICE_MODE_PROMPT = [
-    "## 实时语音通话模式",
-    "当前会话正在进行实时语音通话，你的文本回复会被实时合成为语音播报给用户：",
-    "- 请使用自然、简洁的口语风格，先给核心结论，再按需补充要点；",
-    "- 不要逐字念出代码、长路径、URL 或 Markdown 格式符号；需要展示的代码、命令、链接或表格仍照常写在回复中供用户看屏幕，口头只需简短概括即可。",
-].join("\n");
+const AI_TOOL_HANGUP_HINT =
+    "挂断能力：当用户明确表示要结束通话、挂断或告别离开时，先调用 end_voice_call 工具，再用简短自然的一句告别语回复；系统会在告别语播报完成后自动挂断。";
 
 let activeManager: VoiceCallManager | undefined;
 let activeCtx: ExtensionContext | undefined;
 
+async function resolveSessionId(
+    ctx: ExtensionContext,
+    api: HookApi | ToolExecutionApi,
+    context: Context,
+): Promise<string> {
+    const agentId = await ctx.sessions.readAgentId(api, context);
+    if (!agentId) return "";
+    const scopeId = await ctx.sessions.resolveSessionScopeId(api, api.conversationId, context);
+    return encodeSessionId(agentId, scopeId);
+}
+
+/** 组装单次 LLM 请求的临时语音提示文本（仅在通话期间生效，不写入持久化历史）。 */
+export function buildRuntimeVoiceInstruction(cfg: Pick<VoiceCallConfig, "voicePrompt" | "voicePromptText" | "aiToolHangup">): string {
+    const parts: string[] = [];
+    if (cfg.voicePrompt) {
+        const promptText = cfg.voicePromptText.trim();
+        if (promptText) parts.push(promptText);
+    }
+    if (cfg.aiToolHangup) {
+        parts.push(AI_TOOL_HANGUP_HINT);
+    }
+    return parts.join("\n\n");
+}
+
+/**
+ * 将运行时语音提示临时附加到最后一条 user 消息尾部（拷贝修改，不污染原数组与落库内容）。
+ * 附加在末尾 user 消息而非修改 system prompt，可保持前面所有历史消息与系统段的 Prompt Cache 完整命中。
+ */
+export function injectVoiceInstructionIntoMessages(messages: readonly Message[], instruction: string): Message[] | undefined {
+    const trimmed = instruction.trim();
+    if (!trimmed || messages.length === 0) return undefined;
+
+    let lastUserIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i]?.role === "user") {
+            lastUserIdx = i;
+            break;
+        }
+    }
+    if (lastUserIdx < 0) return undefined;
+
+    const target = messages[lastUserIdx];
+    if (!target || target.role !== "user") return undefined;
+
+    const block = `<voice_call_runtime_instructions>\n${trimmed}\n</voice_call_runtime_instructions>`;
+    const nextContent = typeof target.content === "string"
+        ? `${target.content}\n\n${block}`
+        : Array.isArray(target.content)
+            ? [...target.content, { type: "text" as const, text: `\n\n${block}` }]
+            : target.content;
+
+    const nextMessages = messages.slice();
+    nextMessages[lastUserIdx] = { ...target, content: nextContent };
+    return nextMessages;
+}
+
+const voiceCallPromptHook = hook(GenerationTask, {
+    beforeRequest(request: { messages: readonly Message[] }, api: HookApi, context: Context) {
+        // 同步快路径：无活跃通话时 0 异步开销、0 内存分配
+        if (!activeCtx || !activeManager || !activeManager.hasActiveCalls()) return undefined;
+        const ctx = activeCtx;
+        const manager = activeManager;
+        return (async () => {
+            try {
+                const sessionId = await resolveSessionId(ctx, api, context);
+                if (!sessionId || !manager.isSessionInCall(sessionId)) return undefined;
+                const instruction = buildRuntimeVoiceInstruction(readConfig(ctx));
+                if (!instruction) return undefined;
+                const nextMessages = injectVoiceInstructionIntoMessages(request.messages, instruction);
+                return nextMessages ? { messages: nextMessages } : undefined;
+            } catch (err) {
+                ctx.log.warn(
+                    `voice-call beforeRequest prompt injection failed: ${err instanceof Error ? err.message : String(err)}`,
+                );
+                return undefined;
+            }
+        })();
+    },
+});
+
+const endVoiceCallTool = defineTool({
+    name: "end_voice_call",
+    description:
+        "结束当前会话正在进行的实时语音通话。仅当当前处于语音通话中且用户明确表达要挂断、结束通话或告别离开时调用；调用后请用一句简短的告别语回复，系统会在播报完毕后自动挂断。",
+    parameters: Type.Object({
+        reason: Type.Optional(Type.String({ description: "简短说明挂断原因（可选）" })),
+    }),
+    async execute(_params, api, context) {
+        if (!activeCtx || !activeManager) {
+            return {
+                output: [{ type: "text" as const, text: "语音通话服务当前未就绪，无需挂断。" }],
+            };
+        }
+        const cfg = readConfig(activeCtx);
+        if (!cfg.aiToolHangup) {
+            return {
+                output: [{ type: "text" as const, text: "当前设置未启用 AI 语义挂断，请提醒用户手动挂断或使用语音挂断口令。" }],
+            };
+        }
+        const sessionId = await resolveSessionId(activeCtx, api, context);
+        if (!sessionId || !activeManager.requestHangupAfterPlayback(sessionId)) {
+            return {
+                output: [{ type: "text" as const, text: "当前会话未处于实时语音通话中，无需挂断。" }],
+            };
+        }
+        return {
+            output: [
+                {
+                    type: "text" as const,
+                    text: "已安排在本次回复语音播报结束后自动挂断通话。请用简短自然的一句告别语结束（不要再展开长内容）。",
+                },
+            ],
+        };
+    },
+});
+
 export const extension: Extension = defineExtension({
     name: "voice-call",
-    sections: [
-        section(
-            "voice-call-mode",
-            async (input, context) => {
-                if (!activeCtx || !activeManager) return undefined;
-                if (!readConfig(activeCtx).voicePrompt) return undefined;
-                const agentId = await activeCtx.sessions.readAgentId(input.read, context);
-                if (!agentId) return undefined;
-                const scopeId = await activeCtx.sessions.resolveSessionScopeId(
-                    input.read,
-                    input.conversationId,
-                    context,
-                );
-                const sessionId = encodeSessionId(agentId, scopeId);
-                return activeManager.isSessionInCall(sessionId) ? VOICE_MODE_PROMPT : undefined;
-            },
-            { tag: false },
-        ),
-    ],
+    tools: [endVoiceCallTool],
+    hooks: [voiceCallPromptHook],
 });
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -95,8 +209,13 @@ function serializeSettings(cfg: VoiceCallConfig) {
         ttsEngine: cfg.ttsEngine,
         asrConfigs,
         ttsConfigs,
+        defaultDisplayMode: cfg.defaultDisplayMode,
         autoInterrupt: cfg.autoInterrupt,
+        voiceCommandHangup: cfg.voiceCommandHangup,
+        aiToolHangup: cfg.aiToolHangup,
         voicePrompt: cfg.voicePrompt,
+        voicePromptText: cfg.voicePromptText,
+        defaultVoicePrompt: DEFAULT_VOICE_PROMPT,
         idleTimeoutSec: cfg.idleTimeoutSec,
         maxSpeakChars: cfg.maxSpeakChars,
         providers: {
@@ -155,6 +274,12 @@ export function createVoiceCallRoutes(ctx: ExtensionContext, manager: VoiceCallM
         if (body.ttsEngine !== undefined && !isTtsEngineId(body.ttsEngine)) {
             return fail(c, `不支持的 TTS 引擎：${String(body.ttsEngine)}`, 400);
         }
+        if (body.defaultDisplayMode !== undefined && !isVoiceDisplayMode(body.defaultDisplayMode)) {
+            return fail(c, `不支持的默认显示形态：${String(body.defaultDisplayMode)}`, 400);
+        }
+        if (body.voicePromptText !== undefined && typeof body.voicePromptText !== "string") {
+            return fail(c, "voicePromptText 必须为字符串", 400);
+        }
 
         const nextAsrEngine: AsrEngineId = isAsrEngineId(body.asrEngine) ? body.asrEngine : prev.asrEngine;
         const nextTtsEngine: TtsEngineId = isTtsEngineId(body.ttsEngine) ? body.ttsEngine : prev.ttsEngine;
@@ -212,8 +337,18 @@ export function createVoiceCallRoutes(ctx: ExtensionContext, manager: VoiceCallM
             ttsEngine: nextTtsEngine,
             asrConfigs: nextAsrConfigs,
             ttsConfigs: nextTtsConfigs,
+            defaultDisplayMode: isVoiceDisplayMode(body.defaultDisplayMode)
+                ? body.defaultDisplayMode
+                : prev.defaultDisplayMode,
             autoInterrupt: typeof body.autoInterrupt === "boolean" ? body.autoInterrupt : prev.autoInterrupt,
+            voiceCommandHangup: typeof body.voiceCommandHangup === "boolean"
+                ? body.voiceCommandHangup
+                : prev.voiceCommandHangup,
+            aiToolHangup: typeof body.aiToolHangup === "boolean" ? body.aiToolHangup : prev.aiToolHangup,
             voicePrompt: typeof body.voicePrompt === "boolean" ? body.voicePrompt : prev.voicePrompt,
+            voicePromptText: body.voicePromptText !== undefined
+                ? normalizeVoicePromptText(body.voicePromptText, "")
+                : prev.voicePromptText,
             idleTimeoutSec: body.idleTimeoutSec !== undefined
                 ? clampInt(body.idleTimeoutSec, prev.idleTimeoutSec, 0, 3600)
                 : prev.idleTimeoutSec,
@@ -298,7 +433,11 @@ export function createVoiceCallRoutes(ctx: ExtensionContext, manager: VoiceCallM
         if (!sessionId) return fail(c, "sessionId 必填", 400);
         const res = await manager.issueTicket(sessionId);
         if (!res.ok) return fail(c, res.error, res.status);
-        return reply(c, { ticket: res.ticket, wsPath: res.wsPath });
+        return reply(c, {
+            ticket: res.ticket,
+            wsPath: res.wsPath,
+            defaultDisplayMode: res.defaultDisplayMode,
+        });
     });
 
     return app;

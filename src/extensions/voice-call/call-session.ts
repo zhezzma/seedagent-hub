@@ -3,7 +3,7 @@
  *
  * 职责：
  * 1. 签发/核销 15 秒一次性 256-bit WS 票据（避免把宿主 BEARER_TOKEN 暴露给前端或 URL）
- * 2. 维护活跃通话注册表（同会话单活，方便动态语音 prompt section 判断与 session.purge 清理）
+ * 2. 维护活跃通话注册表（同会话单活，供 beforeRequest 钩子、挂断工具与 session.purge 清理查询）
  * 3. 单条客户端 WS ↔ 可插拔 ASR/TTS Provider ↔ SeedAgent 会话（sessionObserver / prompt / steer / abort）
  */
 import { randomBytes } from "node:crypto";
@@ -20,10 +20,12 @@ import {
     readConfig,
     validateActiveCallConfig,
     type VoiceCallConfig,
+    type VoiceDisplayMode,
 } from "./config.js";
 import { getAsrProvider, getTtsProvider } from "./providers/registry.js";
 import type { AsrEngineConfig, AsrEngineId, AsrSessionHandle, TtsSessionHandle } from "./providers/types.js";
 import { StreamSpeechSanitizer } from "./speech-sanitizer.js";
+import { isPureStopCommand, isVoiceHangupCommand } from "./voice-commands.js";
 
 export type CallState =
     | "connecting"
@@ -49,6 +51,8 @@ const TICKET_TTL_MS = 15_000;
 const CONNECT_TIMEOUT_MS = 15_000;
 const ASR_TEST_MAX_DURATION_MS = 30_000;
 const ASR_TEST_STOP_GRACE_MS = 2_000;
+const PURE_STOP_WINDOW_MS = 6_000;
+const HANGUP_AFTER_PLAYBACK_TIMEOUT_MS = 15_000;
 const MAX_TICKETS = 128;
 
 export class VoiceCallManager {
@@ -59,9 +63,21 @@ export class VoiceCallManager {
 
     constructor(private readonly ctx: ExtensionContext) {}
 
-    /** 判断某会话是否正处于语音通话中（供动态 voice-call-mode prompt section 查询）。 */
+    hasActiveCalls(): boolean {
+        return this.callsBySession.size > 0;
+    }
+
+    /** 判断某会话是否正处于语音通话中（供 beforeRequest 钩子与挂断工具查询）。 */
     isSessionInCall(sessionId: string): boolean {
         return this.callsBySession.has(sessionId);
+    }
+
+    /** 由 AI `end_voice_call` 工具触发：安排在本轮告别语音播报结束后自动挂断。 */
+    requestHangupAfterPlayback(sessionId: string): boolean {
+        const call = this.callsBySession.get(sessionId);
+        if (!call) return false;
+        call.scheduleHangupAfterPlayback();
+        return true;
     }
 
     /** 登记 sessionObserver 提供的实时会话句柄，返回退订函数。 */
@@ -79,7 +95,10 @@ export class VoiceCallManager {
     }
 
     /** 签发一次性 WS 连接票据（仅允许未禁用扩展的普通 Agent 会话）。 */
-    async issueTicket(sessionId: string): Promise<{ ok: true; ticket: string; wsPath: string } | { ok: false; error: string; status: number }> {
+    async issueTicket(sessionId: string): Promise<
+        { ok: true; ticket: string; wsPath: string; defaultDisplayMode: VoiceDisplayMode }
+        | { ok: false; error: string; status: number }
+    > {
         const cfg = readConfig(this.ctx);
         const cfgErr = validateActiveCallConfig(cfg);
         if (cfgErr) {
@@ -116,6 +135,7 @@ export class VoiceCallManager {
             ok: true,
             ticket,
             wsPath: `/ws/extensions/${encodeURIComponent(this.ctx.id)}/call`,
+            defaultDisplayMode: cfg.defaultDisplayMode,
         };
     }
 
@@ -302,6 +322,11 @@ class ActiveVoiceCall {
     private streamedPcmBytes = 0;
     private playbackGuardTimer: ReturnType<typeof setTimeout> | null = null;
     private lastPlayedMs = 0;
+    /** 记录最近一次 Barge-in 打断时间，用于静默吸收“闭嘴/停”等纯停播口令。 */
+    private recentlyInterruptedAt = 0;
+    /** AI 调用 `end_voice_call` 工具后置 true，待告别语播报结束自动挂断。 */
+    private hangupAfterPlayback = false;
+    private hangupFallbackTimer: ReturnType<typeof setTimeout> | null = null;
     private connectTimer: ReturnType<typeof setTimeout> | null = null;
     private idleTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -427,6 +452,8 @@ class ActiveVoiceCall {
             }
             this.activeRun = true;
             this.suppressCurrentRun = false;
+            this.recentlyInterruptedAt = 0;
+            this.cancelPendingHangup();
             this.pendingAbort = null;
             this.runningTools.clear();
             this.resetMessageAssembly();
@@ -552,6 +579,9 @@ class ActiveVoiceCall {
             }
             if (this.ttsGenerating) {
                 this.tts?.flush();
+                if (this.hangupAfterPlayback) {
+                    this.armHangupTtsGuardTimer();
+                }
             } else {
                 this.maybeReturnToListening();
             }
@@ -604,6 +634,7 @@ class ActiveVoiceCall {
             this.connectTimer = null;
         }
         this.clearPlaybackGuardTimer();
+        this.cancelPendingHangup();
         if (this.idleTimer) {
             clearTimeout(this.idleTimer);
             this.idleTimer = null;
@@ -650,8 +681,9 @@ class ActiveVoiceCall {
             },
             onSpeechEnd: () => {
                 // Deepgram 合成完成（通常远快于实际扬声器播完）：仅标记服务端合成结束，
-                // 等浏览器端音频队列真正播完（playback_ended）再切回 listening，并挂最大时长兜底防止后台挂起卡死
+                // 清除 TTS 合成挂起兜底并交棒给按 PCM 实际时长估算的 playbackGuardTimer
                 this.ttsGenerating = false;
+                this.clearHangupFallbackTimer();
                 this.schedulePlaybackGuardTimer();
                 this.maybeReturnToListening();
             },
@@ -713,8 +745,47 @@ class ActiveVoiceCall {
         }, guardMs);
     }
 
+    scheduleHangupAfterPlayback(): void {
+        if (this.closed) return;
+        this.hangupAfterPlayback = true;
+        // 若工具调用时已无进行中的 run/TTS/播放，立即收尾；否则等待 run_end 与播报完成自然收敛
+        if (!this.activeRun && this.ttsGenerating) {
+            this.armHangupTtsGuardTimer();
+        }
+        this.maybeReturnToListening();
+    }
+
+    /** 仅在 run_end 后 TTS 仍在合成时挂载兜底，避免上游 TTS 异常永不发 SpeechMetadata 导致无法挂断。 */
+    private armHangupTtsGuardTimer(): void {
+        this.clearHangupFallbackTimer();
+        this.hangupFallbackTimer = setTimeout(() => {
+            this.hangupFallbackTimer = null;
+            if (!this.closed && this.hangupAfterPlayback && !this.activeRun && this.ttsGenerating) {
+                this.sendJson({ type: "notice", message: "通话已结束" });
+                this.end("ai_tool_hangup");
+            }
+        }, HANGUP_AFTER_PLAYBACK_TIMEOUT_MS);
+    }
+
+    private clearHangupFallbackTimer(): void {
+        if (this.hangupFallbackTimer) {
+            clearTimeout(this.hangupFallbackTimer);
+            this.hangupFallbackTimer = null;
+        }
+    }
+
+    private cancelPendingHangup(): void {
+        this.hangupAfterPlayback = false;
+        this.clearHangupFallbackTimer();
+    }
+
     private maybeReturnToListening(): void {
         if (this.closed) return;
+        if (this.hangupAfterPlayback && !this.activeRun && !this.ttsGenerating && !this.clientPlaying) {
+            this.sendJson({ type: "notice", message: "通话已结束" });
+            this.end("ai_tool_hangup");
+            return;
+        }
         if (
             !this.activeRun
             && !this.ttsGenerating
@@ -771,6 +842,15 @@ class ActiveVoiceCall {
 
     private async performInterrupt(abortAgentRun: boolean, playedMs: number, keepUserSpeaking = false): Promise<void> {
         if (this.closed) return;
+        // 打断告别语时立即取消待挂断标记，避免用户反悔插话却在清空播放队列瞬间被误挂
+        if (this.hangupAfterPlayback) {
+            this.cancelPendingHangup();
+        }
+        const needAbort = abortAgentRun && this.activeRun && !this.suppressCurrentRun;
+        const hadActiveOutput = this.ttsGenerating || this.clientPlaying || needAbort;
+        if (hadActiveOutput) {
+            this.recentlyInterruptedAt = Date.now();
+        }
         this.sendJson({ type: "clear_audio" });
         this.clearClientPlaybackState();
         if (this.ttsGenerating) {
@@ -780,7 +860,7 @@ class ActiveVoiceCall {
         this.lastPlayedMs = 0;
         this.sanitizer.reset();
         this.resetMessageAssembly();
-        if (abortAgentRun && this.activeRun) {
+        if (needAbort) {
             // 立即封锁被中止 run 的迟到流式片段，并记录 pendingAbort 防止下一句话被 steer 进垂死 run
             this.suppressCurrentRun = true;
             const abortPromise: Promise<void> = Promise.resolve(this.ctx.sessions.abort(this.sessionId))
@@ -799,6 +879,53 @@ class ActiveVoiceCall {
     private async handleUserTurnEnd(transcript: string): Promise<void> {
         const text = transcript.trim();
         if (!text || this.closed) return;
+
+        // 1. 口令快捷挂断（0ms 响应、0 Token、不进入聊天上下文）
+        if (this.cfg.voiceCommandHangup && isVoiceHangupCommand(text)) {
+            this.sendJson({ type: "notice", message: "已通过语音口令挂断通话" });
+            this.end("voice_command_hangup");
+            return;
+        }
+
+        // 2. 纯停播口令静默吸收：
+        // - 工具运行中且当前无语音播报时，绝不吞掉“停止/暂停”，让其正常 steer 给 Agent；
+        // - 关闭 autoInterrupt 时，仅在手动打断后的短窗口内静默吸收，不主动打断 AI。
+        const inManualInterruptWindow = Date.now() - this.recentlyInterruptedAt <= PURE_STOP_WINDOW_MS;
+        const hasAudioOrTextOutput =
+            this.state === "speaking"
+            || this.ttsGenerating
+            || this.clientPlaying
+            || (this.activeRun && !this.suppressCurrentRun && this.runningTools.size === 0);
+        const toolOnlyWithoutAudio = this.runningTools.size > 0 && !this.ttsGenerating && !this.clientPlaying;
+        const canAbsorbPureStop =
+            !toolOnlyWithoutAudio
+            && (inManualInterruptWindow || (this.cfg.autoInterrupt && hasAudioOrTextOutput));
+        if (canAbsorbPureStop && isPureStopCommand(text)) {
+            if (this.hangupAfterPlayback) {
+                this.cancelPendingHangup();
+            }
+            const shouldInterrupt =
+                this.ttsGenerating
+                || this.clientPlaying
+                || (this.activeRun && !this.suppressCurrentRun && this.runningTools.size === 0);
+            if (shouldInterrupt) {
+                await this.performInterrupt(this.runningTools.size === 0, this.lastPlayedMs);
+            } else if (this.runningTools.size === 0) {
+                this.setState("listening");
+            }
+            // 清零窗口放在 performInterrupt 之后，防止二次写回导致窗口再延长 6 秒
+            this.recentlyInterruptedAt = 0;
+            // 清空用户临时字幕，避免“闭嘴”残留挂在屏幕上
+            this.sendJson({ type: "transcript", role: "user", text: "", final: true });
+            return;
+        }
+
+        // 用户继续提出新问题时，清除停播窗口与待挂断标记
+        this.recentlyInterruptedAt = 0;
+        if (this.hangupAfterPlayback) {
+            this.cancelPendingHangup();
+        }
+
         this.sendJson({ type: "transcript", role: "user", text, final: true });
 
         // 若打断刚触发 abort 仍在收尾，等 abort 落定后再提交新 prompt，避免被误 steer 进垂死 run 丢话

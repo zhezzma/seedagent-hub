@@ -19,24 +19,47 @@ import type {
     TtsEngineId,
 } from "./providers/types.js";
 
+export type VoiceDisplayMode = "capsule" | "fullscreen";
+
+export const DEFAULT_DISPLAY_MODE: VoiceDisplayMode = "capsule";
+export const DEFAULT_IDLE_TIMEOUT_SEC = 180;
+export const DEFAULT_MAX_SPEAK_CHARS = 800;
+export const MAX_VOICE_PROMPT_CHARS = 2000;
+
+export const DEFAULT_VOICE_PROMPT = [
+    "当前会话正在进行实时语音通话，你的文本回复会被实时合成为语音播报给用户：",
+    "- 请使用自然、简洁的口语风格，先给核心结论，再按需补充要点；",
+    "- 不要逐字念出代码、长路径、URL 或 Markdown 格式符号；需要展示的代码、命令、链接或表格仍照常写在回复中供用户看屏幕，口头只需简短概括即可。",
+].join("\n");
+
 export interface VoiceCallConfig {
     asrEngine: AsrEngineId;
     ttsEngine: TtsEngineId;
     asrConfigs: Record<AsrEngineId, AsrEngineConfig>;
     ttsConfigs: Record<TtsEngineId, TtsEngineConfig>;
+    defaultDisplayMode: VoiceDisplayMode;
     autoInterrupt: boolean;
+    voiceCommandHangup: boolean;
+    aiToolHangup: boolean;
     voicePrompt: boolean;
+    voicePromptText: string;
     idleTimeoutSec: number;
     maxSpeakChars: number;
 }
 
-export const DEFAULT_IDLE_TIMEOUT_SEC = 180;
-export const DEFAULT_MAX_SPEAK_CHARS = 800;
+export function isVoiceDisplayMode(value: unknown): value is VoiceDisplayMode {
+    return value === "capsule" || value === "fullscreen";
+}
 
 export function clampInt(value: unknown, fallback: number, min: number, max: number): number {
     const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
     if (!Number.isFinite(n)) return fallback;
     return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+export function normalizeVoicePromptText(value: unknown, fallback = DEFAULT_VOICE_PROMPT): string {
+    if (typeof value !== "string") return fallback;
+    return value.trim().slice(0, MAX_VOICE_PROMPT_CHARS);
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -68,8 +91,12 @@ export function readConfig(ctx: ExtensionContext): VoiceCallConfig {
         ttsEngine: isTtsEngineId(raw.ttsEngine) ? raw.ttsEngine : DEFAULT_TTS_ENGINE,
         asrConfigs,
         ttsConfigs,
+        defaultDisplayMode: isVoiceDisplayMode(raw.defaultDisplayMode) ? raw.defaultDisplayMode : DEFAULT_DISPLAY_MODE,
         autoInterrupt: typeof raw.autoInterrupt === "boolean" ? raw.autoInterrupt : true,
+        voiceCommandHangup: typeof raw.voiceCommandHangup === "boolean" ? raw.voiceCommandHangup : true,
+        aiToolHangup: typeof raw.aiToolHangup === "boolean" ? raw.aiToolHangup : true,
         voicePrompt: typeof raw.voicePrompt === "boolean" ? raw.voicePrompt : true,
+        voicePromptText: normalizeVoicePromptText(raw.voicePromptText, DEFAULT_VOICE_PROMPT),
         idleTimeoutSec: clampInt(raw.idleTimeoutSec, DEFAULT_IDLE_TIMEOUT_SEC, 0, 3600),
         maxSpeakChars: clampInt(raw.maxSpeakChars, DEFAULT_MAX_SPEAK_CHARS, 100, 4000),
     };

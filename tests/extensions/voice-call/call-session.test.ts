@@ -7,7 +7,12 @@ import type {
 } from "@seedagent/sdk";
 import { VoiceCallManager } from "@/extensions/voice-call/call-session.js";
 import { readConfig } from "@/extensions/voice-call/config.js";
-import { createVoiceCallRoutes } from "@/extensions/voice-call/index.js";
+import {
+    buildRuntimeVoiceInstruction,
+    createVoiceCallRoutes,
+    injectVoiceInstructionIntoMessages,
+} from "@/extensions/voice-call/index.js";
+import { isPureStopCommand, isVoiceHangupCommand } from "@/extensions/voice-call/voice-commands.js";
 import {
     buildDeepgramAsrUrl,
     buildDeepgramTtsUrl,
@@ -862,5 +867,281 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         await mgr.createWebSocketHandler("/test-asr", danglingTicket).onOpen?.(danglingClient.ws);
         mgr.disposeAll();
         expect(danglingClient.closed.length).toBe(1);
+    });
+
+    it("matches pure stop & hangup voice commands strictly without false positives", () => {
+        expect(isPureStopCommand("闭嘴！")).toBe(true);
+        expect(isPureStopCommand("停一下。")).toBe(true);
+        expect(isPureStopCommand("Stop!")).toBe(true);
+        expect(isPureStopCommand("停一下，帮我查一下日志")).toBe(false);
+        expect(isPureStopCommand("别说了，直接给代码")).toBe(false);
+
+        expect(isVoiceHangupCommand("挂断电话。")).toBe(true);
+        expect(isVoiceHangupCommand("结束通话")).toBe(true);
+        expect(isVoiceHangupCommand("hang up!")).toBe(true);
+        expect(isVoiceHangupCommand("hang-up")).toBe(true);
+        expect(isVoiceHangupCommand("先不要挂断电话")).toBe(false);
+    });
+
+    it("injects voice instructions transiently into last user message without mutating original messages", () => {
+        const instruction = buildRuntimeVoiceInstruction({
+            voicePrompt: true,
+            voicePromptText: "请用极简口语回答。",
+            aiToolHangup: true,
+        });
+        expect(instruction).toContain("请用极简口语回答。");
+        expect(instruction).toContain("end_voice_call");
+
+        const originalString = [
+            { role: "user", content: "第一句", timestamp: 1 },
+            { role: "assistant", content: [{ type: "text", text: "好的" }], timestamp: 2 },
+            { role: "user", content: "现在几点", timestamp: 3 },
+        ] as unknown as Parameters<typeof injectVoiceInstructionIntoMessages>[0];
+
+        const nextString = injectVoiceInstructionIntoMessages(originalString, instruction);
+        expect(nextString).toBeDefined();
+        expect(nextString).not.toBe(originalString);
+        expect((originalString[2] as { content: string }).content).toBe("现在几点");
+        expect((nextString![2] as { content: string }).content).toContain("<voice_call_runtime_instructions>");
+        expect((nextString![2] as { content: string }).content).toContain("请用极简口语回答。");
+
+        const originalBlocks = [
+            { role: "user", content: [{ type: "text", text: "帮我看下" }], timestamp: 4 },
+            { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }], timestamp: 5 },
+            { role: "toolResult", toolCallId: "c1", toolName: "bash", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 6 },
+        ] as unknown as Parameters<typeof injectVoiceInstructionIntoMessages>[0];
+        const nextBlocks = injectVoiceInstructionIntoMessages(originalBlocks, instruction);
+        expect(nextBlocks).toBeDefined();
+        expect((originalBlocks[0] as { content: unknown[] }).content.length).toBe(1);
+        expect((nextBlocks![0] as { content: unknown[] }).content.length).toBe(2);
+        expect(nextBlocks![2]).toBe(originalBlocks[2]);
+    });
+
+    it("silently absorbs pure stop commands during barge-in without invoking prompt, while forwarding real follow-ups", async () => {
+        const { ctx, outbound, promptSpy } = createVoiceTestCtx();
+        const mgr = new VoiceCallManager(ctx);
+        let emitAgentEvent: (ev: Record<string, unknown>) => void = () => {};
+        mgr.attachSessionObserver("coder", {
+            id: "coder-1",
+            observe: (fn: (ev: Record<string, unknown>) => void) => {
+                emitAgentEvent = fn;
+                return () => {};
+            },
+        } as unknown as SessionObserverHandle);
+
+        const ticketRes = await mgr.issueTicket("coder-1");
+        if (!ticketRes.ok) throw new Error("expected ticket");
+        const handler = mgr.createWebSocketHandler("/call", ticketRes.ticket);
+        const client = createFakeClientWs();
+        await handler.onOpen?.(client.ws);
+
+        const [sttWs, ttsWs] = outbound as [FakeOutboundWs, FakeOutboundWs];
+        sttWs.emitOpen();
+        sttWs.emitMessage(JSON.stringify({ type: "Connected" }));
+        ttsWs.emitOpen();
+        ttsWs.emitMessage(JSON.stringify({ type: "Connected" }));
+
+        // AI 正在朗读
+        emitAgentEvent({ type: "run_start" });
+        emitAgentEvent({
+            type: "message_end",
+            entry: { model: [{ role: "assistant", content: [{ type: "text", text: "下面为你详细展开说明。" }] }] },
+        });
+        emitAgentEvent({ type: "run_end" });
+        ttsWs.emitMessage(JSON.stringify({ type: "SpeechStarted" }));
+        ttsWs.emitMessage(new Uint8Array([1, 2, 3, 4]));
+
+        // 用户打断并说“闭嘴” → 静默吸收，绝不调用 prompt
+        sttWs.emitMessage(JSON.stringify({ type: "TurnInfo", event: "StartOfTurn", transcript: "闭嘴" }));
+        sttWs.emitMessage(JSON.stringify({ type: "TurnInfo", event: "EndOfTurn", transcript: "闭嘴！" }));
+        await new Promise((r) => setTimeout(r, 0));
+        expect(promptSpy).not.toHaveBeenCalled();
+
+        // 紧接着说真实指令 → 正常调用 prompt
+        sttWs.emitMessage(JSON.stringify({ type: "TurnInfo", event: "EndOfTurn", transcript: "停一下，帮我查日志" }));
+        await new Promise((r) => setTimeout(r, 0));
+        expect(promptSpy).toHaveBeenCalledWith("coder-1", "停一下，帮我查日志");
+        mgr.disposeAll();
+    });
+
+    it("supports direct voice-command hangup and AI tool hangup after farewell playback", async () => {
+        // 1) 口令快捷挂断（0 LLM 往返）
+        const t1 = createVoiceTestCtx({ voiceCommandHangup: true });
+        const mgr1 = new VoiceCallManager(t1.ctx);
+        const tk1 = await mgr1.issueTicket("coder-1");
+        if (!tk1.ok) throw new Error("expected ticket");
+        const h1 = mgr1.createWebSocketHandler("/call", tk1.ticket);
+        const c1 = createFakeClientWs();
+        await h1.onOpen?.(c1.ws);
+        const [stt1, tts1] = t1.outbound as [FakeOutboundWs, FakeOutboundWs];
+        stt1.emitOpen();
+        stt1.emitMessage(JSON.stringify({ type: "Connected" }));
+        tts1.emitOpen();
+        tts1.emitMessage(JSON.stringify({ type: "Connected" }));
+
+        stt1.emitMessage(JSON.stringify({ type: "TurnInfo", event: "EndOfTurn", transcript: "挂断电话。" }));
+        await new Promise((r) => setTimeout(r, 0));
+        expect(t1.promptSpy).not.toHaveBeenCalled();
+        expect(c1.closed.length).toBe(1);
+        expect(c1.closed[0]?.reason).toBe("voice_command_hangup");
+
+        // 2) 关闭口令挂断后，说“挂断电话”应正常发给 AI
+        const t2 = createVoiceTestCtx({ voiceCommandHangup: false });
+        const mgr2 = new VoiceCallManager(t2.ctx);
+        let emit2: (ev: Record<string, unknown>) => void = () => {};
+        mgr2.attachSessionObserver("coder", {
+            id: "coder-1",
+            observe: (fn: (ev: Record<string, unknown>) => void) => {
+                emit2 = fn;
+                return () => {};
+            },
+        } as unknown as SessionObserverHandle);
+        const tk2 = await mgr2.issueTicket("coder-1");
+        if (!tk2.ok) throw new Error("expected ticket");
+        const h2 = mgr2.createWebSocketHandler("/call", tk2.ticket);
+        const c2 = createFakeClientWs();
+        await h2.onOpen?.(c2.ws);
+        const [stt2, tts2] = t2.outbound as [FakeOutboundWs, FakeOutboundWs];
+        stt2.emitOpen();
+        stt2.emitMessage(JSON.stringify({ type: "Connected" }));
+        tts2.emitOpen();
+        tts2.emitMessage(JSON.stringify({ type: "Connected" }));
+
+        stt2.emitMessage(JSON.stringify({ type: "TurnInfo", event: "EndOfTurn", transcript: "挂断电话" }));
+        await new Promise((r) => setTimeout(r, 0));
+        expect(t2.promptSpy).toHaveBeenCalledWith("coder-1", "挂断电话");
+        expect(c2.closed.length).toBe(0);
+
+        // 3) AI 调用 end_voice_call 后：等告别语播放完毕再自动挂断
+        emit2({ type: "run_start" });
+        expect(mgr2.requestHangupAfterPlayback("coder-1")).toBe(true);
+        emit2({
+            type: "message_end",
+            entry: { model: [{ role: "assistant", content: [{ type: "text", text: "好的，随时叫我，再见。" }] }] },
+        });
+        emit2({ type: "run_end" });
+        tts2.emitMessage(JSON.stringify({ type: "SpeechStarted" }));
+        tts2.emitMessage(new Uint8Array([9, 9, 9, 9]));
+        tts2.emitMessage(JSON.stringify({ type: "SpeechMetadata" }));
+        // 浏览器还在播放告别语，尚未挂断
+        expect(c2.closed.length).toBe(0);
+
+        // 浏览器播完上报 playback_ended → 立刻优雅挂断
+        await h2.onMessage?.(JSON.stringify({ type: "playback_ended" }), c2.ws);
+        expect(c2.closed.length).toBe(1);
+        expect(c2.closed[0]?.reason).toBe("ai_tool_hangup");
+        mgr2.disposeAll();
+    });
+
+    it("persists defaultDisplayMode, hangup toggles, and custom voicePromptText in /settings and exposes defaultDisplayMode in /ticket", async () => {
+        const { ctx } = createVoiceTestCtx();
+        const mgr = new VoiceCallManager(ctx);
+        const app = createVoiceCallRoutes(ctx, mgr);
+
+        const putRes = await app.request("/settings", {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                defaultDisplayMode: "fullscreen",
+                voiceCommandHangup: false,
+                aiToolHangup: true,
+                voicePrompt: true,
+                voicePromptText: "请用一句话回复主人。",
+            }),
+        });
+        expect(putRes.status).toBe(200);
+        const saved = ((await putRes.json()) as {
+            payload: {
+                defaultDisplayMode: string;
+                voiceCommandHangup: boolean;
+                aiToolHangup: boolean;
+                voicePromptText: string;
+                defaultVoicePrompt: string;
+            };
+        }).payload;
+        expect(saved.defaultDisplayMode).toBe("fullscreen");
+        expect(saved.voiceCommandHangup).toBe(false);
+        expect(saved.aiToolHangup).toBe(true);
+        expect(saved.voicePromptText).toBe("请用一句话回复主人。");
+        expect(saved.defaultVoicePrompt.length).toBeGreaterThan(10);
+
+        const ticketRes = await app.request("/ticket", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ sessionId: "coder-1" }),
+        });
+        expect(ticketRes.status).toBe(200);
+        const ticketBody = ((await ticketRes.json()) as { payload: { defaultDisplayMode: string } }).payload;
+        expect(ticketBody.defaultDisplayMode).toBe("fullscreen");
+
+        const badMode = await app.request("/settings", {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ defaultDisplayMode: "popup" }),
+        });
+        expect(badMode.status).toBe(400);
+
+        const badPrompt = await app.request("/settings", {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ voicePromptText: 123 }),
+        });
+        expect(badPrompt.status).toBe(400);
+    });
+
+    it("cancels pending AI hangup when user interrupts farewell, deduplicates abort on pure stop, and forwards stop to steer during tool execution", async () => {
+        const { ctx, outbound, abortSpy, steerSpy } = createVoiceTestCtx();
+        const mgr = new VoiceCallManager(ctx);
+        let emitAgentEvent: (ev: Record<string, unknown>) => void = () => {};
+        mgr.attachSessionObserver("coder", {
+            id: "coder-1",
+            observe: (fn: (ev: Record<string, unknown>) => void) => {
+                emitAgentEvent = fn;
+                return () => {};
+            },
+        } as unknown as SessionObserverHandle);
+
+        const tk = await mgr.issueTicket("coder-1");
+        if (!tk.ok) throw new Error("expected ticket");
+        const h = mgr.createWebSocketHandler("/call", tk.ticket);
+        const c = createFakeClientWs();
+        await h.onOpen?.(c.ws);
+        const [stt, tts] = outbound as [FakeOutboundWs, FakeOutboundWs];
+        stt.emitOpen();
+        stt.emitMessage(JSON.stringify({ type: "Connected" }));
+        tts.emitOpen();
+        tts.emitMessage(JSON.stringify({ type: "Connected" }));
+
+        // 1) AI 安排播完告别语自动挂断，用户开口反悔插话 → 取消挂断，playback_ended 后仍保持通话
+        emitAgentEvent({ type: "run_start" });
+        expect(mgr.requestHangupAfterPlayback("coder-1")).toBe(true);
+        emitAgentEvent({
+            type: "message_end",
+            entry: { model: [{ role: "assistant", content: [{ type: "text", text: "好的再见。" }] }] },
+        });
+        emitAgentEvent({ type: "run_end" });
+        tts.emitMessage(JSON.stringify({ type: "SpeechStarted" }));
+        tts.emitMessage(new Uint8Array([1, 2, 3, 4]));
+        tts.emitMessage(JSON.stringify({ type: "SpeechMetadata" }));
+
+        stt.emitMessage(JSON.stringify({ type: "TurnInfo", event: "StartOfTurn", transcript: "等等" }));
+        await h.onMessage?.(JSON.stringify({ type: "playback_ended" }), c.ws);
+        expect(c.closed.length).toBe(0);
+
+        // 2) AI 文本生成中被“闭嘴”打断 → 只触发一次 abort，不重复 abort
+        emitAgentEvent({ type: "run_start" });
+        stt.emitMessage(JSON.stringify({ type: "TurnInfo", event: "StartOfTurn", transcript: "闭嘴" }));
+        stt.emitMessage(JSON.stringify({ type: "TurnInfo", event: "EndOfTurn", transcript: "闭嘴" }));
+        await new Promise((r) => setTimeout(r, 0));
+        expect(abortSpy).toHaveBeenCalledTimes(1);
+        emitAgentEvent({ type: "run_end" });
+
+        // 3) 工具运行中且无语音播报时，用户说“停止” → 正常 steer 给 Agent，不静默吞掉
+        emitAgentEvent({ type: "run_start" });
+        emitAgentEvent({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash" });
+        stt.emitMessage(JSON.stringify({ type: "TurnInfo", event: "EndOfTurn", transcript: "停止" }));
+        await new Promise((r) => setTimeout(r, 0));
+        expect(steerSpy).toHaveBeenCalledWith("coder-1", "停止");
+        mgr.disposeAll();
     });
 });
