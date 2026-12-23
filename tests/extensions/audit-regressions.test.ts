@@ -32,7 +32,6 @@ import {
 import replyPredictionView from "@/extensions/reply-prediction/ui-src/reply-prediction.js";
 import goalBarView from "@/extensions/goal/ui-src/goal-bar.js";
 import { goalBarStore } from "@/extensions/goal/ui-src/goal-store.js";
-import { applyTeamState, resetGroupStore, useGroupStore } from "@/extensions/team-chat/ui-src/group-store.js";
 
 function installMemoryLocalStorage() {
 	const map = new Map<string, string>();
@@ -225,53 +224,5 @@ describe("goal-bar unified ext.goal_state { cleared: true }", () => {
 		onGoalState?.({ cleared: true }, "s-goal");
 		expect(goalBarStore.state.value).toBeNull();
 		dispose?.();
-	});
-});
-
-describe("team-chat group-store turn-boundary progress cleanup", () => {
-	it("clears stale activeMemberNames and picks when headTaskId changes or busy flips false", () => {
-		const ctx = {
-			shared: {},
-			state: { get: () => ({ session: { ownerExtensionId: "team-chat" } }) },
-		} as any;
-		resetGroupStore(ctx);
-		const store = useGroupStore(ctx);
-		store.activeSessionKey.value = "g1";
-
-		applyTeamState(ctx, "g1", {
-			busy: true,
-			headTaskId: "101",
-			activeMemberKeys: ["m1"],
-			activeMemberNames: ["Alice"],
-			completedMemberKeys: ["m0"],
-			picks: ["m0", "m1"],
-			statusText: "Alice thinking",
-		});
-		expect(store.currentTurnState.value?.activeMemberNames).toEqual(["Alice"]);
-
-		// Same turn queue-only update (omits activeMemberNames) must preserve live fields
-		applyTeamState(ctx, "g1", {
-			busy: true,
-			headTaskId: "101",
-			queueLength: 2,
-		});
-		expect(store.currentTurnState.value?.activeMemberNames).toEqual(["Alice"]);
-		expect(store.currentTurnState.value?.activeMemberKeys).toEqual(["m1"]);
-		expect(store.currentTurnState.value?.completedMemberKeys).toEqual(["m0"]);
-		expect(store.currentTurnState.value?.picks).toEqual(["m0", "m1"]);
-		expect(store.currentTurnState.value?.statusText).toBe("Alice thinking");
-
-		applyTeamState(ctx, "g1", {
-			busy: true,
-			headTaskId: "102",
-			queueLength: 1,
-		});
-		expect(store.currentTurnState.value?.activeMemberNames).toBeUndefined();
-		expect(store.currentTurnState.value?.picks).toBeUndefined();
-		expect(store.currentTurnState.value?.statusText).toBeUndefined();
-
-		applyTeamState(ctx, "g1", { busy: false });
-		expect(store.currentTurnState.value?.busy).toBe(false);
-		expect(store.currentTurnState.value?.headTaskId).toBeUndefined();
 	});
 });

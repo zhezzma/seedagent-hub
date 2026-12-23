@@ -9,14 +9,11 @@ import {
 
 vi.mock("@/extensions/subagents/ui-src/BgAgentsBar.vue", () => ({ default: {} }));
 vi.mock("@/extensions/subagents/ui-src/TraceHeaderConfig.vue", () => ({ default: {} }));
-vi.mock("@/extensions/team-chat/ui-src/GroupTurnBar.vue", () => ({ default: {} }));
 vi.mock("@seedagent/sdk/ui", async (importOriginal) => importOriginal());
 
 import bgAgentsBarView from "@/extensions/subagents/ui-src/bg-agents-bar.js";
 import { currentAgents } from "@/extensions/subagents/ui-src/bg-store.js";
 import { openSubagentTraceDrawer } from "@/extensions/subagents/ui-src/trace-helpers.js";
-import groupSessionView from "@/extensions/team-chat/ui-src/group-session.js";
-import { useGroupStore } from "@/extensions/team-chat/ui-src/group-store.js";
 
 const repoRoot = resolve(import.meta.dirname, "..", "..");
 
@@ -115,12 +112,6 @@ describe("extension UI regression guards", () => {
 		expect(src).toContain("cannot be recovered");
 	});
 
-	it("group-session guards state.onChange with syncedKey to avoid retry storms on failed group detail", () => {
-		const src = readExtFile("team-chat/ui-src/group-session.ts");
-		expect(src).toContain("let syncedKey: string | undefined");
-		expect(src).toContain("syncedKey !== snap.sessionKey");
-	});
-
 	it("bg-agents-bar captures and invokes all 3 disposers, resets storage namespace and store on deactivate (A9)", () => {
 		const src = readExtFile("subagents/ui-src/bg-agents-bar.ts");
 		expect(src).toContain("setBgStorageNamespace(undefined)");
@@ -212,71 +203,13 @@ describe("extension UI regression guards", () => {
 		unsubscribe();
 	});
 
-	it("group-session captures and invokes all 4 disposers and resets store on deactivate (A8①)", () => {
-		const offSession = vi.fn();
-		const offState = vi.fn();
-		const offTeamState = vi.fn();
-		const offTrigger = vi.fn();
-		let onTeamState: ((payload: unknown, sessionId?: string) => void) | undefined;
-
-		const ctx = {
-			locale: "zh-CN",
-			session: { key: "g1", agentId: "team-chat-hub" },
-			shared: new Map<string, unknown>(),
-			api: { ext: vi.fn().mockResolvedValue(null) },
-			state: {
-				get: () => ({ sessionKey: "g1", session: { ownerExtensionId: "other" } }),
-				onChange: () => offState,
-			},
-			events: {
-				onSessionChange: () => offSession,
-				on: (name: string, fn: (payload: unknown, sessionId?: string) => void) => {
-					if (name === "ext.team_state") onTeamState = fn;
-					return offTeamState;
-				},
-			},
-			input: {
-				registerTriggerProvider: () => offTrigger,
-			},
-		} as any;
-
-		const dispose = groupSessionView.activate?.(ctx);
-		onTeamState?.({ busy: true, headTaskId: "t1" }, "g1");
-		const store = useGroupStore(ctx);
-		expect(store.activeSessionKey.value).toBe("g1");
-		expect(store.turnStateBySession.value["g1"]?.busy).toBe(true);
-
-		dispose?.();
-		expect(offSession).toHaveBeenCalledTimes(1);
-		expect(offState).toHaveBeenCalledTimes(1);
-		expect(offTeamState).toHaveBeenCalledTimes(1);
-		expect(offTrigger).toHaveBeenCalledTimes(1);
-		expect(store.activeSessionKey.value).toBeUndefined();
-		expect(store.turnStateBySession.value).toEqual({});
-	});
-
-	it("team-chat UI regression guards: Hub tools ext route, drawer Escape dialog guard & lead sync, no dead activeMember fields (A1, A8②③, M7②)", () => {
-		const hubSrc = readExtFile("team-chat/ui-src/GroupHubPage.vue");
-		expect(hubSrc).toContain('ctx.api.ext<{ disabledTools?: string[] }>("/hub/tools"');
-		expect(hubSrc).not.toContain('ctx.api.patch<{ disabledTools?: string[] }>');
-
-		const drawerSrc = readExtFile("team-chat/ui-src/GroupManageDrawer.vue");
-		expect(drawerSrc).toContain("if (ctx.ui.hasOpenDialog()) return;");
-		expect(drawerSrc).toContain("hydratedSettings.defaultResponderMemberKey === oldLeadKey");
-		// 7.4 TraceDrawer 状态枚举收敛：waiting/pending/sleeping → pending（非终态 idle），不透出裸 failed
-		expect(drawerSrc).toContain('if (st === "waiting" || st === "pending" || st === "sleeping") return "pending";');
-		expect(drawerSrc).not.toContain('if (st === "waiting" || st === "pending" || st === "sleeping") return "idle";');
-		expect(drawerSrc).not.toContain('outcome === "failed"');
-
+	it("AcpToolCard explicit boolean done guards (7.4)", () => {
 		const acpSrc = readExtFile("acp-agents/ui-src/AcpToolCard.vue");
 		// 7.4 AcpToolCard：fetchEntries 显式 boolean；subscribeDelta 在 ext.acp_trace 仅含元信息更新时不强制写 false 覆盖终态
 		expect(acpSrc).toContain("done: Boolean(res?.done),");
 		expect(acpSrc).toContain("done: typeof p?.done === \"boolean\" ? p.done : undefined,");
 		expect(acpSrc).not.toContain("done: res?.done === true ? true : undefined");
 		expect(acpSrc).not.toContain("done: p?.done === true ? true : undefined");
-
-		const storeSrc = readExtFile("team-chat/ui-src/group-store.ts");
-		expect(storeSrc).not.toMatch(/\bactiveMembers?\b/);
 	});
 
 	it("SubagentToolCard & AcpToolCard truncate long agent names on mobile without clipping elapsed/icon", () => {

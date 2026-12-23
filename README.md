@@ -48,9 +48,9 @@ seedagent-hub/
 | 分类 | 数量 | 扩展 ID |
 |---|---:|---|
 | `coding` | 6 | `action-fusion`, `codemode`, `mattpocock-skills`, `open-code-review`, `subagents`, `superpowers` |
-| `productivity` | 10 | `deliverables`, `diagram-design`, `goal`, `hallmark`, `question`, `questionnaire`, `reply-prediction`, `scheduler`, `spaces`, `tasklist` |
+| `productivity` | 11 | `deliverables`, `diagram-design`, `familiar`, `goal`, `hallmark`, `question`, `questionnaire`, `reply-prediction`, `scheduler`, `spaces`, `tasklist` |
 | `media` | 3 | `audio-gen`, `image-gen`, `video-gen` |
-| `channels` | 3 | `channel-wechat`, `team-chat`, `voice-call` |
+| `channels` | 2 | `channel-wechat`, `voice-call` |
 | `integrations` | 3 | `acp-agents`, `mcp-server`, `rea` |
 | `memory` | 2 | `context-compressor`, `memory` |
 | `security` | 3 | `permission-gate`, `secret-vault`, `shell-gate` |
@@ -126,7 +126,7 @@ npm run gen-index
 - `extensions`：有代码扩展编译后固定为 `["./index.cjs"]`（纯技能/提示词扩展可省略）。
 - `skills` / `prompts`：仅允许 `./` 扩展内路径或 `<vendor>/<id>/` 路径，严禁 `..` 越界。
 - `views`：声明前端视图，模式仅限 `bundle` / `declarative`（由 `parsePiViews` 统一严格校验）。扩展设置使用 `slot: "extension-settings"`（`mode: "bundle"`，每个扩展最多 1 个），可复用 `@seedagent/sdk/ui` 提供的 `ModelPicker`、`ThinkingLevelPicker` 以及 `src/shared/ui/` 共享设置组件；已彻底移除旧 A2UI `settings-form.ts` 体系。
-- `sessionOrigins`：静态会话溯源与能力开关声明（如 `scheduler`、`channel-wechat`、`team-chat`）。
+- `sessionOrigins`：静态会话溯源与能力开关声明（如 `scheduler`、`channel-wechat`、`familiar`）。
 - `publicPrefixes`：静态公网路由前缀声明（仅 `system` 与受信任 `official` 扩展可挂载 `mountPublicRoutes`）。
 
 ### 2. 唯一入口 `activate(ctx)` 与 7 大能力域

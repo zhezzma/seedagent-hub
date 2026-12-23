@@ -24,7 +24,6 @@ describe("ctx.ui 宿主能力契约（禁止扩展探测宿主 DOM）", () => {
     it.each([
         ["hooks", "ui-src/HooksPage.vue"],
         ["scheduler", "ui-src/CronPage.vue"],
-        ["team-chat", "ui-src/GroupCreatePage.vue"],
     ])("%s 路由页用 ctx.ui.hasHeaderSlot() 探测顶栏插槽", (ext, file) => {
         const code = stripComments(readExt(ext, file));
         expect(code).toContain("ctx.ui.hasHeaderSlot()");

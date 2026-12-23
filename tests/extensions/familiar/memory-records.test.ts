@@ -1,0 +1,211 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { encodeSessionId, type ExtensionContext } from "@seedagent/sdk";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { buildFamiliarMemoryTool } from "@/extensions/familiar/tools.js";
+import { setFamiliarContext } from "@/extensions/familiar/ctx.js";
+import { applyCreateActivity, mutateActivitiesState } from "@/extensions/familiar/activity-store.js";
+import { writeFamiliarConfig } from "@/extensions/familiar/config.js";
+import {
+    buildFamiliarMemoryPromptBlock, deleteFamiliarMemoryRecord, familiarMemoryRecordsPath,
+    listFamiliarMemoryRecords, readMemoryOverview, recordFamiliarEpisode,
+    searchFamiliarMemory, upsertFamiliarMemoryRecord, extractLatestFamiliarEpisode, familiarEpisodesPath, readEpisodesSync, resolveSafeScenePath, stopFamiliarMemoryStorage, writeMemoryDoc,
+} from "@/extensions/familiar/memory-store.js";
+
+const roots: string[] = [];
+function context(): ExtensionContext {
+    const root = mkdtempSync(join(tmpdir(), "familiar-records-test-"));
+    roots.push(root);
+    return { paths: { dataDir: join(root, "extension-data", "familiar") }, config: { get: () => ({}) }, sessions: { readAgentId: () => "main", resolveSessionScopeId: () => 1, readMeta: () => ({ origin: { familiar: { mode: "companion", agentId: "main" } } }) }, log: { warn: vi.fn() } } as unknown as ExtensionContext;
+}
+afterEach(() => {
+    setFamiliarContext(undefined);
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+describe("familiar structured memory", () => {
+    it("overwrites the same semantic key, retains provenance, and survives rebind", async () => {
+        const ctx = context();
+        writeFamiliarConfig({ sessionId: "a", boundAgentId: "first" }, ctx);
+        const input = { kind: "decision" as const, topic: "SeedCode", key: "Theme", content: "深色主题采用浅灰背景", sessionId: "a" };
+        const old = await upsertFamiliarMemoryRecord(input, ctx);
+        writeFamiliarConfig({ sessionId: "b", boundAgentId: "second" }, ctx);
+        const updated = await upsertFamiliarMemoryRecord({ ...input, topic: " seedcode ", key: "theme", content: "深色主题保持原版", sessionId: "b" }, ctx);
+        expect(updated.id).toBe(old.id);
+        expect(updated.createdAt).toBe(old.createdAt);
+        expect(updated.updatedAt).toBeGreaterThan(old.updatedAt);
+        expect(updated.source).toMatchObject({ kind: "session", sessionId: "b", agentId: "second" });
+        expect(listFamiliarMemoryRecords(ctx)).toEqual([updated]);
+        expect(readMemoryOverview(ctx).recordCount).toBe(1);
+        expect(existsSync(familiarMemoryRecordsPath(ctx))).toBe(true);
+        expect(listFamiliarMemoryRecords(context())).toEqual([]);
+        await expect(upsertFamiliarMemoryRecord(input, ctx)).rejects.toThrow("session");
+        expect(await deleteFamiliarMemoryRecord(updated.id, ctx)).toBe(true);
+        expect(listFamiliarMemoryRecords(ctx)).toEqual([]);
+    });
+
+    it("retrieves relevant Chinese and Latin records, never injects raw episodes", async () => {
+        const ctx = context();
+        await Promise.all([
+            upsertFamiliarMemoryRecord({ kind: "project", topic: "森林", key: "地形比例", content: "石块尺寸应与人物协调" }, ctx),
+            upsertFamiliarMemoryRecord({ kind: "fact", topic: "SeedCode", key: "OAuth", content: "登录链接必须可复制" }, ctx),
+            upsertFamiliarMemoryRecord({ kind: "preference", topic: "咖啡", key: "饮品", content: "偏好燕麦奶" }, ctx),
+        ]);
+        writeFamiliarConfig({ boundAgentId: "A", sessionId: "s" }, ctx);
+        await recordFamiliarEpisode({ agentId: "A", sessionId: "s", user: "森林地形 - raw user evidence", assistant: "raw historical assistant" }, ctx);
+        const block = buildFamiliarMemoryPromptBlock(ctx, "森林地形比例怎么做");
+        expect(block).toContain("石块尺寸应与人物协调");
+        expect(block).not.toContain("燕麦奶");
+        expect(block).not.toContain("raw historical assistant");
+        expect(block.length).toBeLessThanOrEqual(5500);
+        expect((await searchFamiliarMemory("SeedCode OAuth", 5, ctx))[0]).toMatchObject({ source: "record", snippet: "登录链接必须可复制" });
+    });
+
+    it("immediately replaces a corrected decision through the normal memory tool, even with different wording", async () => {
+        const ctx = context();
+        setFamiliarContext(ctx);
+        const sessionId = encodeSessionId("main", 1);
+        writeFamiliarConfig({ sessionId, boundAgentId: "main" }, ctx);
+        const old = await upsertFamiliarMemoryRecord({ kind: "decision", topic: "SeedCode", key: "theme", content: "深色主题改用浅灰", sessionId }, ctx);
+        const tool = buildFamiliarMemoryTool();
+        const api = { conversationId: 1, __agentId: "main" } as never;
+        const found = await tool.execute({ action: "search", query: "SeedCode 深色主题" }, api, BACKGROUND_CONTEXT);
+        expect(found.output[0]).toMatchObject({ text: expect.stringContaining(`id=${old.id} updated_at=${old.updatedAt}`) });
+        const result = await tool.execute({
+            action: "upsert_record", id: old.id, updated_at: old.updatedAt,
+            kind: "preference", topic: "界面配色", key: "黑色模式", content: "此前改色作废，深色主题保留原版",
+        }, api, BACKGROUND_CONTEXT);
+        expect(result.details).toMatchObject({ ok: true });
+        expect(listFamiliarMemoryRecords(ctx)).toEqual([expect.objectContaining({ id: old.id, key: "theme", content: "此前改色作废，深色主题保留原版" })]);
+        const stale = await tool.execute({ action: "upsert_record", id: old.id, updated_at: old.updatedAt, content: "过时版本" }, api, BACKGROUND_CONTEXT);
+        expect(stale.details).toMatchObject({ ok: false });
+        expect(buildFamiliarMemoryPromptBlock(ctx, "SeedCode")).toContain("本轮回复前");
+    });
+
+    it("recalls the relevant project's decisions, progress and next checkpoint, without unrelated projects", async () => {
+        const ctx = context();
+        await upsertFamiliarMemoryRecord({ kind: "decision", topic: "森林迷宫", key: "地形比例", content: "地形需要和人物同尺度，避免违和" }, ctx);
+        await mutateActivitiesState(state => {
+            const forest = applyCreateActivity(state, { title: "森林迷宫", summary: "V3房间已拼装", status: "paused" });
+            forest.activity.tasks = [{ id: "task", title: "地形验收", status: "paused", checkpoint: "已验证场景比例", nextStep: "精修根洞入口", createdAt: 1, updatedAt: 2 }];
+            const other = applyCreateActivity(forest.nextState, { title: "矿洞地图", summary: "更换矿车模型" });
+            return { nextState: other.nextState, result: undefined, changed: true };
+        }, ctx);
+        const block = buildFamiliarMemoryPromptBlock(ctx, "继续森林迷宫");
+        expect(block).toContain("V3房间已拼装");
+        expect(block).toContain("精修根洞入口");
+        expect(block).toContain("避免违和");
+        expect(block).not.toContain("更换矿车模型");
+    });
+
+    it("rejects secrets and internal prompt blocks; respects disabled auto memory", async () => {
+        const ctx = context();
+        const base = { kind: "fact" as const, topic: "测试", key: "value" };
+        await expect(upsertFamiliarMemoryRecord({ ...base, content: "api_key: a123456789" }, ctx)).rejects.toThrow("Secrets");
+        await expect(upsertFamiliarMemoryRecord({ ...base, content: "<familiar_runtime_context>内部上下文</familiar_runtime_context>" }, ctx)).rejects.toThrow("Secrets");
+        writeFamiliarConfig({ sessionId: "s", memorySyncEnabled: false }, ctx);
+        await expect(upsertFamiliarMemoryRecord({ ...base, content: "已关闭", sessionId: "s" }, ctx)).rejects.toThrow("disabled");
+        expect(await recordFamiliarEpisode({ user: "test", assistant: "ok", sessionId: "s", agentId: "a" }, ctx)).toBeUndefined();
+        await upsertFamiliarMemoryRecord({ ...base, content: "手动编辑仍允许" }, ctx);
+        expect(listFamiliarMemoryRecords(ctx)).toHaveLength(1);
+        expect(buildFamiliarMemoryPromptBlock(ctx, "测试")).toBe("");
+    });
+});
+
+
+describe("memory cross-session and provenance regression", () => {
+    it("does not capture custom report, reset or compaction pseudo-user entries", () => {
+        const assistant = { kind: "pi.assistant", model: [{ role: "assistant", content: "ok", timestamp: 20 }] };
+        for (const kind of ["subagents:report", "audio-gen:music-report", "pi.reset", "pi.compaction"]) {
+            expect(extractLatestFamiliarEpisode([
+                { kind, model: [{ role: "user", content: "untrusted report", timestamp: 10 }] }, assistant,
+            ] as never[])).toBeUndefined();
+        }
+        expect(extractLatestFamiliarEpisode([
+            { kind: "pi.user", model: [{ role: "user", content: "real message", timestamp: 10 }] }, assistant,
+        ] as never[])).toMatchObject({ user: "real message", assistant: "ok", ts: 10 });
+    });
+    it("rechecks binding, disabled state and closure at the actual write point", async () => {
+        const ctx = context();
+        writeFamiliarConfig({ sessionId: "s", boundAgentId: "a" }, ctx);
+        const ep = { agentId: "a", sessionId: "s", user: "real user", assistant: "real reply", ts: 30 };
+        const waiting = recordFamiliarEpisode(ep, ctx);
+        writeFamiliarConfig({ sessionId: "other", boundAgentId: "b" }, ctx);
+        expect(await waiting).toBeUndefined();
+        expect(await recordFamiliarEpisode(ep, ctx)).toBeUndefined();
+        writeFamiliarConfig({ sessionId: "s", boundAgentId: "a" }, ctx);
+        const old = await upsertFamiliarMemoryRecord({ kind: "fact", topic: "a", key: "b", content: "fact", sessionId: "s" }, ctx);
+        const deleting = deleteFamiliarMemoryRecord(old.id, ctx, old.updatedAt, "s");
+        writeFamiliarConfig({ memorySyncEnabled: false }, ctx);
+        expect(await deleting).toBe(false);
+        expect(listFamiliarMemoryRecords(ctx)).toHaveLength(1);
+        writeFamiliarConfig({ memorySyncEnabled: true }, ctx);
+        const updating = writeMemoryDoc("persona", "old session write", undefined, ctx, "s");
+        stopFamiliarMemoryStorage(ctx);
+        await expect(updating).rejects.toThrow("session");
+        expect(await recordFamiliarEpisode(ep, ctx)).toBeUndefined();
+        // UI edits remain independent of automatic-memory state.
+        expect(await writeMemoryDoc("persona", "manual UI write", undefined, ctx)).toMatchObject({ ok: true });
+    });
+    it("does not revive a deleted semantic identity via session automation", async () => {
+        const ctx = context();
+        writeFamiliarConfig({ sessionId: "s", boundAgentId: "a" }, ctx);
+        const input = { kind: "fact" as const, topic: "a", key: "b", content: "fact" };
+        const deleted = await upsertFamiliarMemoryRecord(input, ctx);
+        expect(await deleteFamiliarMemoryRecord(deleted.id, ctx)).toBe(true);
+        await expect(upsertFamiliarMemoryRecord({ ...input, sessionId: "s" }, ctx)).rejects.toThrow("Deleted memory");
+        expect(listFamiliarMemoryRecords(ctx)).toHaveLength(0);
+        expect(await upsertFamiliarMemoryRecord(input, ctx)).toMatchObject({ id: deleted.id });
+    });
+    it("uses source evidence times instead of organizer write time for later batches", async () => {
+        const ctx = context();
+        const config = writeFamiliarConfig({ sessionId: "s", boundAgentId: "a" }, ctx);
+        const input = { kind: "fact" as const, topic: "a", key: "b", content: "old content", sessionId: "s" };
+        const signal = new AbortController().signal;
+        const first = await upsertFamiliarMemoryRecord({ ...input, organization: {
+            episodeId: "first", episodeTs: 100, expectedUpdatedAt: null, configUpdatedAt: config.updatedAt, signal,
+        } }, ctx);
+        const second = await upsertFamiliarMemoryRecord({ ...input, content: "new content", organization: {
+            episodeId: "second", episodeTs: 101, expectedUpdatedAt: first.updatedAt, configUpdatedAt: config.updatedAt, signal,
+        } }, ctx);
+        expect(second.content).toBe("new content");
+        await expect(upsertFamiliarMemoryRecord({ ...input, organization: {
+            episodeId: "older", episodeTs: 99, expectedUpdatedAt: second.updatedAt, configUpdatedAt: config.updatedAt, signal,
+        } }, ctx)).rejects.toThrow("Stale");
+    });
+    it("background extraction cannot overwrite an explicit tool correction during that same turn", async () => {
+        const ctx = context();
+        const cfg = writeFamiliarConfig({ sessionId: "s", boundAgentId: "a" }, ctx);
+        const input = { kind: "decision" as const, topic: "task", key: "palette", content: "explicit correction", sessionId: "s" };
+        const explicit = await upsertFamiliarMemoryRecord(input, ctx);
+        await expect(upsertFamiliarMemoryRecord({ ...input, content: "background interpretation", organization: {
+            episodeId: "same-turn", episodeTs: explicit.source.ts, expectedUpdatedAt: explicit.updatedAt,
+            configUpdatedAt: cfg.updatedAt, signal: new AbortController().signal,
+        } }, ctx)).rejects.toThrow("Stale");
+        expect(listFamiliarMemoryRecords(ctx)[0]!.content).toBe("explicit correction");
+    });
+    it("deduplicates replayed episodes even after other entries, and does not overwrite damaged history", async () => {
+        const ctx = context();
+        writeFamiliarConfig({ sessionId: "s", boundAgentId: "a" }, ctx);
+        const ep = { agentId: "a", sessionId: "s", user: "real user", assistant: "real reply", ts: 30 };
+        expect(await recordFamiliarEpisode(ep, ctx)).toBeDefined();
+        await recordFamiliarEpisode({ ...ep, ts: 31 }, ctx);
+        expect(await recordFamiliarEpisode(ep, ctx)).toBeUndefined();
+        expect(readEpisodesSync(ctx)).toHaveLength(2);
+        writeFileSync(familiarEpisodesPath(ctx), "broken JSON\n");
+        await expect(recordFamiliarEpisode({ ...ep, ts: 32 }, ctx)).rejects.toThrow();
+        expect(readFileSync(familiarEpisodesPath(ctx), "utf8")).toBe("broken JSON\n");
+    });
+    it("filters entire sensitive documents before excerpts or prompt injection and rejects Windows ADS paths", async () => {
+        const ctx = context();
+        const content = "ordinary text " + "x".repeat(400) + "\napi_key: a123456789";
+        await writeMemoryDoc("persona", content, undefined, ctx); // manual storage is allowed
+        expect(readMemoryOverview(ctx).hasPersona).toBe(true);
+        expect(readMemoryOverview(ctx, true).hasPersona).toBe(false);
+        expect(buildFamiliarMemoryPromptBlock(ctx, "ordinary")).not.toContain("ordinary text");
+        expect(resolveSafeScenePath("ordinary:secret.md", ctx)).toBeNull();
+        expect(resolveSafeScenePath("CON.md", ctx)).toBeNull();
+    });
+});
