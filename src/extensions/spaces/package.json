@@ -1,0 +1,65 @@
+{
+  "name": "spaces",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "通用空间（小应用）扩展：支持 AI 按需创建与迭代可视化小应用，提供持久化集合/KV 存储、实时双向同步、侧栏直达分组与安全沙箱运行器。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "spaces",
+    "category": "productivity",
+    "name": "空间",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='3' width='8' height='8' rx='2' fill='currentColor' fill-opacity='0.14'/><rect x='13' y='3' width='8' height='8' rx='2'/><rect x='3' y='13' width='8' height='8' rx='2'/><rect x='13' y='13' width='8' height='8' rx='2' fill='currentColor' fill-opacity='0.14'/></svg>",
+    "extensions": ["./index.ts"],
+    "views": [
+      {
+        "id": "sidebar",
+        "slot": "sidebar-section",
+        "mode": "bundle",
+        "src": "./ui-src/sidebar.ts",
+        "entry": "./ui/sidebar.mjs",
+        "label": {
+          "zh-CN": "空间",
+          "en-US": "Spaces"
+        },
+        "order": 20
+      },
+      {
+        "id": "app",
+        "slot": "page",
+        "mode": "bundle",
+        "src": "./ui-src/app-page.ts",
+        "entry": "./ui/app-page.mjs",
+        "label": {
+          "zh-CN": "空间",
+          "en-US": "Space"
+        },
+        "order": 25
+      },
+      {
+        "id": "home",
+        "slot": "page",
+        "mode": "bundle",
+        "src": "./ui-src/home-page.ts",
+        "entry": "./ui/home-page.mjs",
+        "label": {
+          "zh-CN": "全部空间",
+          "en-US": "All Spaces"
+        },
+        "order": 26
+      },
+      {
+        "id": "tool-card",
+        "slot": "tool-card",
+        "mode": "bundle",
+        "src": "./ui-src/tool-card.ts",
+        "entry": "./ui/tool-card.mjs",
+        "match": {
+          "toolNames": ["space_app", "space_data"]
+        },
+        "order": 20
+      }
+    ]
+  }
+}

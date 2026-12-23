@@ -34,7 +34,7 @@ import { HUB_AGENT_ID } from "./group-space.js";
 import { resolveResponders, type RouterDoc } from "./router.js";
 import { isPassText } from "./provenance.js";
 import { notifyGroupStream } from "./stream-hub.js";
-import type { DefaultResponder, GroupExecutionMode, GroupMemberDoc, TeamMessageData, TeamQueueProjectionItem, TeamStateEventData } from "./types.js";
+import type { DefaultResponder, GroupExecutionMode, GroupMemberDoc, TeamMessageData, TeamQueueProjectionItem, TeamStateEventData, TurnInput } from "./types.js";
 
 // ─── 两仓契约（事件名必须 ext. 前缀，改名须与 seedcode 同步）──────────────────
 
@@ -156,23 +156,6 @@ function readMemberTimeoutMs(): number {
 }
 
 // ─── 任务 input / checkpoint ─────────────────────────────────────────────
-
-export interface TurnInput {
-    /** 壳会话 conversation id（number 形态 ConversationId）。 */
-    shellConversationId: number;
-    /** 本回合消息发起者显示名。 */
-    speakerName: string;
-    /** 原始消息文本（含 @；拼 prompt 时 provenance 包裹）。 */
-    message: string;
-    /** 本回合应答成员 key 列表（router 决出，保序）。 */
-    picks: string[];
-    /** @ 回环深度（0=人消息直发；1..MAX_RELAY_DEPTH=bot 接力）。 */
-    relayDepth: number;
-    /** waiting 链前驱任务 id（字符串化 TaskId；群串行的持久语义）。 */
-    prevTaskId?: string;
-    /** 本接力链此前已完成发言的成员 key 记录（允许同成员出现多次以计数）。 */
-    answered: string[];
-}
 
 interface MemberResult {
     key: string;

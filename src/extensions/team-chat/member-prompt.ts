@@ -7,8 +7,7 @@ import { getTeamChatContext, SEED_MESSAGE_KIND, type SeedAttributedMessageData }
 import { HUB_AGENT_ID } from "./group-space.js";
 import { readAgentBriefPrompt } from "./member-config.js";
 import { buildTranscriptWindow, fromNote } from "./provenance.js";
-import type { DefaultResponder, GroupMemberDoc } from "./types.js";
-import type { TurnInput } from "./turn-task.js";
+import type { DefaultResponder, GroupMemberDoc, TurnInput } from "./types.js";
 
 /** transcript 窗口长度（成员看到的最近群消息条数）。 */
 const TRANSCRIPT_WINDOW = 30;

@@ -43,6 +43,18 @@ interface CacheEntry {
 }
 const fileCache = new Map<string, CacheEntry>();
 
+// 写操作推进代次，装载方在下次读取或并发装载期间检测失效。
+let invalidationEpoch = 0;
+
+export function readInvalidationEpoch(): number {
+    return invalidationEpoch;
+}
+
+export function invalidateCredentialsCache(targetDir: string): void {
+    invalidationEpoch++;
+    clearLoaderFileCache(targetDir);
+}
+
 /**
  * 清除 loader 的 mtime 解析缓存（默认清全部，或仅清指定 credentialsDir 下的条目）。
  * 供凭据写接口（增删改）与测试调用，避免同 jiffy 内改写文件被旧 mtime 缓存吞掉。

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { createGoalSettingsRoutes } from "@/extensions/goal/settings-routes.js";
 import { createGoalControlRoutes } from "@/extensions/goal/server-routes.js";
+import { goalOff, goalResume, goalRestart, goalClear } from "@/extensions/goal/index.js";
 
 let currentConfig: any = null;
 const updateSpy = vi.fn();
@@ -48,7 +49,7 @@ app.route(
     }),
 );
 // Control routes mounted AFTER settings routes (matches index.ts)
-app.route("/", createGoalControlRoutes());
+app.route("/", createGoalControlRoutes({ goalOff, goalResume, goalRestart, goalClear }));
 
 function putJson(body: unknown) {
     return app.request("/settings", {

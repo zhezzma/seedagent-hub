@@ -9,7 +9,8 @@ vi.mock("@seedagent/ext-ui-sdk", () => ({
     },
 }));
 
-import notifyToggleView, { getNotifyStore } from "@/extensions/notify/ui-src/notify-toggle.js";
+import notifyToggleView from "@/extensions/notify/ui-src/notify-toggle.js";
+import { getNotifyStore } from "@/extensions/notify/ui-src/notify-store.js";
 
 describe("notify-toggle view", () => {
     it("preserves per-session enabled state when switching sessions", () => {

@@ -14,7 +14,7 @@ import {
 import { buildDeliveredImageReplyText, createMarkdownImageStreamFilter, extractGeneratedImageUrlsFromMessages, getCurrentTurnMessages, resolveSessionImageForDelivery } from './image-reply.js';
 import { createStreamBuffer } from './stream-buffer.js';
 import type { ChannelWechatStore } from './store.js';
-import type { ChannelWechatRuntime } from './runtime.js';
+import type { ChannelWechatLoginAccount } from './types.js';
 import { wechatOriginOf, type WechatOriginState } from './origin-doc.js';
 
 type UserCommandDispatch =
@@ -48,13 +48,26 @@ type MonitorLiveSession = {
     waitForQueuedSubmission(entryId: string): Promise<QueuedSubmissionOutcome>;
 };
 
+interface MonitorRuntime {
+    ensureWechatAgent(peerUserId: string): Promise<string>;
+    getBoundPeerUserIdForAccount(accountId: string): string | undefined;
+    getLoginAccount(accountId: string): ChannelWechatLoginAccount | undefined;
+    bindPeerLoginAccount(peerUserId: string, account: ChannelWechatLoginAccount): Promise<void>;
+    setPeerCurrentAgent(peerUserId: string, agentId: string): Promise<void>;
+    listLoginAccounts(): ChannelWechatLoginAccount[];
+    getSessionPausedRemainingMs(accountId: string): number;
+    getTransientGetUpdatesBuf(accountId: string): string | undefined;
+    markSessionPaused(accountId: string, reason: string): void;
+    saveGetUpdatesBuf(accountId: string, cursor: string): Promise<void>;
+}
+
 interface ChannelWechatMonitorDeps {
     /** 本 monitor 负责的账号；不传则轮询全部账号（避免多账号时 N 个实例互相重复轮询）。 */
     accountId?: string;
     /** 入站 peer 白名单回调；返回 undefined 表示未配置（保持自动绑定）。 */
     isPeerAllowed?: () => string[] | undefined;
     store: ChannelWechatStore;
-    runtime: ChannelWechatRuntime;
+    runtime: MonitorRuntime;
     sendText: (input: { loginAccountId: string; peerUserId: string; text: string; contextToken?: string }) => Promise<void>;
     sendTyping: (input: { loginAccountId: string; peerUserId: string; contextToken?: string; status?: 1 | 2 }) => Promise<void>;
     // Generic media naming is intentional for future expansion, but the current

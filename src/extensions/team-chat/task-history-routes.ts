@@ -11,7 +11,8 @@ import { encodeSessionId, fail, reply, type AgentTraceDrawerStatus } from "@seed
 import { getTeamChatContext } from "./ctx.js";
 import { TeamGroupDoc } from "./group-doc.js";
 import { HUB_AGENT_ID, invalidSessionId } from "./group-space.js";
-import { parsePositiveConvId, type TurnInput } from "./turn-task.js";
+import { parsePositiveConvId } from "./turn-task.js";
+import type { TurnInput } from "./types.js";
 
 const ABORT_ERROR_TEXT_RE = /(?:operation|request) (?:was )?aborted|\bAbortError\b|^aborted$/i;
 function normalizeAbortedAssistantMessage<T>(msg: T): T {

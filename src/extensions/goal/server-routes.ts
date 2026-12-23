@@ -2,7 +2,7 @@
  * goal 扩展的控制 HTTP 路由（扩展路由机制挂载）。
  *
  * 挂载点：/api/extensions/goal/:sessionId/stop | /resume | /restart | /clear
- * 注册入口见本目录 routes.ts。
+ * 注册入口见本目录 index.ts。
  *
  * 用途：客户端 GoalBar 工具条的停止/恢复/重新开始/清除按钮走此路由，绕过 /chat 命令路径的
  * busy 门禁（busy 时 /goal 全系一律 409）。停止端点 busy 期可用（停止
@@ -14,9 +14,12 @@
  */
 import { Hono, type Context } from "hono";
 import { fail, reply, type ExtensionSessionsDomain } from "@seedagent/sdk";
-import { goalOff, goalResume, goalRestart, goalClear } from "./index.js";
+import type { GoalControlResult } from "./types.js";
+
+type GoalControl = (sessionId: string) => Promise<GoalControlResult>;
 
 export function createGoalControlRoutes(
+    { goalOff, goalResume, goalRestart, goalClear }: Record<"goalOff" | "goalResume" | "goalRestart" | "goalClear", GoalControl>,
     sessions?: Pick<ExtensionSessionsDomain, "ensure">,
 ): Hono {
     const app = new Hono();

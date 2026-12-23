@@ -7,8 +7,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync 
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { writeFileAtomicSync } from "../../shared/atomic-write.js";
 import { isRecord } from "../../shared/record.js";
-import { invalidateCredentialsCache } from "./index.js";
-import type { Manifest, ManifestParam, ManifestSecret } from "./loader.js";
+import { invalidateCredentialsCache, type Manifest, type ManifestParam, type ManifestSecret } from "./loader.js";
 import { credentialsDir } from "./paths.js";
 
 export interface VaultSecretItem {
@@ -440,7 +439,7 @@ function persistServiceFiles(serviceDir: string, record: VaultServiceRecord): vo
     );
 
     // 方案 B：写后立即归零冷却时间戳与指纹缓存，确保保存即生效
-    invalidateCredentialsCache();
+    invalidateCredentialsCache(credentialsDir());
 }
 
 /** 检查 credentialsDir 下是否已有同名目录（含大小写不敏感碰撞，防 Windows/macOS 覆盖）。 */
@@ -522,6 +521,6 @@ export function deleteVaultService(rawDir: string): StoreResult<{ deleted: strin
 
     rmSync(verifiedDir, { recursive: true, force: true });
     // 方案 B：删后立即归零冷却时间戳与指纹缓存，已删密钥立即退出内存表
-    invalidateCredentialsCache();
+    invalidateCredentialsCache(credentialsDir());
     return { ok: true, value: { deleted: dir } };
 }

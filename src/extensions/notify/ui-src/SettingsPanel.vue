@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from "vue";
 import { ExclamationTriangleIcon } from "@heroicons/vue/24/outline";
 import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
 import ExtensionSettingsShell from "../../../shared/ui/ExtensionSettingsShell.vue";
-import { getNotifyStore } from "./notify-toggle";
+import { getNotifyStore } from "./notify-store";
 
 type AgentOverrideChoice = "default" | "enable" | "disable";
 

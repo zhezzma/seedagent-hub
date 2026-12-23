@@ -45,7 +45,7 @@ import {
     type ExtensionContext,
 } from "@seedagent/sdk";
 import { SecretVault } from "./vault.js";
-import { clearLoaderFileCache, loadCredentials } from "./loader.js";
+import { clearLoaderFileCache, loadCredentials, readInvalidationEpoch } from "./loader.js";
 import { configureCredentialsDir, credentialsDir } from "./paths.js";
 import { createSecretVaultRoutes } from "./server-routes.js";
 
@@ -84,14 +84,8 @@ const FINGERPRINT_SCAN_COOLDOWN_MS = 1000;
 /** 单次装载内应对并发写入失效的最大重扫轮数，防止极端高频写导致无限循环。 */
 const MAX_RELOAD_PASSES = 5;
 
-// 单调递增失效代次（单模块宇宙，写接口保存后立即推进）。
-let invalidationEpoch = 0;
 let seenInvalidationEpoch = 0;
 let activeWarn: (message: string) => void = (message) => console.warn(message);
-
-function readInvalidationEpoch(): number {
-    return invalidationEpoch;
-}
 
 function syncInvalidationEpoch(): void {
     const current = readInvalidationEpoch();
@@ -101,20 +95,6 @@ function syncInvalidationEpoch(): void {
         loadedFingerprint = undefined;
         clearLoaderFileCache(credentialsDir());
     }
-}
-
-/**
- * 方案 B（冷却 + 写路由立即失效）：凭据增删改保存后调用，归零冷却时间戳与指纹缓存
- * 并推进失效代次，确保下一次脱敏/占位符注入/提示词渲染立即装载最新凭据，
- * 避免 1 秒冷却窗口与同 jiffy mtime 缓存导致的旧表滞留。
- */
-export function invalidateCredentialsCache(): void {
-    const next = readInvalidationEpoch() + 1;
-    invalidationEpoch = next;
-    seenInvalidationEpoch = next;
-    lastFingerprintScanAt = 0;
-    loadedFingerprint = undefined;
-    clearLoaderFileCache(credentialsDir());
 }
 
 /** 测试缝：清除装载记忆与 vault 状态。 */

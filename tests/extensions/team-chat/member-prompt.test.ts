@@ -15,7 +15,7 @@ vi.mock("@/extensions/team-chat/group-space.js", () => ({ HUB_AGENT_ID: "team-ch
 
 import { buildMemberPrompt } from "@/extensions/team-chat/member-prompt.js";
 import type { GroupMemberDoc } from "@/extensions/team-chat/types.js";
-import type { TurnInput } from "@/extensions/team-chat/turn-task.js";
+import type { TurnInput } from "@/extensions/team-chat/types.js";
 
 const members: GroupMemberDoc[] = [
     { key: "in-bob", name: "Bob", source: { type: "inline", systemPrompt: "x" }, persistent: false },

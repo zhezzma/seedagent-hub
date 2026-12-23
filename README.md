@@ -48,7 +48,7 @@ seedagent-hub/
 | 分类 | 数量 | 扩展 ID |
 |---|---:|---|
 | `coding` | 6 | `action-fusion`, `codemode`, `mattpocock-skills`, `open-code-review`, `subagents`, `superpowers` |
-| `productivity` | 10 | `deliverables`, `diagram-design`, `goal`, `hallmark`, `kanban`, `question`, `questionnaire`, `reply-prediction`, `scheduler`, `tasklist` |
+| `productivity` | 10 | `deliverables`, `diagram-design`, `goal`, `hallmark`, `question`, `questionnaire`, `reply-prediction`, `scheduler`, `spaces`, `tasklist` |
 | `media` | 3 | `audio-gen`, `image-gen`, `video-gen` |
 | `channels` | 3 | `channel-wechat`, `team-chat`, `voice-call` |
 | `integrations` | 3 | `acp-agents`, `mcp-server`, `rea` |
@@ -79,7 +79,7 @@ npm test
 npm run build
 
 # 增量构建指定扩展（保留其余 official-manifest.json 条目）
-node scripts/build-official.mjs --only goal,kanban
+node scripts/build-official.mjs --only goal,spaces
 
 # 6. 生成 format: 1 多版本市场索引 dist/index.json
 npm run gen-index

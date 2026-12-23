@@ -21,6 +21,7 @@ import {
 import { parseGoalCommand, STATUS_REPORT_REQUIREMENT } from "./parser.js";
 import { configureGoalConfig, loadGoalDefaults } from "./config.js";
 import type {
+    GoalControlResult,
     GoalState,
     GoalStatePayload,
     GoalStoredConfig,
@@ -93,12 +94,6 @@ export type StopKind = "off" | "max" | "judge-stop" | "judge-error";
 
 /** 停止/恢复操作结果（命令路径 + 扩展路由共用）。ok=false 时 message 供 HTTP 400；
  *  state 为变更后的状态条载荷（stop/resume 路由回传给客户端，idle 无流时是唯一到达线）。 */
-export interface GoalControlResult {
-    ok: boolean;
-    message?: string;
-    state?: GoalStatePayload;
-}
-
 interface TurnDecision {
     stop: boolean;
     kind?: Extract<StopKind, "max">;
@@ -638,7 +633,7 @@ export const activate = definePlugin((ctx: ExtensionContext): ExtensionActivatio
             mountRoutes: (app, basePath) => {
                 // Mount /settings BEFORE /:sessionId/* control routes
                 app.route(basePath, createGoalSettingsRoutes({ config: ctx.config, models: ctx.models }));
-                app.route(basePath, createGoalControlRoutes(ctx.sessions));
+                app.route(basePath, createGoalControlRoutes({ goalOff, goalResume, goalRestart, goalClear }, ctx.sessions));
             },
             resolveScopeTargets: (c) => {
                 const subPath = c.req.path.startsWith(GOAL_BASE_PATH)

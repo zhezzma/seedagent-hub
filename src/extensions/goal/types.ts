@@ -79,3 +79,9 @@ export type ParseCommandResult =
     | { kind: "restart" }
     | { kind: "resume" }
     | ({ kind: "start" } & GoalStoredConfig);
+
+export interface GoalControlResult {
+    ok: boolean;
+    message?: string;
+    state?: GoalStatePayload;
+}

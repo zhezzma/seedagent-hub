@@ -2,7 +2,7 @@
 import { computed, ref } from "vue";
 import { BellIcon, BellSlashIcon } from "@heroicons/vue/24/outline";
 import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
-import { getNotifyStore } from "./notify-toggle";
+import { getNotifyStore } from "./notify-store";
 
 const props = defineProps<{
     sessionKey?: string;

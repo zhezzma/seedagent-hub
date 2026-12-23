@@ -32,7 +32,7 @@ let current: { session: unknown; doc: Record<string, unknown> } | undefined;
 
 import { Hono } from "hono";
 import type { ExtensionContext } from "@seedagent/sdk";
-import { activate } from "@/extensions/goal/index.js";
+import { activate, goalOff, goalResume, goalRestart, goalClear } from "@/extensions/goal/index.js";
 import { createGoalControlRoutes } from "@/extensions/goal/server-routes.js";
 import { GoalDoc } from "@/extensions/goal/goal-doc.js";
 import type { GoalStore } from "@/extensions/goal/types.js";
@@ -108,7 +108,7 @@ function seedActiveGoal(doc: GoalStore): void {
     doc.resume = { ...doc.lastConfig, enabled: true, turnCount: 1, startedAt: 1000 };
 }
 
-const app = new Hono().route("/", createGoalControlRoutes(mockSessions as never));
+const app = new Hono().route("/", createGoalControlRoutes({ goalOff, goalResume, goalRestart, goalClear }, mockSessions as never));
 
 beforeEach(() => {
     state.followUp.mockClear().mockImplementation(async () => {});

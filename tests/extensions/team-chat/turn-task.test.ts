@@ -90,7 +90,8 @@ vi.mock("@earendil-works/pi-durable", async (importOriginal) => {
 
 import { configure } from "@earendil-works/pi-durable";
 
-import { broadcastGroupState, GroupTurnTask, MAX_RELAY_DEPTH, parsePositiveConvId, type TurnInput } from "@/extensions/team-chat/turn-task.js";
+import { broadcastGroupState, GroupTurnTask, MAX_RELAY_DEPTH, parsePositiveConvId } from "@/extensions/team-chat/turn-task.js";
+import type { TurnInput } from "@/extensions/team-chat/types.js";
 import { memberConfigureChange } from "@/extensions/team-chat/member-config.js";
 import type { GroupMemberDoc } from "@/extensions/team-chat/types.js";
 
