@@ -56,7 +56,7 @@ function nowIso(): string {
 function nextUpdatedAt(prev: string): string {
     const previous = Date.parse(prev);
     const now = Date.now();
-    return new Date(Number.isFinite(previous) ? Math.max(now, previous + 1) : now).toISOString();
+    return new Date(Math.max(now, previous + 1)).toISOString();
 }
 
 function makeRecordId(): string {
@@ -279,7 +279,10 @@ export function createSpacesStore(opts: {
         if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
             throw new Error(`空间 "${id}" 的 manifest.json 格式损坏`);
         }
-        return { ...raw, revision: raw.revision ?? 1 } as SpaceManifest;
+        if (!Number.isSafeInteger(raw.revision) || raw.revision < 1 || typeof raw.updatedAt !== "string" || !Number.isFinite(Date.parse(raw.updatedAt))) {
+            throw new SpaceValidationError(`空间 "${id}" 的 manifest.json 缺少有效 revision 或 updatedAt`);
+        }
+        return raw as SpaceManifest;
     }
 
     function writeManifest(manifest: SpaceManifest): void {
@@ -446,11 +449,6 @@ export function createSpacesStore(opts: {
         if (input.expectedRevision !== undefined && input.expectedRevision !== manifest.revision) {
             throw new SpaceConflictError(
                 `空间 "${id}" 源码或元信息已更新（当前 revision ${manifest.revision}），请重新加载后再保存`,
-            );
-        }
-        if (input.expectedRevision === undefined && input.expectedUpdatedAt !== undefined && input.expectedUpdatedAt !== manifest.updatedAt) {
-            throw new SpaceConflictError(
-                `空间 "${id}" 已被其他操作更新（当前版本 ${manifest.updatedAt}），请重新加载后再保存`,
             );
         }
 

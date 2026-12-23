@@ -25,7 +25,7 @@ description: 创建、迭代与操作用户的持久化可视化空间（小应�
 
 - 先调用 `space_app({ action: "get", appId })` 读取当前 `html` 与 `manifest`；修改时传入 `expectedRevision: manifest.revision`，冲突后重新读取再修改。业务数据写入不改变源码版本。
 - 局部微调界面或逻辑优先使用 `space_app({ action: "patch", appId, edits: [{ oldText, newText }] })`，避免整份重写。
-- 禁止无故清空或破坏已有 `data/` 集合数据；如新增字段，在前端做好默认值兼容。
+- 禁止无故清空或破坏已有 `data/` 集合数据；如新增字段，明确更新 Schema 与必要的现有记录，不保留旧格式兼容分支。
 
 ### 大型页面分段写入（新建和迭代都适用）
 

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -91,21 +91,30 @@ describe("SpacesStore 核心存储、patch 与数据引擎", () => {
         store.updateApp("counter", { collections: null });
         expect(store.getApp("counter").manifest.collections).toBeUndefined();
 
-        // 乐观锁：expectedUpdatedAt 不匹配时拒绝覆盖并抛 409 冲突
-        const latestAt = store.getApp("counter").manifest.updatedAt;
+        // 乐观锁：expectedRevision 不匹配时拒绝覆盖并抛 409 冲突
+        const latestRevision = store.getApp("counter").manifest.revision;
         expect(() =>
             store.updateApp("counter", {
-                expectedUpdatedAt: "1999-01-01T00:00:00.000Z",
+                expectedRevision: latestRevision - 1,
                 html: "<p>stale overwrite</p>",
             }),
         ).toThrow(SpaceConflictError);
         expect(store.getApp("counter").html).not.toContain("stale overwrite");
 
         const okRes = store.updateApp("counter", {
-            expectedUpdatedAt: latestAt,
+            expectedRevision: latestRevision,
             html: "<p>fresh update</p>",
         });
         expect(okRes.detail.html).toBe("<p>fresh update</p>");
+    });
+
+    it("不接受缺失 revision 的 manifest", () => {
+        store.createApp({ id: "invalid-manifest", name: "Invalid", html: "<p>valid</p>" });
+        const file = join(dir, "invalid-manifest", "manifest.json");
+        const manifest = JSON.parse(readFileSync(file, "utf8"));
+        delete manifest.revision;
+        writeFileSync(file, JSON.stringify(manifest));
+        expect(() => store.getApp("invalid-manifest")).toThrow(SpaceValidationError);
     });
 
     it("同一毫秒内源码版本与更新时间单调推进；业务数据不影响源码 revision", () => {

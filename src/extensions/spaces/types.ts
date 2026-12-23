@@ -82,8 +82,6 @@ export interface CreateSpaceInput {
 export interface UpdateSpaceInput {
     /** 源码/元信息乐观锁：业务数据写入不改变 revision。 */
     expectedRevision?: number;
-    /** 兼容旧客户端的时间戳乐观锁。新调用优先用 expectedRevision。 */
-    expectedUpdatedAt?: string;
     name?: string;
     icon?: string | null;
     description?: string | null;

@@ -67,7 +67,7 @@ describe("spaces HTTP API 路由与实时事件广播", () => {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-                expectedUpdatedAt: created.manifest.updatedAt,
+                expectedRevision: created.manifest.revision,
                 html: "<p>stale</p>",
             }),
         });
