@@ -1,14 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import {
-    ArrowsPointingOutIcon,
-    CheckCircleIcon,
-    ChevronDownIcon,
-    ChevronRightIcon,
-    ExclamationCircleIcon,
-    Squares2X2Icon,
-} from "@heroicons/vue/24/outline";
-import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
+import { computed } from "vue";
+import { ArrowsPointingOutIcon } from "@heroicons/vue/24/outline";
+import { pickLocaleText, ToolCard, useHostContext } from "@seedagent/sdk/ui";
 import { navigateToSpace } from "./spaces-shared";
 
 const props = defineProps<{
@@ -22,7 +15,6 @@ const props = defineProps<{
 
 const ctx = useHostContext();
 const t = (zh: string, en: string) => pickLocaleText(ctx.locale, { zh, en });
-const expanded = ref(false);
 
 const action = computed(() => String(props.details?.action ?? props.args?.action ?? ""));
 const appId = computed(() => {
@@ -33,7 +25,7 @@ const appName = computed(() => String(props.details?.appName ?? props.args?.name
 const collection = computed(() => String(props.details?.collection ?? props.args?.collection ?? ""));
 
 const canOpenSpace = computed(
-    () => Boolean(appId.value) && action.value !== "delete" && props.state !== "error",
+    () => Boolean(appId.value) && !(props.toolName === "space_app" && action.value === "delete") && props.state !== "error",
 );
 
 const summaryText = computed(() => {
@@ -72,57 +64,28 @@ const summaryText = computed(() => {
     }
 });
 
-function formatJson(val: unknown): string {
-    if (typeof val === "string") return val;
-    try {
-        return JSON.stringify(val, null, 2);
-    } catch {
-        return String(val);
-    }
-}
 </script>
 
 <template>
-    <div class="rounded-xl border border-base-300 bg-base-200/50 text-xs overflow-hidden my-1">
-        <div class="flex items-center gap-2 px-3 py-2">
+    <ToolCard
+        :tool-name="toolName"
+        :args="args ?? {}"
+        :result="result"
+        :state="state"
+        :error-message="errorMessage"
+        :title="summaryText"
+    >
+        <template v-if="canOpenSpace" #actions>
             <button
                 type="button"
-                class="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer"
-                @click="expanded = !expanded"
+                class="btn btn-ghost btn-xs gap-1"
+                :title="t('全屏打开空间', 'Open Full Page')"
+                :aria-label="t('全屏打开空间', 'Open Full Page')"
+                @click="navigateToSpace(ctx, appId)"
             >
-                <span v-if="state === 'calling'" class="loading loading-spinner loading-xs text-primary shrink-0"></span>
-                <ExclamationCircleIcon v-else-if="state === 'error'" class="w-4 h-4 text-error shrink-0" />
-                <CheckCircleIcon v-else class="w-4 h-4 text-success shrink-0" />
-
-                <Squares2X2Icon class="w-3.5 h-3.5 text-base-content/55 shrink-0" />
-                <span class="font-medium text-base-content truncate">{{ summaryText }}</span>
-                <ChevronDownIcon v-if="expanded" class="w-3.5 h-3.5 text-base-content/45 shrink-0" />
-                <ChevronRightIcon v-else class="w-3.5 h-3.5 text-base-content/45 shrink-0" />
+                <ArrowsPointingOutIcon class="w-3.5 h-3.5" />
+                <span class="hidden sm:inline">{{ t("打开", "Open") }}</span>
             </button>
-
-            <div v-if="canOpenSpace" class="flex items-center gap-1 shrink-0">
-                <button
-                    type="button"
-                    class="btn btn-xs btn-primary rounded-lg gap-1"
-                    :title="t('全屏打开空间', 'Open Full Page')"
-                    @click.stop="navigateToSpace(ctx, appId)"
-                >
-                    <ArrowsPointingOutIcon class="w-3.5 h-3.5" />
-                    <span class="hidden sm:inline">{{ t("打开", "Open") }}</span>
-                </button>
-            </div>
-        </div>
-
-        <div v-if="expanded" class="border-t border-base-300 bg-base-100/70 p-2.5 space-y-2 font-mono text-[11px]">
-            <div v-if="errorMessage" class="text-error whitespace-pre-wrap break-all">{{ errorMessage }}</div>
-            <div v-if="args">
-                <div class="text-base-content/50 mb-0.5">args</div>
-                <pre class="overflow-x-auto max-h-40 whitespace-pre-wrap break-all">{{ formatJson(args) }}</pre>
-            </div>
-            <div v-if="result !== undefined">
-                <div class="text-base-content/50 mb-0.5">result</div>
-                <pre class="overflow-x-auto max-h-48 whitespace-pre-wrap break-all">{{ formatJson(result) }}</pre>
-            </div>
-        </div>
-    </div>
+        </template>
+    </ToolCard>
 </template>

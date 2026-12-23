@@ -137,6 +137,11 @@ describe("spaces UI 纯逻辑与沙箱安全契约", () => {
 
         const toolCardSrc = readFileSync(resolve(UI_DIR, "SpaceToolCard.vue"), "utf-8");
         expect(toolCardSrc).not.toContain("openSpacePreview");
+        expect(toolCardSrc).toContain("<ToolCard");
+        expect(toolCardSrc).toContain(':title="summaryText"');
+        expect(toolCardSrc).toContain('#actions');
+        expect(toolCardSrc).not.toContain("function formatJson");
+        expect(toolCardSrc).not.toContain("my-1");
 
         const appPageSrc = readFileSync(resolve(UI_DIR, "SpaceAppPage.vue"), "utf-8");
         expect(appPageSrc).toContain('props.setTitle?.(appId.value || t("空间", "Space"))');
