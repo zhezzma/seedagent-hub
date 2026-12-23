@@ -189,6 +189,15 @@ export function createSubagentTool(): ToolRegistration<typeof SubagentParams> {
         name: "subagent",
         description: buildSubagentDescription(),
         parameters: SubagentParams,
+        // 1.11.0 subject 声明：codemode 嵌套调用 details.calls 显示作用对象（动作 + 目标子代理标识）。
+        // AgentTarget 对象只取 name：临时子代理的 systemPrompt 可能超 1024 字符上限，
+        // 整体透传会被 subject_dropped 丢弃
+        subject: (args: { action?: string; agent?: string | { name?: unknown } }) => ({
+            action: args.action ?? "spawn",
+            ...(args.agent !== undefined
+                ? { agent: typeof args.agent === "string" ? args.agent : String(args.agent.name ?? "") }
+                : {}),
+        }),
         // Safe to rerun after a crash: a rerun finds the child it already created
         // (scanConversations by ownerTaskId + profile.slot) and the submission it
         // already made (requestId derived from the tool task id). example 22 对位。

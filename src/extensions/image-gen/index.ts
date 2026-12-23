@@ -479,6 +479,8 @@ export function createViewImageTool(): ToolRegistration<typeof viewImageToolDefi
         name: "view_image",
         description: viewImageToolDefinition.description,
         parameters: viewImageToolDefinition.parameters,
+        // 1.11.0 subject 声明：codemode 嵌套调用 details.calls 显示作用对象（图片地址）
+        subject: (args: { url: string }) => ({ url: args.url }),
         async execute(params: { url: string; prompt?: string }, api: ToolExecutionApi, context: Context) {
             // 主模型不支持图片输入时，view-image 内部直接请求识图模型（见 view-image.ts）
             const ctx = getImageGenContext();

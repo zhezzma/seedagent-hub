@@ -28,6 +28,11 @@ export function createScheduleTaskTool(): ToolRegistration {
             sessionId: Type.Optional(Type.String({ description: "可选。若提供，则复用该已有会话执行任务；适用于“在当前 session 添加定时任务”。" })),
             newBranchEachRun: Type.Optional(Type.Boolean({ description: "可选。复用会话时每次执行前是否清空上下文（同会话 id，从新分支开始）。默认 true；仅复用会话时生效。" })),
         }),
+        // 1.11.0 subject 声明：codemode 嵌套调用 details.calls 显示作用对象（任务名 + 调度类型）
+        subject: (args: { name: string; scheduleKind: string }) => ({
+            name: args.name,
+            scheduleKind: args.scheduleKind,
+        }),
         async execute(args: any, api: ToolExecutionApi, context: Context) {
             // 惰性 import（Task 9）：scheduler 模块顶层实例化 TaskScheduler（读磁盘配置）
             // 且引 agent-host；registry-assembly 装配链静态引入会在 import 期成环 +

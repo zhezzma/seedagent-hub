@@ -264,6 +264,12 @@ export function createKanbanTool(getStore: () => KanbanStore = getDefaultKanbanS
         description:
             "读写用户的持久化可视化任务看板（侧边栏「看板」页面）。适用于管理用户的项目任务、迭代待办、工作流列与卡片（不要与会话内自我步骤追踪工具 tasklist 混淆）。支持列出/查看/新建看板、查看单卡完整描述与子清单（get_card）、添加列，以及创建/编辑/移动/删除卡片和切换子清单。",
         parameters: KanbanToolParams,
+        // 1.11.0 subject 声明：codemode 嵌套调用 details.calls 显示作用对象（动作 + 卡片/看板 ID）
+        subject: (args: { action: string; cardId?: string; boardId?: string }) => ({
+            action: args.action,
+            ...(args.cardId !== undefined ? { cardId: args.cardId } : {}),
+            ...(args.boardId !== undefined ? { boardId: args.boardId } : {}),
+        }),
         async execute(args: any) {
             try {
                 const store = getStore();

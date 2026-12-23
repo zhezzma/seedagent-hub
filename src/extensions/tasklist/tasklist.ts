@@ -107,6 +107,12 @@ export function buildTasklistToolRegistration(ctx: ExtensionContext): ToolRegist
 			...TASKLIST_GUIDELINES.map((g, i) => `${i + 1}. ${g}`),
 		].join("\n"),
 		parameters: TasklistParamsSchema,
+		// 1.11.0 subject 声明：codemode 嵌套调用 details.calls 显示作用对象（动作 + 步骤 id/标题）
+		subject: (args: { action: string; id?: number; subject?: string }) => ({
+			action: args.action,
+			...(args.id !== undefined ? { id: args.id } : {}),
+			...(args.subject !== undefined ? { subject: args.subject } : {}),
+		}),
 
 		async execute(args, api, context) {
 			const params = args as { action: TaskAction };
