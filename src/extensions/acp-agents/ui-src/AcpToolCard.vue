@@ -4,12 +4,11 @@ import {
     WrenchScrewdriverIcon,
     CheckCircleIcon,
     ExclamationCircleIcon,
-    ChevronDownIcon,
-    ChevronRightIcon,
     EyeIcon,
 } from "@heroicons/vue/24/outline";
 import {
     defineVueExtensionView,
+    ToolCard,
     extractAgentTraceResults,
     extractTraceTarget,
     extractTraceTask,
@@ -37,7 +36,7 @@ const traceHeaderModule = defineVueExtensionView<{ tab: TraceDrawerTab }>(AcpTra
 
 const props = defineProps<{
     toolName: string;
-    args?: Record<string, any>;
+    args?: Record<string, unknown> | string | null;
     result?: any;
     state?: "calling" | "success" | "error";
     errorMessage?: string;
@@ -48,7 +47,6 @@ const ctx = useHostContext();
 const tr = (zh: string, en: string) => pickLocaleText(ctx.locale, { zh, en });
 const getStatusLabel = (status?: string) => getTraceStatusLabel(status, ctx.locale);
 
-const isOpen = ref(false);
 const nowTick = ref(Date.now());
 let timer: ReturnType<typeof setInterval> | null = null;
 
@@ -73,14 +71,6 @@ const hasAnyTrace = computed(() => sortedRows.value.some((r) => Boolean(r.subage
 const isRunning = computed(() =>
     props.state === "calling" || sortedRows.value.some((r) => isActiveRowStatus(r.status)),
 );
-const hasDetailsBody = computed(() =>
-    Boolean(props.errorMessage)
-    || Boolean(props.args && Object.keys(props.args).length > 0)
-    || props.result !== undefined,
-);
-const canExpandBody = computed(() => !hasAnyTrace.value && hasDetailsBody.value);
-const headerClickable = computed(() => hasAnyTrace.value || canExpandBody.value);
-
 watch(isRunning, (active) => {
     if (timer) {
         clearInterval(timer);
@@ -210,41 +200,15 @@ function openRowTrace(row?: AgentRowLike) {
     });
 }
 
-function onHeaderClick() {
-    if (hasAnyTrace.value) {
-        openRowTrace();
-        return;
-    }
-    if (canExpandBody.value) {
-        isOpen.value = !isOpen.value;
-    }
-}
-
-function formatJson(val: unknown): string {
-    try {
-        return typeof val === "string" ? val : JSON.stringify(val, null, 2);
-    } catch {
-        return String(val);
-    }
-}
-
-function formatFallbackResult(val: unknown): string {
-    if (Array.isArray(val)) {
-        const texts = val
-            .filter((b): b is { type?: string; text?: string } => Boolean(b && typeof b === "object"))
-            .filter((b) => b.type === "text" && typeof b.text === "string")
-            .map((b) => b.text as string);
-        if (texts.length > 0) return texts.join("\n");
-    }
-    return formatJson(val);
-}
 </script>
 
 <template>
-    <div class="card bg-base-200 overflow-hidden my-1">
-        <div class="flex items-center gap-2 px-3 py-2 select-none text-sm"
-            :class="{ 'cursor-pointer': headerClickable }"
-            @click="onHeaderClick">
+    <div :class="{ 'card bg-base-200 overflow-hidden': hasAnyTrace || sortedRows.length > 0 }">
+        <ToolCard v-if="!hasAnyTrace"
+            :tool-name="toolName" :title="headerText" :args="args" :result="result"
+            :state="cardAborted ? 'aborted' : state" :error-message="errorMessage" />
+        <div v-else class="flex items-center gap-2 px-3 py-2 select-none text-sm cursor-pointer"
+            @click="openRowTrace()">
             <div class="flex-none">
                 <span v-if="state === 'calling'" class="loading loading-spinner loading-xs text-primary"></span>
                 <ExclamationCircleIcon v-else-if="state === 'error'" class="w-5 h-5" :class="cardAborted ? 'text-warning' : 'text-error'" />
@@ -254,15 +218,11 @@ function formatFallbackResult(val: unknown): string {
             <div class="flex-1 min-w-0 break-words font-medium text-base-content/80">
                 {{ headerText }}
             </div>
-            <button v-if="hasAnyTrace" type="button" @click.stop="openRowTrace()"
+            <button type="button" @click.stop="openRowTrace()"
                 class="btn btn-ghost btn-xs btn-circle shrink-0 text-base-content/60 hover:text-base-content"
                 :title="tr('查看执行轨迹', 'View trace')">
                 <EyeIcon class="h-4 w-4" />
             </button>
-            <div v-if="canExpandBody" class="flex-none text-base-content/50">
-                <ChevronDownIcon v-if="isOpen" class="w-4 h-4" />
-                <ChevronRightIcon v-else class="w-4 h-4" />
-            </div>
         </div>
 
         <div v-if="sortedRows.length > 0" class="px-3 pb-2 flex flex-col gap-1 text-xs">
@@ -314,12 +274,6 @@ function formatFallbackResult(val: unknown): string {
                     {{ row.errorMessage }}
                 </div>
             </div>
-        </div>
-
-        <div v-if="isOpen && canExpandBody" class="px-3 pb-2 pt-0 text-xs space-y-2">
-            <div v-if="errorMessage" class="text-error whitespace-pre-wrap">{{ errorMessage }}</div>
-            <pre v-if="args && Object.keys(args).length" class="p-2 rounded bg-base-300/50 overflow-x-auto max-h-48">{{ formatJson(args) }}</pre>
-            <pre v-if="result" class="p-2 rounded bg-base-300/50 overflow-x-auto max-h-48 whitespace-pre-wrap">{{ formatFallbackResult(result) }}</pre>
         </div>
     </div>
 </template>

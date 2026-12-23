@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { ArrowsPointingOutIcon } from "@heroicons/vue/24/outline";
-import { pickLocaleText, ToolCard, useHostContext } from "@seedagent/sdk/ui";
+import { normalizeToolArgs, pickLocaleText, ToolCard, useHostContext } from "@seedagent/sdk/ui";
 import { navigateToSpace } from "./spaces-shared";
 
 const props = defineProps<{
     toolName: string;
-    args?: Record<string, any>;
+    args?: Record<string, unknown> | string | null;
     result?: any;
     state?: "calling" | "success" | "error";
     errorMessage?: string;
@@ -16,16 +16,17 @@ const props = defineProps<{
 const ctx = useHostContext();
 const t = (zh: string, en: string) => pickLocaleText(ctx.locale, { zh, en });
 
-const action = computed(() => String(props.details?.action ?? props.args?.action ?? ""));
+const parsedArgs = computed(() => normalizeToolArgs(props.args));
+const action = computed(() => String(props.details?.action ?? parsedArgs.value?.action ?? ""));
 const appId = computed(() => {
-    const raw = props.details?.appId ?? props.args?.appId;
+    const raw = props.details?.appId ?? parsedArgs.value?.appId;
     return typeof raw === "string" && raw.trim() ? raw.trim() : "";
 });
-const appName = computed(() => String(props.details?.appName ?? props.args?.name ?? appId.value));
-const collection = computed(() => String(props.details?.collection ?? props.args?.collection ?? ""));
+const appName = computed(() => String(props.details?.appName ?? parsedArgs.value?.name ?? appId.value));
+const collection = computed(() => String(props.details?.collection ?? parsedArgs.value?.collection ?? ""));
 
 const canOpenSpace = computed(
-    () => Boolean(appId.value) && !(props.toolName === "space_app" && action.value === "delete") && props.state !== "error",
+    () => Boolean(appId.value) && !(props.toolName === "space_app" && action.value === "delete") && props.state === "success",
 );
 
 const summaryText = computed(() => {
@@ -69,7 +70,7 @@ const summaryText = computed(() => {
 <template>
     <ToolCard
         :tool-name="toolName"
-        :args="args ?? {}"
+        :args="args"
         :result="result"
         :state="state"
         :error-message="errorMessage"

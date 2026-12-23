@@ -285,6 +285,8 @@ describe("extension UI regression guards", () => {
 			expect(src, rel).toContain("font-mono font-medium min-w-0 flex-1 sm:flex-initial truncate");
 			expect(src, rel).not.toContain('class="font-mono font-medium shrink-0"');
 			expect(src, rel).toContain("sm:hidden flex items-center");
+			expect(src, rel).toContain('<ToolCard v-if="!hasAnyTrace"');
+			expect(src, rel).not.toContain("function formatFallbackResult");
 		}
 	});
 
