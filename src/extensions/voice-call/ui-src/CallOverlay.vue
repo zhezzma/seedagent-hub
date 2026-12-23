@@ -40,6 +40,25 @@ let dockYRatio = 0.24;
 let didDragMove = false;
 let lastDragEndAt = 0;
 
+// 宿主用通用 content-area 标记实际内容列；全局浮层不依赖侧栏的 DOM 类名或固定宽度。
+let dockArea: Element | null = null;
+let dockAreaResizeObserver: ResizeObserver | null = null;
+let routeObserver: MutationObserver | null = null;
+
+function getDockArea(): Element | null {
+    if (typeof window === "undefined" || !window.matchMedia("(min-width: 1024px)").matches) return null;
+    return document.querySelector('[data-seed-content-area="chat"]')
+        ?? document.querySelector('[data-seed-content-area="main"]');
+}
+
+function observeDockArea() {
+    const area = getDockArea();
+    if (area === dockArea) return;
+    dockAreaResizeObserver?.disconnect();
+    dockArea = area;
+    if (area) dockAreaResizeObserver?.observe(area);
+}
+
 function readCssPx(style: CSSStyleDeclaration | null, varName: string): number {
     if (!style) return 0;
     const n = Number.parseFloat(style.getPropertyValue(varName));
@@ -56,13 +75,15 @@ function measureDockRect() {
     const sar = readCssPx(style, "--vc-sar");
     const sat = readCssPx(style, "--vc-sat");
     const sab = readCssPx(style, "--vc-sab");
+    const area = getDockArea()?.getBoundingClientRect();
     return {
         viewportWidth: vw,
         viewportHeight: vh,
         boxWidth: rect && rect.width > 0 ? rect.width : 50,
         boxHeight: rect && rect.height > 0 ? rect.height : 196,
-        leftInset: 10 + sal,
-        rightInset: 10 + sar,
+        // PC 左右栏占用空间由内容列实际边界给出；手机仍按视口与安全区。
+        leftInset: Math.max(10 + sal, 10 + (area?.left ?? 0)),
+        rightInset: Math.max(10 + sar, 10 + (area ? vw - area.right : 0)),
         topInset: Math.max(72, 12 + sat),
         bottomInset: Math.max(96, 16 + sab),
     };
@@ -163,6 +184,7 @@ function justFinishedDragging(): boolean {
 }
 
 function onViewportResize() {
+    observeDockArea();
     if (!store.isActive.value || store.fullscreen.value || isDragging.value) return;
     isSnapping.value = false;
     syncDockedPosition({ side: dockSide.value, yRatio: dockYRatio });
@@ -204,6 +226,7 @@ watch(
         }
         isSnapping.value = false;
         await nextTick();
+        observeDockArea();
         syncDockedPosition(loadSavedDockPosition());
     },
     { immediate: true },
@@ -312,6 +335,16 @@ function onWindowBlur() {
 }
 
 onMounted(() => {
+    // 侧栏开合、拖动分隔条不一定触发 window.resize，观察内容列尺寸变化。
+    dockAreaResizeObserver = new ResizeObserver(onViewportResize);
+    dockArea = null;
+    observeDockArea();
+    const main = document.querySelector('[data-seed-content-area="main"]');
+    if (main) {
+        // 路由切换时替换中心列，只观察路由容器的直接子节点。
+        routeObserver = new MutationObserver(onViewportResize);
+        routeObserver.observe(main, { childList: true });
+    }
     window.addEventListener("pointermove", onWindowPointerMove);
     window.addEventListener("pointerup", finishCapsuleDrag);
     window.addEventListener("pointercancel", finishCapsuleDrag);
@@ -322,6 +355,9 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+    dockAreaResizeObserver?.disconnect();
+    routeObserver?.disconnect();
+    dockArea = null;
     window.removeEventListener("pointermove", onWindowPointerMove);
     window.removeEventListener("pointerup", finishCapsuleDrag);
     window.removeEventListener("pointercancel", finishCapsuleDrag);

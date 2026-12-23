@@ -3,7 +3,7 @@
  *
  * 规则（PC 与移动端统一）：
  * - 按住拖动超过 6px 进入拖拽态，自由跟随指针在可视安全区内移动；
- * - 松手后按胶囊中心点相对屏幕中线偏向自动吸贴左边缘或右边缘；
+ * - 松手后按胶囊中心点相对可停靠区域的中线自动吸贴左边缘或右边缘；
  * - 窗口缩放/横竖屏切换时按已停靠的边重新贴边并钳制纵向边界；
  * - 位置持久化到 localStorage（失败静默回落默认停靠）。
  */
@@ -62,10 +62,10 @@ export function snapXForSide(side: DockSide, rect: DockRect): number {
     return Math.max(Math.round(leftInset), Math.round(rect.viewportWidth - rect.boxWidth - rightInset));
 }
 
-/** 松手吸附：按胶囊中心点落在视口左半区还是右半区决定自动贴左边或右边。 */
+/** 松手吸附：按距离实际左右停靠点的远近，而不是全窗口中线判定。 */
 export function snapToNearestEdge(currentX: number, currentY: number, rect: DockRect): DockPosition {
-    const centerX = currentX + rect.boxWidth / 2;
-    const side: DockSide = centerX < rect.viewportWidth / 2 ? "left" : "right";
+    const midpoint = (snapXForSide("left", rect) + snapXForSide("right", rect)) / 2;
+    const side: DockSide = currentX < midpoint ? "left" : "right";
     return {
         side,
         x: snapXForSide(side, rect),

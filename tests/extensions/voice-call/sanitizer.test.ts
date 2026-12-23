@@ -157,6 +157,20 @@ describe("dock-drag edge snapping", () => {
         expect(right).toEqual({ side: "right", x: 330, y: 300 });
     });
 
+    it("docks against the middle content area with unequal sidebars", () => {
+        const pc = { ...mobileRect, viewportWidth: 1440, viewportHeight: 900,
+            leftInset: 74, rightInset: 410 };
+        expect(clampX(-100, pc)).toBe(74);
+        expect(clampX(5000, pc)).toBe(980);
+        // 内容区中线偏左，窗口中线不能代表最近的停靠边。
+        expect(snapToNearestEdge(600, 300, pc)).toEqual({ side: "right", x: 980, y: 300 });
+        expect(snapToNearestEdge(500, 300, pc)).toEqual({ side: "left", x: 74, y: 300 });
+        const closedPanel = { ...pc, rightInset: 10 };
+        expect(resolveDockedPosition({ side: "right", yRatio: 0.4 }, closedPanel))
+            .toEqual({ side: "right", x: 1380, y: 360 });
+        expect(resolveDockedPosition({ side: "left", yRatio: 0.4 }, { ...pc, leftInset: 298 }).x).toBe(298);
+    });
+
     it("clamps coordinates inside safe viewport bounds and re-snaps cleanly on resize", () => {
         expect(clampX(-50, mobileRect)).toBe(10);
         expect(clampX(999, mobileRect)).toBe(330);
