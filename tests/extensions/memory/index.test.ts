@@ -153,6 +153,17 @@ describe("memory extension — 白盒模式、冻结快照与工具契约", () =
         );
         expect(third).toContain("CHANGED MID-SESSION");
 
+        // beforeCompact 钩子应顺带清理冻结快照，让长活单线会话（如伴生灵）在压缩后立即读取最新画像
+        writeFileSync(agentPersonaPath(AGENT), "# Persona\nUPDATED AFTER COMPACT", "utf8");
+        const beforeCompact = memoryExtension.hooks?.find((h) => h.handlers?.beforeCompact)?.handlers?.beforeCompact;
+        expect(beforeCompact).toBeTypeOf("function");
+        await beforeCompact?.({} as never, { conversationId: 42, snapshot: apiRead.snapshot } as never, BACKGROUND_CONTEXT);
+        const afterCompact = await memSection.render(
+            { conversationId: 42, read: apiRead } as never,
+            BACKGROUND_CONTEXT,
+        );
+        expect(afterCompact).toContain("UPDATED AFTER COMPACT");
+
         // 关闭 injectContext 后返回 undefined
         updateMemoryConfig({ injectContext: false });
         const omitted = await memSection.render(

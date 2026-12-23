@@ -481,6 +481,9 @@ export const extension: Extension = defineExtension({
                     (await encodeSessionIdFromConversationId(api, api.conversationId, context)) ??
                     String(api.conversationId);
                 await flushSessionMemory(agentId, sessionId);
+                // 压缩本身会重建前缀上下文，顺带清掉该会话的冻结快照，
+                // 让长期会话在压缩后读取最新 L3 画像与 L2 场景导航
+                clearSessionSectionSnapshot(agentId, sessionId);
                 return undefined;
             },
         }),
