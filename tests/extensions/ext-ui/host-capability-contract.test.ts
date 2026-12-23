@@ -15,7 +15,8 @@ const stripComments = (src: string) =>
 
 describe("ctx.ui 宿主能力契约（禁止扩展探测宿主 DOM）", () => {
     it("SDK ui 类型声明 hasHeaderSlot/hasOpenDialog", () => {
-        const sdk = read("ui/index.ts");
+        expect(read("ui/index.ts")).toContain('export * from "./types";');
+        const sdk = read("ui/types.ts");
         expect(sdk).toMatch(/hasHeaderSlot\(\): boolean/);
         expect(sdk).toMatch(/hasOpenDialog\(\): boolean/);
     });
