@@ -185,3 +185,8 @@ provider 适配层是预留的扩展点，见 `providers/types.ts` 契约：
   Prompt 约束 + 工具描述内的交付指引是当前防线，不做字符串扫描式保底。
 - 工具描述不烘焙「已配置/未配置」状态（装载时生成，热改配置后会陈旧）；
   选错 provider 时 execute 阶段有明确报错引导。
+
+
+### Deepgram Flux TTS
+
+The TTS tab includes Fish Audio and Deepgram Flux. Select the provider to edit, then choose a default or Random independently. Deepgram uses its own API key (not the voice-call key), a regional endpoint and a Flux voice model, e.g. `flux-lijuan-zh`. The `generate_speech` tool accepts `provider: "deepgram"`, `text` and optional `voice`; Fish Audio-specific speed/volume/temperature/topP controls are not supported. The output is 24 kHz mono PCM in a WAV container. One request is limited to 120 seconds and 4 MiB PCM, and cancellation closes the socket.

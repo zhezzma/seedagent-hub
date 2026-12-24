@@ -16,6 +16,7 @@
  *
  * 设置表单的 Tab 是手写声明的（同 tunnel），新提供商需要顺手加一页。
  */
+import { deepgramSpeechProvider } from "./deepgram.js";
 import { elevenlabsProvider } from "./elevenlabs.js";
 import { fishaudioProvider } from "./fishaudio.js";
 import { stepaudioProvider } from "./stepaudio.js";
@@ -31,7 +32,7 @@ const REGISTRY: readonly SoundProvider[] = [elevenlabsProvider, stepaudioProvide
 const MUSIC_TASK_REGISTRY: readonly MusicTaskProvider[] = [stepMusicTaskProvider];
 
 /** 同步语音合成（TTS）注册表（与 REGISTRY / MUSIC_TASK_REGISTRY 互不相交） */
-const SPEECH_REGISTRY: readonly SpeechProvider[] = [fishaudioProvider];
+const SPEECH_REGISTRY: readonly SpeechProvider[] = [fishaudioProvider, deepgramSpeechProvider];
 
 /** 全部已注册 provider（注册序） */
 export function getSoundProviders(): readonly SoundProvider[] {

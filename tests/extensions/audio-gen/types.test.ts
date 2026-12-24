@@ -333,7 +333,7 @@ describe("audio-gen types", () => {
             const schema = buildSpeechToolParams();
             const props = schema.properties as Record<string, any>;
 
-            expect(props.provider).toMatchObject({ enum: ["fishaudio"] });
+            expect(props.provider).toMatchObject({ enum: ["fishaudio","deepgram"] });
             expect(props.text.type).toBe("string");
             expect(schema.required).toEqual(["text"]);
 

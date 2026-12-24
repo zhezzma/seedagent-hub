@@ -32,6 +32,11 @@
             "format": "mp3",
             "mp3Bitrate": 128,
             "normalize": true
+        },
+        "deepgram": {
+            "endpoint": "api.deepgram.com",
+            "apiKey": "",
+            "defaultVoice": "flux-lijuan-zh"
         }
     }
 }

@@ -423,6 +423,7 @@ export function createGenerateSpeechTool(ctx: ExtensionContext): ToolRegistratio
                 },
                 settings,
                 context.abortSignal,
+                (...args) => ctx.host.createWebSocket(...args),
             );
 
             let saved: { absPath: string; url: string } | undefined;

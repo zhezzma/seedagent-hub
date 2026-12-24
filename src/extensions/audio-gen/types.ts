@@ -369,12 +369,12 @@ export function buildSpeechToolParams() {
         voice: Type.Optional(
             Type.String({
                 description:
-                    "音色 ID。Fish Audio 对应模型/音色的 reference_id（32 位 ID）；不传时使用设置页配置的默认音色，若也未配置则使用服务端默认音色。",
+                    "音色 ID。Fish Audio 对应模型/音色的 reference_id（32 位 ID）；不传时使用设置页配置的默认音色，若也未配置则使用服务端默认音色。Deepgram 使用 Flux voice model（例如 flux-lijuan-zh）。",
             }),
         ),
         speed: Type.Optional(
             Type.Number({
-                description: "语速倍率（0.5-2.0），1.0 为正常语速。",
+                description: "仅 Fish Audio：语速倍率（0.5-2.0），1.0 为正常语速。",
                 minimum: 0.5,
                 maximum: 2,
             }),

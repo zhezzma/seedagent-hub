@@ -286,3 +286,27 @@ describe("generate_speech（同步语音合成 TTS）", () => {
         expect("reference_id" in body).toBe(false);
     });
 });
+
+
+it("generate_speech selects Deepgram default, uses host socket and saves WAV through existing media path",async()=>{
+    state.config={defaultSpeechProvider:"deepgram",providers:{deepgram:{apiKey:"synthetic-tool-key"},fishaudio:{apiKey:"unused-fish"}}};
+    const sent: string[]=[];
+    let receive: (data:string|Uint8Array)=>void=()=>{};
+    const host={createWebSocket:vi.fn(()=>{
+        queueMicrotask(()=>{
+            receive('{"type":"Connected"}');
+            receive(new Uint8Array([1,2]));
+            receive('{"type":"SpeechMetadata"}');
+        });
+        return {send:(v:string)=>sent.push(v),close:vi.fn(),ping:vi.fn(),onOpen:()=>()=>{},onMessage:(f:typeof receive)=>{receive=f;return ()=>{};},onClose:()=>()=>{},onError:()=>()=>{}};
+    })} as unknown as ExtensionContext["host"];
+    state.saveSessionAudio.mockResolvedValue({absPath:"/tmp/fixture.wav",url:"/assets/fixture.wav"});
+    const tool=_createGenerateSpeechTool({...mockCtx,host});
+    await tool.execute({text:"fixture"},makeApi(),CTX);
+    expect(host.createWebSocket).toHaveBeenCalledWith(expect.stringContaining("/v2/speak?"),{headers:{Authorization:"Token synthetic-tool-key"}});
+    expect(sent).toContain('{"type":"Speak","text":"fixture"}');
+    expect(sent).toContain('{"type":"Flush"}');
+    expect(state.saveSessionAudio).toHaveBeenCalledWith(expect.anything(),"wav",expect.any(String));
+    const bytes=state.saveSessionAudio.mock.calls.at(-1)?.[0] as Buffer;
+    expect(bytes.toString("ascii",0,4)).toBe("RIFF");
+});

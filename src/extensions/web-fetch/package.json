@@ -9,7 +9,7 @@
   "pi": {
     "id": "web-fetch",
     "name": "网页读取",
-    "category": "utilities",
+    "category": "memory",
     "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='8.5'/><path d='M3.5 12h17M12 3.5a13 13 0 0 1 0 17M12 3.5a13 13 0 0 0 0 17'/></svg>",
     "extensions": [
       "./index.ts"

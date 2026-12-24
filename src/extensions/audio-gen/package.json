@@ -2,7 +2,7 @@
   "name": "audio-gen",
   "version": "1.0.0",
   "type": "module",
-  "description": "通过 ElevenLabs / StepAudio / StepMusic / Fish Audio 等 API 生成音效、环境音、人声、台词、背景音乐与语音合成（TTS），保存音频并返回 /assets 地址。",
+  "description": "通过 ElevenLabs / StepAudio / StepMusic / Fish Audio / Deepgram 等 API 生成音效、环境音、人声、台词、背景音乐与语音合成（TTS），保存音频并返回 /assets 地址。",
   "engines": {
     "seedagent": "^1.0.0"
   },

@@ -22,6 +22,7 @@ const app = new Hono();
 app.route(
     "/",
     createAudioGenSettingsRoutes({
+        host: { authPrincipal: (req: Request) => req.headers.get("x-device") ? {kind:"device"} : req.headers.get("x-deny") ? undefined : {kind:"owner"} } as never,
         config: {
             get: <T>() => state.config as T,
             update: (updater: (cur: any) => any) => {
@@ -115,6 +116,7 @@ describe("audio-gen settings routes", () => {
             ],
             speechProviders: [
                 { id: "fishaudio", label: "Fish Audio", configured: false },
+                { id: "deepgram", label: "Deepgram Flux", configured: false },
             ],
             providers: {
                 elevenlabs: {
@@ -206,7 +208,7 @@ describe("audio-gen settings routes", () => {
         });
         expect(body.payload.soundProviders.every((p) => p.configured)).toBe(true);
         expect(body.payload.musicProviders.every((p) => p.configured)).toBe(true);
-        expect(body.payload.speechProviders.every((p) => p.configured)).toBe(true);
+        expect(body.payload.speechProviders.map(p => [p.id,p.configured])).toEqual([["fishaudio",true],["deepgram",false]]);
     });
 
     it("PUT：合法输入合并写入（掩码保旧密钥、未知 provider 切片与未知字段保留）", async () => {
@@ -386,4 +388,43 @@ describe("audio-gen settings routes", () => {
         expect(body.error).toContain("保存失败");
         expect(logError).toHaveBeenCalledTimes(1);
     });
+});
+
+
+describe("Deepgram independent settings", () => {
+    it("masks and preserves separate keys, validates bad fields without replacing config", async () => {
+        state.config = { providers: { deepgram: { apiKey: "synthetic-dg-secret", endpoint: "api.eu.deepgram.com", defaultVoice: "flux-haoran-zh", custom: 9 } } };
+        const legacy = await putSettings(BASE_PUT_BODY);
+        expect(legacy.status).toBe(200);
+        expect(state.config.providers.deepgram.apiKey).toBe("synthetic-dg-secret");
+        expect(JSON.stringify(legacy.body)).not.toContain("synthetic-dg-secret");
+        const draft = { ...BASE_PUT_BODY, defaultSpeechProvider: "deepgram", providers: {
+            ...BASE_PUT_BODY.providers, fishaudio: {...BASE_PUT_BODY.providers.fishaudio, apiKey:"synthetic-fish"},
+            deepgram: { endpoint:"api.au.deepgram.com", defaultVoice:"flux-wenjing-zh", apiKey:SECRET_FIELD_MASK },
+        }};
+        expect((await putSettings(draft)).status).toBe(200);
+        expect(state.config.providers.deepgram).toMatchObject({apiKey:"synthetic-dg-secret", endpoint:"api.au.deepgram.com", defaultVoice:"flux-wenjing-zh", custom:9});
+        expect(state.config.providers.fishaudio.apiKey).toBe("synthetic-fish");
+        const before = structuredClone(state.config);
+        for (const patch of [{endpoint:"attacker.invalid"}, {defaultVoice:"wrong"}, {apiKey:"bad key"}]) {
+            expect((await putSettings({...draft,providers:{...draft.providers,deepgram:{...draft.providers.deepgram,...patch}}})).status).toBe(400);
+            expect(state.config).toEqual(before);
+        }
+        const cleared=await putSettings({...draft,providers:{...draft.providers,deepgram:{...draft.providers.deepgram,apiKey:""}}});
+        expect(cleared.status).toBe(200);
+        expect(cleared.body.payload.providers.deepgram.apiKey).toBe("");
+    });
+});
+
+
+it("only owner can write audio credentials, a device sees masked values only", async () => {
+    state.config={providers:{deepgram:{apiKey:"synthetic-private"}}};
+    const read=await app.request("/settings",{headers:{"x-device":"1"}});
+    expect(read.status).toBe(200);
+    const data=await read.json();
+    expect(data.payload.canEdit).toBe(false);
+    expect(JSON.stringify(data)).not.toContain("synthetic-private");
+    const write=await app.request("/settings",{method:"PUT",headers:{"x-device":"1","content-type":"application/json"},body:JSON.stringify(BASE_PUT_BODY)});
+    expect(write.status).toBe(403);expect(state.config.providers.deepgram.apiKey).toBe("synthetic-private");
+    expect((await app.request("/settings",{headers:{"x-deny":"1"}})).status).toBe(401);
 });

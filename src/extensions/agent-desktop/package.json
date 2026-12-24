@@ -8,7 +8,7 @@
   },
   "pi": {
     "id": "agent-desktop",
-    "category": "utilities",
+    "category": "productivity",
     "name": "Agent Desktop 桌面自动化",
     "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><rect x='2.5' y='4' width='19' height='13' rx='2'/><path d='M8.5 20.5h7M12 17v3.5'/><path d='M10 8l6 2.5-2.5 1-1 2.5L10 8Z' fill='currentColor' fill-opacity='0.22'/></svg>",
     "extensions": [

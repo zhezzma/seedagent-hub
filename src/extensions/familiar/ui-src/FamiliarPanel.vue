@@ -104,7 +104,6 @@ const customSection = ref<"avatar" | "document" | "automatic" | null>(null);
 const customDialog = ref<HTMLDialogElement | null>(null);
 const confirmingCustomClose = ref(false);
 const uploadingAvatar = ref(false);
-const memoryTextarea = ref<HTMLTextAreaElement | null>(null);
 let memoryEditorDisposed = false;
 const editingMem = ref<{
     id?: DocumentId;
@@ -113,7 +112,6 @@ const editingMem = ref<{
     content: string;
     originalContent: string;
     revision: string;
-    mode: "view" | "edit";
     error: string;
     saveError: string;
     loading: boolean;
@@ -358,7 +356,7 @@ const customBusy = computed(() => savingAvatar.value || uploadingAvatar.value
     || !!editingMem.value?.saving || confirmingCustomClose.value);
 
 function newMemoryDocument(filename: string, description: string, id?: DocumentId) {
-    return { id, filename, description, content: "", originalContent: "", revision: "", mode: "view" as const,
+    return { id, filename, description, content: "", originalContent: "", revision: "",
         error: "", saveError: "", loading: true, saving: false };
 }
 
@@ -395,7 +393,7 @@ async function confirmDiscardChanges(): Promise<boolean> {
     const section = customSection.value;
     const ed = editingMem.value;
     if (customBusy.value || !section || memoryEditorDisposed) return false;
-    const dirty = section === "avatar" ? avatarDirty.value : ed?.mode === "edit" && ed.content !== ed.originalContent;
+    const dirty = section === "avatar" ? avatarDirty.value : !!ed?.id && ed.content !== ed.originalContent;
     if (!dirty) return true;
     confirmingCustomClose.value = true;
     try {
@@ -437,29 +435,11 @@ async function loadMemoryDocument() {
         }
         ed.originalContent = ed.content;
         ed.saveError = "";
-        ed.mode = "view";
     } catch (err) {
         if (!memoryEditorDisposed && editingMem.value === ed) ed.error = err instanceof Error ? err.message : String(err);
     } finally {
         if (editingMem.value === ed) ed.loading = false;
     }
-}
-
-async function editMemoryDocument() {
-    const ed = editingMem.value;
-    if (!ed?.id || ed.loading || ed.saving || ed.error || !ed.revision) return;
-    ed.saveError = "";
-    ed.mode = "edit";
-    await nextTick();
-    if (!memoryEditorDisposed && editingMem.value === ed) memoryTextarea.value?.focus({ preventScroll: true });
-}
-
-async function cancelMemoryEditing() {
-    const ed = editingMem.value;
-    if (!ed || !await confirmDiscardChanges() || editingMem.value !== ed) return;
-    ed.content = ed.originalContent;
-    ed.saveError = "";
-    ed.mode = "view";
 }
 
 async function reloadDocument() {
@@ -474,7 +454,7 @@ function closeSceneDocument() {
 
 async function saveMemoryEditor() {
     const ed = editingMem.value;
-    if (!ed?.id || ed.mode !== "edit" || ed.loading || ed.saving || ed.error || ed.content === ed.originalContent || !ed.revision) return;
+    if (!ed?.id || ed.loading || ed.saving || ed.error || ed.content === ed.originalContent || !ed.revision) return;
     ed.saveError = "";
     ed.saving = true;
     try {
@@ -486,7 +466,6 @@ async function saveMemoryEditor() {
         ed.content = updated.content;
         ed.originalContent = updated.content;
         ed.revision = updated.revision;
-        ed.mode = "view";
         await store.refreshState(ctx, { silent: true });
         if (!memoryEditorDisposed && editingMem.value === ed) ctx.ui.toast.success(tr("文档已保存", "Document saved"));
     } catch (err) {
@@ -1116,25 +1095,22 @@ onBeforeUnmount(() => {
                             <p class="text-error break-words" role="alert">{{ editingMem.error }}</p>
                             <button type="button" class="btn btn-outline btn-sm self-start" @click="loadMemoryDocument">{{ tr("重试", "Retry") }}</button>
                         </div>
-                        <textarea v-else-if="editingMem.mode === 'edit'" ref="memoryTextarea" v-model="editingMem.content" :disabled="editingMem.saving"
+                        <textarea v-else-if="editingMem.id" v-model="editingMem.content" :disabled="editingMem.saving"
                             maxlength="100000" :aria-label="tr('Markdown 文档', 'Markdown document')"
                             class="textarea textarea-bordered text-sm font-mono leading-relaxed resize-none w-full flex-1 min-h-0" />
                         <div v-else-if="editingMem.content.trim()" class="min-w-0 text-sm leading-relaxed break-words">
                             <MarkdownRenderer :content="editingMem.content" />
                         </div>
-                        <p v-else class="text-sm text-base-content/55 py-6">{{ editingMem.id ? tr("尚无内容，点击编辑填写。", "No content yet. Choose Edit to add content.") : tr("尚无内容", "No content yet") }}</p>
+                        <p v-else class="text-sm text-base-content/55 py-6">{{ tr("尚无内容", "No content yet") }}</p>
                     </div>
-                    <p v-if="editingMem.mode === 'edit' && editingMem.saveError" role="alert"
+                    <p v-if="editingMem.id && editingMem.saveError" role="alert"
                         class="shrink-0 max-h-24 overflow-y-auto px-4 pb-2 text-sm text-error whitespace-pre-wrap break-words">{{ editingMem.saveError }}</p>
                     <footer v-if="editingMem.id" class="shrink-0 flex items-center justify-end gap-2 px-4 py-3 border-t border-base-300/70 select-none">
-                        <template v-if="editingMem.mode === 'edit'">
-                            <button v-if="editingMem.saveError" type="button" class="btn btn-ghost btn-sm mr-auto" :disabled="customBusy" @click="reloadDocument">{{ tr("重新读取", "Reload") }}</button>
-                            <button type="button" class="btn btn-ghost btn-sm" :disabled="customBusy" @click="cancelMemoryEditing">{{ tr("取消", "Cancel") }}</button>
-                            <button type="button" class="btn btn-primary btn-sm" :disabled="customBusy || editingMem.loading || !!editingMem.error || editingMem.content === editingMem.originalContent" @click="saveMemoryEditor">
-                                <span v-if="editingMem.saving" class="loading loading-spinner loading-xs" />{{ editingMem.saving ? tr("保存中…", "Saving…") : tr("保存", "Save") }}
-                            </button>
-                        </template>
-                        <button v-else type="button" class="btn btn-primary btn-sm" :disabled="editingMem.loading || editingMem.saving || !!editingMem.error" @click="editMemoryDocument">{{ tr("编辑", "Edit") }}</button>
+                        <button v-if="editingMem.saveError" type="button" class="btn btn-ghost btn-sm mr-auto" :disabled="customBusy" @click="reloadDocument">{{ tr("重新读取", "Reload") }}</button>
+                        <button type="button" class="btn btn-ghost btn-sm" :disabled="customBusy" @click="closeCustomDialog">{{ tr("取消", "Cancel") }}</button>
+                        <button type="button" class="btn btn-primary btn-sm" :disabled="customBusy || editingMem.loading || !!editingMem.error || !editingMem.revision || editingMem.content === editingMem.originalContent" @click="saveMemoryEditor">
+                            <span v-if="editingMem.saving" class="loading loading-spinner loading-xs" />{{ editingMem.saving ? tr("保存中…", "Saving…") : tr("保存", "Save") }}
+                        </button>
                     </footer>
                 </template>
             </div>

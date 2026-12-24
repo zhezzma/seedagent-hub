@@ -124,6 +124,7 @@ npm run gen-index
 常用 `pi` 字段说明：
 - `id`：匹配 `/^[a-z0-9][a-z0-9_-]*$/`，且不得命中宿主保留字（`market`、`ui-manifest`、`install`、`extensions`、`node_modules`、`seed-resources`、`session-media-context`、`coding-tools`、`custom-tools`、`builtin-tools`、`mcp`、`tool-search`）。
 - `category`：8 选 1 闭集（`coding` / `productivity` / `media` / `channels` / `integrations` / `memory` / `security` / `utilities`）。
+  按用户的主要用途归类，而不是实现语言、调用 API 或是否使用命令：编程开发聚焦研发与代码分析；效率协作聚焦委派、任务和桌面自动化；媒体生成用于图像、声音、视频及图表产出；消息渠道承载会话入口；外部集成接入外部平台或技能市场；记忆知识用于记忆、上下文及网页知识获取；安全防护用于权限与凭据保护；实用工具用于通用运行时增强。动作融合、代码模式属于通用工具增强，不归编程开发。
 - `icon`：两种写法任一——内联 `<svg>…</svg>` 字面量（推荐单引号属性免转义；用 `stroke="currentColor"` 才能跟随主题色；服务端会净化，`<script>` / 事件属性 / 外链一律剥离），或扩展目录内相对路径的 `.svg` 文件（如 `./assets/icon.svg`，不限于 `ui/`）。视图级 `pi.views[].icon` 与 `sessionOrigins[].icon` 同规则；市场列表与会话分类读不到扩展目录，只有内联生效。
 - `extensions`：有代码扩展编译后固定为 `["./index.cjs"]`（纯技能/提示词扩展可省略）。
 - `skills` / `prompts`：仅允许 `./` 扩展内路径或 `<vendor>/<id>/` 路径，严禁 `..` 越界。

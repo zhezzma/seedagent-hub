@@ -1,3 +1,5 @@
+import type { ExtensionHostDomain } from "@seedagent/sdk";
+
 /**
  * 声音生成 provider 契约（预留接口）。
  *
@@ -216,5 +218,6 @@ export interface SpeechProvider {
         request: SpeechRequest,
         settings: SoundProviderSettings | undefined,
         signal?: AbortSignal,
+        createWebSocket?: ExtensionHostDomain["createWebSocket"],
     ): Promise<SoundGenerationResult>;
 }

@@ -1,9 +1,11 @@
+import { DEEPGRAM_ENDPOINTS, DEFAULT_DEEPGRAM_ENDPOINT, DEEPGRAM_TTS_VOICES, DEFAULT_DEEPGRAM_TTS_VOICE, validateDeepgramApiKey } from "../../shared/deepgram-tts.js";
+import { resolveDeepgramSettings } from "./providers/deepgram.js";
 /**
  * audio-gen 扩展设置 REST 路由（GET / PUT /settings）。
  *
  * 保留全部既有校验、掩码与合并写语义：
  * - 顶部三个默认提供商：声效（同步 SoundProvider）/ 音乐（异步 MusicTaskProvider）/ 语音（同步 SpeechProvider）
- * - 四渠道切片：ElevenLabs / StepAudio / StepMusic / Fish Audio
+ * - provider slices: ElevenLabs / StepAudio / StepMusic / Fish Audio / Deepgram
  * - 密钥掩码：GET 回显 SECRET_FIELD_MASK（不回显明文）；PUT 收到掩码保留旧值
  * - 存量废弃模型 / 裸流格式 / 非法值：GET 原样保留并标记 invalid/deprecated/rawStream
  * - PUT 严格要求全部三个默认提供商字符串与四个渠道对象切片（含 string apiKey 与 boolean 开关）
@@ -82,6 +84,7 @@ export interface AudioGenEnumOption {
 }
 
 export interface AudioGenSettingsPayload {
+    canEdit: boolean;
     defaultProvider: string;
     defaultMusicProvider: string;
     defaultSpeechProvider: string;
@@ -115,6 +118,7 @@ export interface AudioGenSettingsPayload {
             model: string;
             responseFormat: string;
         };
+        deepgram: { endpoint: string; apiKey: string; defaultVoice: string };
         fishaudio: {
             baseUrl: string;
             apiKey: string;
@@ -137,6 +141,8 @@ export interface AudioGenSettingsPayload {
         faModels: AudioGenEnumOption[];
         faFormats: AudioGenEnumOption[];
         faMp3Bitrates: AudioGenEnumOption[];
+        dgEndpoints: readonly string[];
+        dgVoices: ReadonlyArray<{value:string;labelZh:string;labelEn:string}>;
     };
     defaults: {
         elBaseUrl: string;
@@ -157,12 +163,15 @@ export interface AudioGenSettingsPayload {
 
 function buildAudioGenSettingsPayload(
     configApi: ExtensionContext["config"],
+    canEdit: boolean,
 ): AudioGenSettingsPayload {
     const config = loadConfig(configApi);
     const el = resolveElevenLabsSettings(getProviderSettings(configApi, "elevenlabs"));
     const sa = resolveStepAudioSettings(getProviderSettings(configApi, "stepaudio"));
     const sm = resolveStepMusicSettings(getProviderSettings(configApi, "stepmusic"));
     const fa = resolveFishAudioSettings(getProviderSettings(configApi, "fishaudio"));
+
+    const dg = resolveDeepgramSettings(getProviderSettings(configApi, "deepgram"));
 
     const soundProviders = getSoundProviders();
     const musicProviders = getMusicTaskProviders();
@@ -262,6 +271,7 @@ function buildAudioGenSettingsPayload(
         }));
 
     return {
+        canEdit,
         defaultProvider,
         defaultMusicProvider,
         defaultSpeechProvider,
@@ -295,6 +305,7 @@ function buildAudioGenSettingsPayload(
                 model: sm.model,
                 responseFormat: sm.responseFormat,
             },
+            deepgram: { ...dg, apiKey: maskSecret(dg.apiKey) },
             fishaudio: {
                 baseUrl: fa.baseUrl,
                 apiKey: maskSecret(fa.apiKey),
@@ -317,6 +328,8 @@ function buildAudioGenSettingsPayload(
             faModels,
             faFormats,
             faMp3Bitrates,
+            dgEndpoints: DEEPGRAM_ENDPOINTS,
+            dgVoices: DEEPGRAM_TTS_VOICES,
         },
         defaults: {
             elBaseUrl: ELEVENLABS_DEFAULT_BASE_URL,
@@ -337,16 +350,23 @@ function buildAudioGenSettingsPayload(
 }
 
 export function createAudioGenSettingsRoutes(
-    ctx: Pick<ExtensionContext, "config" | "log">,
+    ctx: Pick<ExtensionContext, "config" | "log" | "host">,
 ): Hono {
     const app = new Hono();
-    const { config: configApi, log } = ctx;
+    const { config: configApi, log, host } = ctx;
 
     app.get("/settings", (c: Context) => {
-        return reply(c, buildAudioGenSettingsPayload(configApi));
+        c.header("Cache-Control", "no-store");
+        const principal = host.authPrincipal(c.req.raw);
+        if (!principal) return fail(c, "Unauthorized", 401);
+        return reply(c, buildAudioGenSettingsPayload(configApi, principal.kind === "owner"));
     });
 
     app.put("/settings", async (c: Context) => {
+        c.header("Cache-Control", "no-store");
+        const principal = host.authPrincipal(c.req.raw);
+        if (!principal) return fail(c, "Unauthorized", 401);
+        if (principal.kind !== "owner") return fail(c, "Owner credential required", 403);
         const parsed = await parseJsonBody(c);
         if (!parsed.ok) return parsed.response;
         const body = parsed.body;
@@ -520,6 +540,25 @@ export function createAudioGenSettingsRoutes(
             return fail(c, "providers.fishaudio.normalize 必须是布尔值", 400);
         }
         const faNormalize = faIn.normalize;
+        // Legacy clients omit the new slice; keep it intact in that case.
+        let deepgram: { endpoint: string; defaultVoice: string; apiKey: string } | undefined;
+        if (pMap.deepgram !== undefined) {
+            const input = pMap.deepgram;
+            if (!isPlainObject(input) || typeof input.apiKey !== "string" ||
+                typeof input.endpoint !== "string" || typeof input.defaultVoice !== "string") {
+                return fail(c, "Invalid Deepgram settings", 400);
+            }
+            const endpoint = str(input.endpoint) || DEFAULT_DEEPGRAM_ENDPOINT;
+            const defaultVoice = str(input.defaultVoice) || DEFAULT_DEEPGRAM_TTS_VOICE;
+            if (!(DEEPGRAM_ENDPOINTS as readonly string[]).includes(endpoint) ||
+                !DEEPGRAM_TTS_VOICES.some(v => v.value === defaultVoice)) {
+                return fail(c, "Invalid Deepgram endpoint or voice", 400);
+            }
+            const apiKey = resolveMaskedSecret(input.apiKey, resolveDeepgramSettings(getProviderSettings(configApi, "deepgram")).apiKey);
+            if (apiKey && validateDeepgramApiKey(apiKey, "TTS")) return fail(c, "Invalid Deepgram API key format", 400);
+            deepgram = { endpoint, defaultVoice, apiKey };
+        }
+
 
         try {
             const elApiKey = resolveMaskedSecret(elIn.apiKey, storedEl.apiKey);
@@ -540,6 +579,10 @@ export function createAudioGenSettingsRoutes(
                     defaultSpeechProvider,
                     providers: {
                         ...existingProviders,
+                        ...(deepgram ? { deepgram: {
+                            ...(isPlainObject(existingProviders.deepgram) ? existingProviders.deepgram : {}),
+                            ...deepgram,
+                        } } : {}),
                         elevenlabs: {
                             ...existingEl,
                             baseUrl: elBaseUrl || ELEVENLABS_DEFAULT_BASE_URL,
@@ -577,11 +620,9 @@ export function createAudioGenSettingsRoutes(
                     },
                 };
             });
-            return reply(c, buildAudioGenSettingsPayload(configApi));
-        } catch (error) {
-            log.error(
-                `[audio-gen] 设置保存失败: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
-            );
+            return reply(c, buildAudioGenSettingsPayload(configApi, true));
+        } catch {
+            log.error("[audio-gen] Settings persistence failed");
             return fail(c, "保存失败：写入扩展配置时发生意外错误，详见服务端日志", 500);
         }
     });

@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { activate } from "@/extensions/vercel-labs-skills/index.js";
 import { createVercelLabsSkillsSettingsRoutes } from "@/extensions/vercel-labs-skills/settings-routes.js";
 import { createMockExtensionContext } from "../../helpers/mock-ctx.js";
@@ -74,8 +74,10 @@ describe("vercel-labs-skills settings routes", () => {
 
     it("POST /vendor/install：进行中互斥 → 第二次调用返回 409", async () => {
         let release: (() => void) | undefined;
+        const fetchLatest = vi.fn(async () => "1");
         const app = createVercelLabsSkillsSettingsRoutes({
             readStatus: () => ({ installed: false }),
+            fetchLatest,
             install: () =>
                 new Promise<{ version: string; installDir: string }>((resolve) => {
                     release = () => resolve({ version: "1", installDir: "/tmp" });
@@ -94,8 +96,10 @@ describe("vercel-labs-skills settings routes", () => {
         expect(blockedBody.ok).toBe(false);
         expect(blockedBody.error).toContain("安装正在进行中");
 
+        expect(fetchLatest).not.toHaveBeenCalled();
         release?.();
         expect((await first).status).toBe(200);
+        expect(fetchLatest).toHaveBeenCalledTimes(1);
     });
 
     it("activate 接线：server.mountRoutes 存在且挂载 /vendor/status", async () => {
