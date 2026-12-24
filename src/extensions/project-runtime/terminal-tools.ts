@@ -26,7 +26,7 @@ export function createTerminalTools(ctx: ExtensionContext, store: TerminalStore)
     const rows = Type.Integer({minimum:5,maximum:200});
     return [
         defineTool({
-            name:"terminal_open",description:"Open a real interactive PTY in the current agent workspace for a dev server, REPL or interactive program. Prefer bash for one-shot commands. The user may interact with this terminal. Returns terminal identity, not command completion.",
+            name:"terminal_open",description:"Open a real interactive PTY in the current agent workspace for a dev server, REPL or interactive program. Prefer bash for one-shot commands. For HTTP development servers intended for SeedCode preview, bind to 127.0.0.1 by default and tell the user to open http://localhost:<port> in the Ports tab; authenticated private preview already works over the current remote gateway/Tunnel, so LAN exposure is unnecessary. Bind to a specific LAN IP or 0.0.0.0 only if the user explicitly requests direct network access; honor explicit binding instructions. The user may interact with this terminal. Returns terminal identity, not command completion.",
             parameters:Type.Object({name:Type.Optional(Type.String({maxLength:80})),cwd:Type.Optional(Type.String({maxLength:1024})),
                 command:Type.Optional(Type.String({maxLength:65536})),cols:Type.Optional(cols),rows:Type.Optional(rows)},{additionalProperties:false}),
             replay:"unsafe",

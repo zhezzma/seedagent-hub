@@ -2,13 +2,15 @@ import { describe, expect, it } from "vitest";
 import { portAccessUrl } from "@/extensions/project-runtime/ui-src/port-link.js";
 const row = { port: 5173, localUrl: "http://127.0.0.2:5173/", lanUrls: ["http://192.168.1.10:5173/"] };
 describe("verified project listener links", () => {
-    it("opens actual loopback on a local desktop and exact verified LAN on a remote phone", () => {
+    it("uses actual loopback as the private relay target and keeps LAN-only direct access", () => {
         expect(portAccessUrl(row, "http://127.0.0.2:18789", false)).toBe(row.localUrl);
-        expect(portAccessUrl(row, "http://localhost:18789", true)).toBeUndefined();
-        expect(portAccessUrl(row, "http://192.168.1.10:18789", true)).toBe(row.lanUrls[0]);
-        expect(portAccessUrl(row, "https://127.evil:18789", false)).toBeUndefined();
-        expect(portAccessUrl(row, "https://remote.example:18789", false)).toBeUndefined();
-        expect(portAccessUrl(row, "http://192.168.1.11:18789", false)).toBeUndefined();
+        expect(portAccessUrl(row, "http://localhost:18789", true)).toBe(row.localUrl);
+        expect(portAccessUrl(row, "http://192.168.1.10:18789", true)).toBe(row.localUrl);
+        expect(portAccessUrl(row, "https://127.evil:18789", false)).toBe(row.localUrl);
+        expect(portAccessUrl(row, "https://remote.example:18789", false)).toBe(row.localUrl);
+        expect(portAccessUrl(row, "http://192.168.1.11:18789", false)).toBe(row.localUrl);
+        expect(portAccessUrl({...row,localUrl:null},"http://192.168.1.10:18789",true)).toBe(row.lanUrls[0]);
+        expect(portAccessUrl({...row,localUrl:null},"https://remote.example",true)).toBeUndefined();
     });
     it("rejects invented domains, different ports and credential-bearing links even on desktop", () => {
         expect(portAccessUrl({ port: 5173, localUrl: "http://127.0.0.2:6666/", lanUrls: ["http://evil.example:5173/", "http://user@192.168.1.10:5173/"] }, "http://127.0.0.1:18789", false)).toBeUndefined();
@@ -32,14 +34,14 @@ describe("manual browser preview address", () => {
         expect(previewAddress("http://[::ffff:127.0.0.1]:18789",gateway,false)).toEqual({error:"gateway"});
         expect(previewAddress("http://localhost:80","http://127.0.0.1",false)).toEqual({error:"gateway"});
     });
-    it("does not mistake mobile/remote loopback for the server computer", () => {
-        expect(previewAddress("localhost:8080",gateway,true)).toEqual({error:"remote_loopback"});
-        expect(previewAddress("http://localhost.:8080",gateway,true)).toEqual({error:"remote_loopback"});
-        expect(previewAddress("http://[::ffff:127.0.0.1]:8080",gateway,true)).toEqual({error:"remote_loopback"});
-        expect(previewAddress("http://[::ffff:127.9.0.0]:8080","https://remote.example",false)).toEqual({error:"remote_loopback"});
+    it("explicitly relays mobile/remote loopback rather than navigating it directly", () => {
+        expect(previewAddress("localhost:8080",gateway,true)).toEqual({url:"http://localhost:8080/",relay:true});
+        expect(previewAddress("http://localhost.:8080",gateway,true)).toEqual({url:"http://localhost.:8080/",relay:true});
+        expect(previewAddress("http://[::ffff:127.0.0.1]:8080",gateway,true)).toEqual({url:"http://[::ffff:7f00:1]:8080/",relay:true});
+        expect(previewAddress("http://[::ffff:127.9.0.0]:8080","https://remote.example",false)).toEqual({url:"http://[::ffff:7f09:0]:8080/",relay:true});
         expect(previewAddress("http://[::ffff:192.168.1.1]:8080",gateway,true)).toEqual({url:"http://[::ffff:c0a8:101]:8080/"});
-        expect(previewAddress("http://127.0.0.2:8080","https://remote.example",false)).toEqual({error:"remote_loopback"});
-        expect(previewAddress("http://[::1]:8080","http://192.168.1.10:18789",true)).toEqual({error:"remote_loopback"});
+        expect(previewAddress("http://127.0.0.2:8080","https://remote.example",false)).toEqual({url:"http://127.0.0.2:8080/",relay:true});
+        expect(previewAddress("http://[::1]:8080","http://192.168.1.10:18789",true)).toEqual({url:"http://[::1]:8080/",relay:true});
         expect(previewAddress("192.168.1.10:8080","http://192.168.1.10:18789",true)).toEqual({url:"http://192.168.1.10:8080/"});
         expect(previewAddress("https://127.evil:8080","http://192.168.1.10:18789",true)).toEqual({url:"https://127.evil:8080/"});
     });

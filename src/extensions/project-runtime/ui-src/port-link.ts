@@ -23,10 +23,12 @@ export function portAccessUrl(row: PortLinkRow, baseUrl: string, mobile: boolean
         if (local && loopback(local.hostname)) return local.href;
         return verifiedLan[0]?.href;
     }
+    const local = validatedUrl(row.localUrl, row.port);
+    if (local && loopback(local.hostname)) return local.href;
     if (!numericHost(gateway.hostname)) return;
     return verifiedLan.find(url => url.hostname === gateway.hostname)?.href;
 }
-export type PreviewAddress = { url: string } | { error: "invalid" | "remote_loopback" | "gateway" };
+export type PreviewAddress = { url: string; relay?: true } | { error: "invalid" | "gateway" };
 
 /** Browser navigation only. No request is made by the host/server. */
 export function previewAddress(input: string, baseUrl: string, mobile: boolean): PreviewAddress {
@@ -43,7 +45,7 @@ export function previewAddress(input: string, baseUrl: string, mobile: boolean):
         const gateway = new URL(baseUrl);
         if (url.origin === gateway.origin || (url.protocol === gateway.protocol && url.port === gateway.port
             && loopback(url.hostname) && loopback(gateway.hostname))) return { error: "gateway" };
-        if (loopback(url.hostname) && (mobile || !loopback(gateway.hostname))) return { error: "remote_loopback" };
+        if (loopback(url.hostname) && (mobile || !loopback(gateway.hostname))) return { url: url.href, relay: true };
         return { url: url.href };
     } catch { return { error: "invalid" }; }
 }
