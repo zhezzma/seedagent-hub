@@ -265,6 +265,31 @@ describe("Project runtime terminals",()=>{
         expect(fake.handles.size).toBe(0);
         expect(store.list("coder")).toHaveLength(0);
     });
+    it("owner hook propagates incomplete close and retries only retained records after reload",async()=>{
+        const fake=fakeEngine(),store=build(fake.engine);
+        const failed=await store.open("coder",{sessionId:"coder-1",requestId:"failed-owner"});
+        const healthy=await store.open("coder",{sessionId:"coder-1",requestId:"healthy-owner"});
+        const unrelated=await store.open("coder",{sessionId:"coder-2",requestId:"unrelated-owner"});
+        const failedHolder=[...fake.handles.values()].find(h=>(h.native.tag as {id?:string})?.id===failed.id)!.native.id;
+        const nativeClose=fake.engine.close;
+        fake.engine.close=async(scope,id)=>{if(id===failedHolder)throw Error("uncertain");await nativeClose(scope,id);};
+        await expect(store.removeOwned("coder","coder-1")).rejects.toThrow("Owner terminal cleanup not confirmed");
+        expect(store.list("coder").find(r=>r.id===failed.id)).toMatchObject({needsCleanup:true});
+        expect(store.list("coder").some(r=>r.id===healthy.id)).toBe(false);
+        expect(store.list("coder").some(r=>r.id===unrelated.id)).toBe(true);
+        expect(existsSync(join(dir,"data","terminals",failed.id+".json"))).toBe(true);
+        fake.engine.close=nativeClose;
+        await store.removeOwned("coder","coder-1");
+        expect(store.list("coder").map(r=>r.id)).toEqual([unrelated.id]);
+        expect(existsSync(join(dir,"data","terminals",failed.id+".json"))).toBe(false);
+        await store.stop("coder",unrelated.id);
+        // A fresh extension instance's compensation may run before onStart.
+        const restart=new TerminalStore(ctx,fake.engine);stores.push(restart);
+        await restart.removeOwned("coder","coder-2");
+        restart.start(); // normal server.onStart must not reload retired rows
+        expect(restart.list("coder")).toEqual([]);
+        expect(existsSync(join(dir,"data","terminals",unrelated.id+".json"))).toBe(false);
+    });
     it("lost native open acknowledgement and failed close retain a retryable cleanup record",async()=>{
         const fake=fakeEngine(),store=build(fake.engine);
         const nativeOpen=fake.engine.open,nativeClose=fake.engine.close;

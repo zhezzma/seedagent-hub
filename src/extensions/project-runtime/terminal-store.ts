@@ -77,6 +77,7 @@ export class TerminalStore {
     private removingSessions = new Set<string>();
     private pendingOpens = new Set<{agentId:string;sessionId?:string;cancelled:boolean}>();
     private ready: Promise<void> = Promise.resolve();
+    private started = false;
     private cleanupFailed = false;
     private reconciling = false;
 
@@ -138,6 +139,7 @@ export class TerminalStore {
     }
     /** Startup owns only this installation's native scope. Never re-open old commands. */
     start() {
+        if(this.started)return;
         mkdirSync(this.dir, { recursive: true, mode: 0o700 });
         for (const file of readdirSync(this.dir)) {
             if (!file.endsWith(".json") || !ID_RE.test(file.slice(0,-5))) continue;
@@ -156,6 +158,7 @@ export class TerminalStore {
         }
         // Native holders can survive a standalone server restart; first reconcile them and kill
         // this exact scope, then allow a new command. Do not block listening on daemon startup.
+        this.started = true;
         this.reconciling = true;
         this.ready = this.serialize(() => this.cleanupScope())
             .catch(() => { this.cleanupFailed = true; })
@@ -487,15 +490,26 @@ export class TerminalStore {
         return this.serialize(()=>{const r=this.record(agentId,id);if(needsClose(r.row))throw new TerminalError("Stop terminal before deleting it",409);this.remove(r);});
     }
     async removeOwned(agentId:string,sessionId?:string) {
+        // Startup compensation may reach this hook before server.onStart.
+        // Load the persisted records exactly once before reporting success.
+        this.start();
         for(const guard of this.pendingOpens) if(guard.agentId===agentId&&(sessionId===undefined||guard.sessionId===sessionId)) guard.cancelled=true;
         if (sessionId) this.removingSessions.add(sessionId);
         else if (this.ctx.agents.has(agentId)) this.retiredAgents.set(agentId,this.ctx.agents.load(agentId).createdAt);
         try {
             await this.serialize(async()=>{
+                let failed=false;
                 for(const r of [...this.records.values()]) if(r.row.agentId===agentId&&(sessionId===undefined||r.row.sessionId===sessionId)) {
                     try {await this.closeRecord(r,"stopped");this.remove(r);}
-                    catch {this.ctx.log.warn("[project-runtime] Owner deletion terminal close not confirmed");}
+                    catch {
+                        failed=true;
+                        this.ctx.log.warn("[project-runtime] Owner deletion terminal close not confirmed");
+                    }
                 }
+                // Never drop the durable owner-cleanup intent when a holder or
+                // its persisted record could not be removed. Other holders
+                // have already been attempted; retry is exact/idempotent.
+                if(failed)throw new TerminalError("Owner terminal cleanup not confirmed",503);
             });
         } finally { if(sessionId)this.removingSessions.delete(sessionId); }
     }
