@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
- * FamiliarDockBar.vue — 聊天输入框上方的精简伴生灵活动胶囊（chat-dock 插槽）。
- * 仅在当前处于伴生灵隐藏会话且有「需要关注」或「进行中」的活动时显示，点击直接打开抽屉定位到该活动。
+ * FamiliarDockBar.vue — 聊天输入框上方的精简陪伴精灵活动胶囊（chat-dock 插槽）。
+ * 仅在当前处于陪伴精灵隐藏会话且有「需要关注」或「进行中」的活动时显示，点击直接打开抽屉定位到该活动。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { ExclamationCircleIcon, SparklesIcon, ChevronRightIcon } from "@heroicons/vue/24/outline";
@@ -32,7 +32,7 @@ const highlightActivity = computed(() => {
 const visible = computed(() => isFamiliarSession.value && (counts.value.needsAttention > 0 || counts.value.inProgress > 0));
 
 function openActivityDrawer(activityId?: string) {
-    const title = store.state.value?.config?.name || tr("伴生灵", "Familiar");
+    const title = store.state.value?.config?.name || tr("陪伴精灵", "Familiar");
     ctx.ui.openDrawer({
         id: "familiar-panel-drawer",
         title,

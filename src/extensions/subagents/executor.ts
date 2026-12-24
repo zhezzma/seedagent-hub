@@ -33,7 +33,7 @@
  */
 import type { Context } from "@earendil-works/chord/context";
 import type { AgentChange, ConversationHandle, ConversationId, EntryId, EntryRecord, RunFailure, TaskId, ToolExecutionApi, ToolRegistration, Tx } from "@earendil-works/pi-durable";
-import { AgentDoc, configure, LiveDoc } from "@earendil-works/pi-durable";
+import { AgentDoc, configure, InboxDoc, LiveDoc, type InboxState, type LiveState } from "@earendil-works/pi-durable";
 import type { AssistantMessage, Message, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { isAbsolute } from "node:path";
 import { decodeSessionId, encodeSessionId, type AgentTraceEntryRecord, type AgentTracePushPayload } from "@seedagent/sdk";
@@ -368,6 +368,18 @@ function deriveStatusFromSummary(
         detail: stop === "length" ? "已完成（输出达到长度上限）" : "已完成",
     };
 }
+
+/** A reusable background child remains active while native work or queued input exists. */
+export function isBackgroundTraceBusy(live: Pick<LiveState, "run"> | undefined, inbox: InboxState | undefined): boolean {
+    return live?.run !== undefined || inbox?.items.some(item => item.mode !== "write") === true;
+}
+
+/** A busy trace must never publish a terminal label, even from an older reporter. */
+export function activeBackgroundTraceStatus(status?: string) {
+    return status === "initializing" || status === "thinking" || status === "tool_running"
+        || status === "running" || status === "working" || status === "pending" ? status : "running";
+}
+
 
 /** 从 durable 条目与 LiveDoc 运行态派生子代理轨迹元信息（离线/重启兜底，替代原 runs.jsonl）。 */
 export function deriveSubagentTraceStatus(
@@ -807,6 +819,13 @@ export async function driveChildToSettle(p: ChildRunCoreParams): Promise<void> {
     let stallTimer: ReturnType<typeof setInterval> | null = null;
     // 轨迹增量推送游标：声明于 try 外，finally 中的终态推送（done:true）同样可读
     let traceEmittedCount = 0;
+    // Trace spans the complete reusable background conversation; a reporter's
+    // result/usage only spans its own native submission.
+    let backgroundTraceTurns = p.detailsMode === "background"
+        ? getLiveSubagentTraceStatus(p.effectiveParentSessionId, String(childId))?.turns ?? 0 : 0;
+    const traceTurns = () => p.detailsMode === "background" ? backgroundTraceTurns : currentResult.usage.turns;
+    const activeTraceStatus = () => p.detailsMode === "background"
+        ? activeBackgroundTraceStatus(currentResult.status) : currentResult.status || "thinking";
     const markActivity = (kind: string) => {
         lastActivityAt = Date.now();
         lastActivityKind = kind;
@@ -857,9 +876,9 @@ export async function driveChildToSettle(p: ChildRunCoreParams): Promise<void> {
 
         markActivity("child_ready");
         setLiveSubagentTraceStatus(p.effectiveParentSessionId, String(childId), {
-            status: currentResult.status || "thinking",
+            status: activeTraceStatus(),
             done: false,
-            turns: currentResult.usage.turns,
+            turns: traceTurns(),
         });
         // 恢复路径的增量统计界：fork 继承历史的 usage/turns 已在原失败调用的工具
         // 结果里计入（aggregateResultUsage → pi.usage.tools），再次计入会双重累计；
@@ -901,9 +920,9 @@ export async function driveChildToSettle(p: ChildRunCoreParams): Promise<void> {
                     total,
                     baseOffset,
                     entries: addedEntries,
-                    status: currentResult.status || "thinking",
+                    status: activeTraceStatus(),
                     done: false,
-                    turns: currentResult.usage.turns,
+                    turns: traceTurns(),
                 });
             } catch (error) {
                 getSubagentContext().log.warn(`[subagents] trace push failed (child=${String(childId)}): ${error instanceof Error ? error.message : String(error)}`);
@@ -918,9 +937,9 @@ export async function driveChildToSettle(p: ChildRunCoreParams): Promise<void> {
                 p.emitTrace({
                     subId: String(childId),
                     ...delta,
-                    status: currentResult.status || "thinking",
+                    status: activeTraceStatus(),
                     done: false,
-                    turns: currentResult.usage.turns,
+                    turns: traceTurns(),
                 });
             } catch (error) {
                 // 推送失败只告警：轨迹是辅助展示面，绝不影响 run 主流程
@@ -928,10 +947,11 @@ export async function driveChildToSettle(p: ChildRunCoreParams): Promise<void> {
             }
         };
         const syncLiveStatus = () => {
+            if (p.detailsMode === "background") backgroundTraceTurns = currentResult.usage.turns;
             setLiveSubagentTraceStatus(p.effectiveParentSessionId, String(childId), {
-                status: currentResult.status || "thinking",
+                status: activeTraceStatus(),
                 done: false,
-                turns: currentResult.usage.turns,
+                turns: traceTurns(),
             });
         };
         const applyFullProgressAndTrace = (full: readonly EntryRecord[]) => {
@@ -1047,6 +1067,7 @@ export async function driveChildToSettle(p: ChildRunCoreParams): Promise<void> {
         // 正序前 inheritedEntryCount 条即继承历史）；创建路径 inheritedEntryCount=0 全量。
         let scopedRecords = inheritedEntryCount > 0 ? records.slice(inheritedEntryCount) : records;
         if (p.detailsMode === "background") {
+            backgroundTraceTurns = summarizeChildEntries(records).turns;
             // Another accepted send may have settled or started since this receipt. Never
             // attribute the child's whole transcript or a newer reply to this submission.
             const first = settled.entry;
@@ -1149,25 +1170,40 @@ export async function driveChildToSettle(p: ChildRunCoreParams): Promise<void> {
         if (stallTimer) { clearInterval(stallTimer); stallTimer = null; }
         if (p.signal) p.signal.removeEventListener("abort", onAbort);
 
-        const terminalStatus = currentResult.status || "completed";
-        const terminalTurns = currentResult.usage.turns;
-        setLiveSubagentTraceStatus(p.effectiveParentSessionId, String(childId), {
-            status: terminalStatus,
-            done: true,
-            turns: terminalTurns,
-        });
-        try {
-            p.emitTrace?.({
-                subId: String(childId),
-                total: traceEmittedCount,
-                baseOffset: traceEmittedCount,
-                entries: [],
+        let traceDone = true;
+        let publishTrace = true;
+        if (p.detailsMode === "background") {
+            try {
+                traceDone = !await api.commit(async tx => isBackgroundTraceBusy(
+                    await tx.doc(LiveDoc, childId), await tx.doc(InboxDoc, childId),
+                ), ctx);
+            } catch {
+                // A marked/closed reporter cannot prove its child is idle.
+                // The durable GET path remains the authority in this case.
+                publishTrace = false;
+            }
+        }
+        if (publishTrace) {
+            const terminalStatus = traceDone ? currentResult.status || "completed" : "running";
+            const terminalTurns = traceTurns();
+            setLiveSubagentTraceStatus(p.effectiveParentSessionId, String(childId), {
                 status: terminalStatus,
-                done: true,
+                done: traceDone,
                 turns: terminalTurns,
             });
-        } catch (error) {
-            getSubagentContext().log.warn(`[subagents] terminal trace push failed (child=${String(childId)}): ${error instanceof Error ? error.message : String(error)}`);
+            try {
+                p.emitTrace?.({
+                    subId: String(childId),
+                    total: traceEmittedCount,
+                    baseOffset: traceEmittedCount,
+                    entries: [],
+                    status: terminalStatus,
+                    done: traceDone,
+                    turns: terminalTurns,
+                });
+            } catch (error) {
+                getSubagentContext().log.warn(`[subagents] terminal trace push failed (child=${String(childId)}): ${error instanceof Error ? error.message : String(error)}`);
+            }
         }
 
         // 释放大对象引用，帮助 GC 尽早回收

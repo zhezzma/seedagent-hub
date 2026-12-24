@@ -9,7 +9,7 @@ import { isFamiliarWakeRunning, type FamiliarWakeInput } from "./wake.js";
 export function buildFamiliarWakeTool(): ToolRegistration {
     return defineTool({
         name: "familiar_wake",
-        description: "管理伴生灵的主动唤醒。仅按用户明确授权创建计划（单次或重复），可查询、暂停、恢复、取消。主动唤醒的任务不得自建新计划。重复最短5分钟；换绑后需显式恢复计划。",
+        description: "管理陪伴精灵的主动唤醒。仅按用户明确授权创建计划（单次或重复），可查询、暂停、恢复、取消。主动唤醒的任务不得自建新计划。重复最短5分钟；换绑后需显式恢复计划。",
         parameters: Type.Object({
             action: Type.Union([Type.Literal("list"), Type.Literal("create"), Type.Literal("pause"), Type.Literal("resume"), Type.Literal("cancel")]),
             id: Type.Optional(Type.String()),
@@ -23,7 +23,7 @@ export function buildFamiliarWakeTool(): ToolRegistration {
             const ctx = getFamiliarContext();
             const sessionId = await resolveCurrentSessionId(api, context, ctx);
             try {
-                if (!sessionId || readFamiliarConfig(ctx).sessionId !== sessionId) throw new Error("当前会话不是伴生灵会话");
+                if (!sessionId || readFamiliarConfig(ctx).sessionId !== sessionId) throw new Error("当前会话不是陪伴精灵会话");
                 if (isFamiliarWakeRunning(sessionId, ctx) && (args.action === "create" || args.action === "resume")) throw new Error("主动唤醒不能创建或恢复计划");
                 const plans = await manageFamiliarWake(args, ctx);
                 if (args.action !== "list") await refreshActivityTaskObservations(ctx, true);

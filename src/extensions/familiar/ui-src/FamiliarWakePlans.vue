@@ -131,7 +131,7 @@ async function cancel(plan: Plan) {
             <p class="text-xs text-base-content/65">{{ tr("仅在本机服务运行时执行。", "Runs while the local service is on.") }}</p>
             <p v-if="error" class="text-error break-words">{{ error }} <button type="button" class="btn btn-sm btn-ghost" @click="load">{{ tr("重试", "Retry") }}</button></p>
             <p v-else-if="loading && !plans.length" class="py-8 text-center text-base-content/55">{{ tr("加载中…", "Loading…") }}</p>
-            <p v-else-if="!plans.length" class="py-8 text-center text-base-content/55">{{ tr("暂无计划。创建计划后，伴生灵会按时间执行。", "No plans yet. Create one to wake Familiar at a chosen time.") }}</p>
+            <p v-else-if="!plans.length" class="py-8 text-center text-base-content/55">{{ tr("暂无计划。创建计划后，陪伴精灵会按时间执行。", "No plans yet. Create one to wake Familiar at a chosen time.") }}</p>
             <article v-for="plan in plans" :key="plan.id" class="border-b border-base-300/70 pb-2">
                 <button type="button" class="flex min-h-14 w-full items-center gap-3 text-left py-2 hover:bg-base-200/70 rounded-lg" :aria-expanded="expandedId === plan.id" @click="expandedId = expandedId === plan.id ? '' : plan.id; resumeId = ''">
                     <span class="min-w-0 flex-1">

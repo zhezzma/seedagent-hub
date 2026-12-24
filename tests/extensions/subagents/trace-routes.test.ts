@@ -5,7 +5,7 @@
  */
 import { Hono } from "hono";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { defineDoc, LiveDoc, type ConversationId, type EntryRecord, type RunFailure } from "@earendil-works/pi-durable";
+import { defineDoc, InboxDoc, LiveDoc, type ConversationId, type EntryRecord, type RunFailure } from "@earendil-works/pi-durable";
 import type { ExtensionContext } from "@seedagent/sdk";
 import { setSubagentContext } from "@/extensions/subagents/ctx.js";
 import { SubagentProfile, type SubagentProfileState } from "@/extensions/subagents/subagent-docs.js";
@@ -23,6 +23,8 @@ interface FakeSubagentConv {
     id: number;
     profile?: SubagentProfileState;
     live?: { run?: unknown; runFailure?: Pick<RunFailure, "reason"> };
+    inbox?: { items: { mode: "followUp" }[] };
+    promoteOnSnapshot?: boolean;
     /** 时间正序（模拟真实对话顺序）；entries() 按 pi-durable 约定倒序翻页返回 */
     entries: EntryRecord[];
 }
@@ -70,7 +72,16 @@ beforeEach(() => {
                         const conv = state.conversations.get(Number(id));
                         if (!conv) return undefined;
                         if (token === SubagentProfile) return conv.profile;
-                        if (token === LiveDoc) return conv.live;
+                        if (token === LiveDoc || token === InboxDoc) {
+                            const value = token === LiveDoc ? conv.live : conv.inbox;
+                            if (conv.promoteOnSnapshot) {
+                                conv.promoteOnSnapshot = false;
+                                // Simulate the native atomic queue -> run commit between HTTP snapshots.
+                                conv.inbox = { items: [] };
+                                conv.live = { run: { id: "promoted" } };
+                            }
+                            return value;
+                        }
                         return undefined;
                     },
                     conversation: async (id: ConversationId) => {
@@ -151,6 +162,24 @@ beforeEach(() => {
 });
 
 describe("GET /sessions/:sessionId/subagents/:subId", () => {
+    it("background status remains running across native queue promotion between snapshots", async () => {
+        const fixture = (): FakeSubagentConv => ({
+            id: SUB_ID,
+            profile: { ...makeProfile(PARENT), slot: "bg:anchor" },
+            inbox: { items: [{mode:"followUp"}] },
+            promoteOnSnapshot: true,
+            entries: [makeEntry(1,{role:"user",content:[{type:"text",text:"q"}]}),
+                makeEntry(2,{role:"assistant",content:[{type:"text",text:"a"}],stopReason:"endTurn"})],
+        });
+        state.conversations.set(SUB_ID,fixture());
+        const app=createSubagentTraceRoutes();
+        const detail=await request(app,`/sessions/${PARENT}/subagents/${SUB}`);
+        expect((await detail.json()).payload).toMatchObject({status:"running",done:false,turns:1});
+        state.conversations.set(SUB_ID,fixture());
+        const list=await request(app,`/sessions/${PARENT}/subagents`);
+        expect((await list.json()).payload.subagents).toEqual(expect.arrayContaining([expect.objectContaining({running:true,status:"running"})]));
+    });
+
     it("直读 durable SQLite：过滤空 model 条目，offset/total 按消息 entry 计数", async () => {
         const userMsg = { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1000 };
         const assistantMsg = { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "endTurn", timestamp: 2000 };

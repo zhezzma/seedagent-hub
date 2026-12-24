@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -205,6 +205,38 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
     afterEach(() => {
         setFamiliarContext(undefined);
     });
+    it("only resolves registered file references for the current familiar session, without altering activities", async () => {
+        const { sessionId } = await ensureFamiliarSession({ agentId: "main", name: "Dot" }, h.ctx);
+        const workspace = h.ctx.paths.resolveWorkspaceDir(h.ctx.agents.load("main"));
+        mkdirSync(join(workspace, "familiar"), { recursive: true });
+        // The bound workspace differs from the agent default data directory.
+        mkdirSync(h.ctx.paths.agentWorkspaceDir("main"), { recursive: true });
+        writeFileSync(join(h.ctx.paths.agentWorkspaceDir("main"), "note.md"), "wrong root");
+        writeFileSync(join(workspace, "note.md"), "note");
+        writeFileSync(join(workspace, "unregistered.md"), "not registered");
+        const absolute = join(h.root, "artifact.txt");
+        writeFileSync(absolute, "artifact");
+        await publishFamiliarFile({ path: absolute, label: "Artifact", description: "test" }, h.ctx);
+        await mutateActivitiesState(cur => {
+            const { nextState, activity } = applyCreateActivity(cur, { title: "References", files: ["familiar", "note.md", "missing.md", "../../artifact.txt"] });
+            return { nextState, result: activity, changed: true };
+        }, h.ctx);
+        const before = readActivitiesStateSync(h.ctx);
+        const app = createFamiliarRoutes();
+        const read = async (path: string, sid = sessionId) => {
+            const result = await app.request(`/files/resolve?path=${encodeURIComponent(path)}&sessionId=${encodeURIComponent(sid)}`);
+            expect(result.status).toBe(200);
+            return (await result.json()).payload;
+        };
+        expect(await read("familiar")).toEqual({ kind: "directory" });
+        expect(await read("note.md")).toEqual({ kind: "file", path: realpathSync(join(workspace, "note.md")) });
+        expect(await read(absolute)).toEqual({ kind: "file", path: realpathSync(absolute) });
+        expect(await read("missing.md")).toEqual({ kind: "unavailable" });
+        expect(await read("unregistered.md")).toEqual({ kind: "unavailable" });
+        expect(await read("../../artifact.txt")).toEqual({ kind: "unavailable" });
+        expect(await read("note.md", "old-session")).toEqual({ kind: "unavailable" });
+        expect(readActivitiesStateSync(h.ctx)).toEqual(before);
+    });
 
     it("注册 familiar_activity 与 familiar_memory 工具及 beforeRequest 钩子", () => {
         const reg = createRegistry();
@@ -217,7 +249,7 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         ]);
     });
 
-    it("仅伴生灵主会话拦截前台及省略 mode 的子代理调用", async () => {
+    it("仅陪伴精灵主会话拦截前台及省略 mode 的子代理调用", async () => {
         const current = await ensureFamiliarSession({ agentId: "main", name: "Dot" }, h.ctx);
         const conversationId = Number(current.sessionId.split("-").pop());
         const handler = familiarExtension.hooks!.find(h => h.task === "pi.tool")!.handlers.beforeTool!;
@@ -325,7 +357,7 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         expect(String(injected![0]!.content)).toContain("<familiar_runtime_context>");
     });
 
-    it("工具面严格隔离普通会话，且在伴生灵会话中完整支持活动与独立记忆读写检索", async () => {
+    it("工具面严格隔离普通会话，且在陪伴精灵会话中完整支持活动与独立记忆读写检索", async () => {
         const ensured = await ensureFamiliarSession({ agentId: "main", name: "Dot" }, h.ctx);
         const convId = Number(ensured.sessionId.split("-").pop());
 
@@ -339,7 +371,7 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         const deniedMem = await memTool.execute({ action: "overview" }, regularApi, BACKGROUND_CONTEXT);
         expect((deniedMem.details as { error?: string }).error).toBe("not_familiar_session");
 
-        // 伴生灵会话正常执行
+        // 陪伴精灵会话正常执行
         const famApi = { conversationId: convId, __agentId: "main" } as never;
         const created = await actTool.execute(
             {
@@ -527,7 +559,7 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
 
         expect(pkg.pi.id).toBe("familiar");
         expect(pkg.pi.sessionOrigins.familiar?.hiddenFromListings).toBe(true);
-        // 严禁设置 bindOwner: true（伴生灵使用原生隐藏会话，无 SessionDriver；设 bindOwner 会触发 503 missingDriver）
+        // 严禁设置 bindOwner: true（陪伴精灵使用原生隐藏会话，无 SessionDriver；设 bindOwner 会触发 503 missingDriver）
         expect(pkg.pi.sessionOrigins.familiar?.bindOwner).not.toBe(true);
 
         const slots = pkg.pi.views.map((v) => v.slot);

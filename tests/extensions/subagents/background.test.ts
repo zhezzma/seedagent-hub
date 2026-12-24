@@ -39,6 +39,8 @@ import {
 } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { getLiveSubagentTraceStatus, setLiveSubagentTraceStatus } from "@/extensions/subagents/executor.js";
+import { createSubagentTraceRoutes } from "@/extensions/subagents/server-routes.js";
 import { sendInteraction, readInteraction } from "@/extensions/subagents/interaction.js";
 
 const configManager = {
@@ -194,6 +196,7 @@ function routeResponses(routes: RouteMap, hangOnToolResult?: Promise<void>, hold
             : last.content;
         const text = content.flatMap((part: { type: string; text?: string }) =>
             part.type === "text" ? [part.text ?? ""] : []).join("");
+        if (text === "slow first") await new Promise(resolve => setTimeout(resolve,250));
         if (holdText && text === holdText && hangOnToolResult) {
             await Promise.race([
                 hangOnToolResult,
@@ -1243,6 +1246,45 @@ describe("native background interaction receipts", () => {
             expect(a!.id).not.toBe(b!.id);
             expect(JSON.stringify(a!.model)).toContain("fresh answer");
             expect(JSON.stringify(b!.model)).toContain("second answer");
+            const app = createSubagentTraceRoutes();
+            const tracePath = `/sessions/${sessionId}/subagents/${childId}`;
+            const readTrace = async () => {
+                const res = await app.request(tracePath);
+                expect(res.status).toBe(200);
+                return (await res.json()).payload;
+            };
+            expect(await until(async () => (await readTrace()).done === true)).toBe(true);
+            expect(await readTrace()).toMatchObject({ done: true, turns: 3 });
+            expect(getLiveSubagentTraceStatus(sessionId,String(childId))?.turns).toBe(3);
+            // A cold/expired cache must yield the same cumulative turns.
+            const clock = vi.spyOn(Date,"now").mockReturnValue(Date.now()+31*60_000);
+            expect(getLiveSubagentTraceStatus(sessionId,String(childId))).toBeUndefined();
+            clock.mockRestore();
+            expect(await readTrace()).toMatchObject({ done:true, turns:3 });
+
+            // The second native follow-up is still running when the first reporter settles.
+            expect(await send("trace-first","slow first")).toMatchObject({ok:true});
+            expect(await until(async()=> (await harness.commit(tx=>tx.submissionByRequest(childId,"bg-ui:trace-first"),CTX))?.status==="placed")).toBe(true);
+            expect(await send("trace-second","hold child")).toMatchObject({ok:true});
+            expect(await until(async()=>{
+                const first=await harness.commit(tx=>tx.submissionByRequest(childId,"bg-ui:trace-first"),CTX);
+                const second=await harness.commit(tx=>tx.submissionByRequest(childId,"bg-ui:trace-second"),CTX);
+                return first?.status==="done" && second?.status==="placed";
+            })).toBe(true);
+            await new Promise(resolve=>setTimeout(resolve,150));
+            expect(getLiveSubagentTraceStatus(sessionId,String(childId))).toMatchObject({done:false,turns:4});
+            expect(await readTrace()).toMatchObject({done:false,turns:4});
+            // The HTTP path must not trust an obsolete terminal cache from a prior reporter.
+            setLiveSubagentTraceStatus(sessionId,String(childId),{status:"completed",done:true,turns:1});
+            expect(await readTrace()).toMatchObject({done:false,status:"running",turns:4});
+            setLiveSubagentTraceStatus(sessionId,String(childId),{status:"aborted",done:false,turns:4});
+            expect(await readTrace()).toMatchObject({done:false,status:"running",turns:4});
+            const list = await app.request(`/sessions/${sessionId}/subagents`);
+            expect(list.status).toBe(200);
+            expect((await list.json()).payload.subagents).toEqual(expect.arrayContaining([expect.objectContaining({running:true,status:"running"})]));
+            expect(await stopBackgroundAgent(sessionId,"reader")).toMatchObject({ok:true});
+            expect(await until(async() => (await readTrace()).done === true)).toBe(true);
+
 
             // Stop after an input is actually placed must abort the native run.
             expect(await send("placed", "hold child")).toMatchObject({ok:true});

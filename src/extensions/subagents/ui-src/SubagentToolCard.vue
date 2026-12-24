@@ -40,6 +40,12 @@ let timer: ReturnType<typeof setInterval> | null = null;
 
 const mode = computed(() => props.details?.mode);
 const isBackground = computed(() => mode.value === "background");
+// Completed background tool calls record a submission snapshot, not the child’s live status.
+const submittedAction = computed(() => {
+    if (!isBackground.value || props.state !== "success") return undefined;
+    const action = props.details?.action;
+    return action === "spawn" || action === "send" ? action : undefined;
+});
 const cardAborted = computed(() => props.state === "error" && isToolCardAborted(props.result, props.errorMessage));
 const fallbackTask = computed(() => extractSubagentTask(props.args));
 
@@ -80,6 +86,12 @@ onUnmounted(() => {
 });
 
 const headerText = computed(() => {
+    if (sortedRows.value.length > 0 && submittedAction.value) {
+        const row = sortedRows.value[0];
+        const label = row.displayName || row.bgName || row.agent;
+        const status = submittedAction.value === "spawn" ? tr("已启动", "Started") : tr("已提交", "Submitted");
+        return [props.toolName + ":", label, status].filter(Boolean).join(" ");
+    }
     if (sortedRows.value.length > 0) {
         return formatAgentCardStatusText(
             props.toolName,
@@ -189,7 +201,7 @@ function openRowTrace(row?: AgentRowLike) {
                     <!-- 右侧固定元信息组：窄屏下保持完整可见，不被长代理名挤出容器 -->
                     <div class="ml-auto flex items-center gap-1.5 shrink-0">
                         <span :class="statusColorClass(row.status)">
-                            {{ getStatusLabel(row.status, ctx.locale) }}
+                            {{ submittedAction === "spawn" ? tr("启动时：", "At start: ") : submittedAction === "send" ? tr("提交时：", "At send: ") : "" }}{{ getStatusLabel(row.status, ctx.locale) }}
                         </span>
                         <span v-if="row.usage?.turns && row.usage.turns > 0"
                             class="badge badge-ghost badge-xs font-mono opacity-70">

@@ -1,14 +1,16 @@
 /**
- * file-store.ts — 伴生灵独立文件账本。
+ * file-store.ts — 陪伴精灵独立文件账本。
  *
  * 独立落盘于 <DATA_DIR>/extension-data/familiar/files.json，只登记明确发布给用户的实际成果文件，脱离具体会话与 Agent 生命周期持久保留。
  */
 import { existsSync, readFileSync, statSync, realpathSync } from "node:fs";
-import { join, isAbsolute, normalize } from "node:path";
+import { join, isAbsolute, normalize, resolve, relative, sep } from "node:path";
 import type { ExtensionContext } from "@seedagent/sdk";
 import { writeFileAtomicAsync } from "../../shared/atomic-write.js";
 import { getFamiliarContext } from "./ctx.js";
 import type { FamiliarFileItem } from "./types.js";
+import { readActivitiesStateSync } from "./activity-store.js";
+import { readFamiliarConfig } from "./config.js";
 
 const MAX_FILES = 300;
 function fileKey(path: string): string {
@@ -118,4 +120,30 @@ export async function publishFamiliarFile(
         ...(input.activityId ? { activityId: input.activityId, activityTitle: input.activityTitle } : {}), addedAt: Date.now() };
     await recordFilesToLedger([item], ctx);
     return item;
+}
+
+/** Check only already registered references; never stat an arbitrary client path. */
+export function resolveRegisteredFamiliarFile(
+    path: string,
+    sessionId: string,
+    ctx: ExtensionContext = getFamiliarContext(),
+): { kind: "file"; path: string } | { kind: "directory" | "unavailable" } {
+    const cfg = readFamiliarConfig(ctx);
+    if (!path || !sessionId || cfg.sessionId !== sessionId || !cfg.boundAgentId) return { kind: "unavailable" };
+    const registered = readFileLedgerSync(ctx).some(item => item.path === path)
+        || readActivitiesStateSync(ctx).activities.some(activity => activity.files?.some(item => item.path === path));
+    if (!registered) return { kind: "unavailable" };
+    try {
+        const root = isAbsolute(path) ? undefined : realpathSync(ctx.paths.resolveWorkspaceDir(ctx.agents.load(cfg.boundAgentId)));
+        const target = root ? resolve(root, path) : normalize(path);
+        const canonical = realpathSync(target);
+        if (root) {
+            const rel = relative(root, canonical);
+            if (isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep)) return { kind: "unavailable" };
+        }
+        const st = statSync(canonical, { throwIfNoEntry: false });
+        if (st?.isDirectory()) return { kind: "directory" };
+        if (st?.isFile()) return { kind: "file", path: canonical };
+    } catch { /* missing, inaccessible or unsafe relative reference */ }
+    return { kind: "unavailable" };
 }

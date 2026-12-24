@@ -1,5 +1,5 @@
 /**
- * avatars.ts — 伴生灵原创像素风形象预设（纯 SVG，零外部依赖）与自定义头像压缩工具。
+ * avatars.ts — 陪伴精灵原创像素风形象预设（纯 SVG，零外部依赖）与自定义头像压缩工具。
  */
 import type { AvatarPresetId, FamiliarAvatarId } from "../types.js";
 

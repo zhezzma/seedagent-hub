@@ -14,13 +14,15 @@
  */
 import { Hono, type Context } from "hono";
 import { BACKGROUND_CONTEXT, type Context as ChordContext } from "@earendil-works/chord/context";
-import { LiveDoc, type ConversationId, type Cursor, type EntryRecord, type RunFailure } from "@earendil-works/pi-durable";
+import { InboxDoc, LiveDoc, type ConversationId, type Cursor, type EntryRecord, type RunFailure } from "@earendil-works/pi-durable";
 import { fail, reply } from "@seedagent/sdk";
 import { getSubagentContext, isAgentConfigNotFoundError } from "./ctx.js";
 import {
     deriveSubagentTraceStatus,
     extractTraceEntries,
     getLiveSubagentTraceStatus,
+    isBackgroundTraceBusy,
+    activeBackgroundTraceStatus,
     mapWithConcurrency,
     statusFromRunFailure,
 } from "./executor.js";
@@ -116,8 +118,16 @@ export function createSubagentTraceRoutes(): Hono {
                         if (!profile || !profile.subagentId || profile.parentSessionId !== sessionId) return null;
                         const subId = String(id);
                         const liveStatus = getLiveSubagentTraceStatus(sessionId, subId);
-                        const live = liveStatus ? undefined : await harness.snapshot(LiveDoc, id, CTX);
-                        const { running, status } = deriveLightweightListStatus(liveStatus, live);
+                        const background = profile.slot.startsWith("bg:");
+                        // Read inbox before LiveDoc: a queued input promoted between
+                        // reads is visible in at least one sample.
+                        const inbox = background ? await harness.snapshot(InboxDoc, id, CTX) : undefined;
+                        const live = background || !liveStatus ? await harness.snapshot(LiveDoc, id, CTX) : undefined;
+                        const { running, status } = background
+                            ? isBackgroundTraceBusy(live, inbox)
+                                ? { running: true, status: activeBackgroundTraceStatus(liveStatus?.done ? undefined : liveStatus?.status) }
+                                : { running: false, status: statusFromRunFailure(live?.runFailure) ?? (liveStatus?.done ? liveStatus.status : undefined) }
+                            : deriveLightweightListStatus(liveStatus, live);
                         return {
                             subagentSessionId: subId,
                             file: `durable:${subId}`,
@@ -171,7 +181,13 @@ export function createSubagentTraceRoutes(): Hono {
 
                 const liveStatus = getLiveSubagentTraceStatus(sessionId, subId);
                 let statusMeta: { status: string; done: boolean; turns: number };
-                if (liveStatus) {
+                if (profile.slot.startsWith("bg:")) {
+                    const inbox = await harness.snapshot(InboxDoc, childId, CTX);
+                    const live = await harness.snapshot(LiveDoc, childId, CTX);
+                    const busy = isBackgroundTraceBusy(live, inbox);
+                    statusMeta = deriveSubagentTraceStatus(records, busy, live?.runFailure);
+                    if (busy) statusMeta.status = activeBackgroundTraceStatus(liveStatus?.done ? undefined : liveStatus?.status);
+                } else if (liveStatus) {
                     statusMeta = { status: liveStatus.status, done: liveStatus.done, turns: liveStatus.turns };
                 } else {
                     const live = await harness.snapshot(LiveDoc, childId, CTX);

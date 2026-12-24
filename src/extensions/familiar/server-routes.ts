@@ -25,7 +25,7 @@ import {
     writeFamiliarConfig,
 } from "./config.js";
 import { getFamiliarContext } from "./ctx.js";
-import { removeFileFromLedger } from "./file-store.js";
+import { removeFileFromLedger, resolveRegisteredFamiliarFile } from "./file-store.js";
 import {
     appendMemoryFact,
     listFamiliarMemoryRecords,
@@ -107,7 +107,7 @@ export function createFamiliarRoutes(): Hono {
         }
     });
 
-    /** POST /ensure — 唤醒或首次初始化伴生灵隐藏会话。 */
+    /** POST /ensure — 唤醒或首次初始化陪伴精灵隐藏会话。 */
     app.post("/ensure", async (c) => {
         try {
             const body = await readJsonBody(c);
@@ -168,7 +168,7 @@ export function createFamiliarRoutes(): Hono {
                 return fail(c, "请选择要绑定的目标智能体。", 400);
             }
             if (body.confirmClear !== true) {
-                return fail(c, "切换绑定智能体会清空当前伴生灵聊天记录，请确认后再操作。", 400);
+                return fail(c, "切换绑定智能体会清空当前陪伴精灵聊天记录，请确认后再操作。", 400);
             }
             const extraPatch = buildProfilePatch(body);
             const result = await rebindFamiliarAgent(agentId, extraPatch);
@@ -188,12 +188,12 @@ export function createFamiliarRoutes(): Hono {
         }
     });
 
-    /** POST /clear — 清空当前伴生灵聊天记录（保留绑定 Agent 及独立记忆与活动）。 */
+    /** POST /clear — 清空当前陪伴精灵聊天记录（保留绑定 Agent 及独立记忆与活动）。 */
     app.post("/clear", async (c) => {
         try {
             const body = await readJsonBody(c);
             if (body.confirmClear !== true) {
-                return fail(c, "清空伴生灵聊天记录需要显式确认。", 400);
+                return fail(c, "清空陪伴精灵聊天记录需要显式确认。", 400);
             }
             const result = await clearFamiliarSessionHistory();
             const state = await buildFamiliarStatePayload({
@@ -247,7 +247,7 @@ export function createFamiliarRoutes(): Hono {
 
             if (isSwitchingAgent) {
                 if (body.confirmRebind !== true) {
-                    return fail(c, "切换绑定智能体将清空伴生灵当前的聊天记录，请先确认。", 400);
+                    return fail(c, "切换绑定智能体将清空陪伴精灵当前的聊天记录，请先确认。", 400);
                 }
                 const rebound = await rebindFamiliarAgent(requestedAgentId, patch, ctx);
                 const state = await buildFamiliarStatePayload({ includeMemory: true, includeCapabilities: true, rebound: true }, ctx);
@@ -510,6 +510,14 @@ export function createFamiliarRoutes(): Hono {
         try {
             const files = await collectFamiliarFiles();
             return reply(c, { files });
+        } catch (err) {
+            return fail(c, err instanceof Error ? err.message : String(err), 500);
+        }
+    });
+
+    app.get("/files/resolve", (c) => {
+        try {
+            return reply(c, resolveRegisteredFamiliarFile(c.req.query("path") ?? "", c.req.query("sessionId") ?? ""));
         } catch (err) {
             return fail(c, err instanceof Error ? err.message : String(err), 500);
         }

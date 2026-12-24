@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * FamiliarPanel.vue — 伴生灵核心侧边栏/抽屉（对齐 Dot 的「活动 / 记忆 / 文件 / 自定义」体验）。
+ * FamiliarPanel.vue — 陪伴精灵核心侧边栏/抽屉（对齐 Dot 的「活动 / 记忆 / 文件 / 自定义」体验）。
  * 活动、记忆与文件全部独立持久化于扩展数据目录（extension-data/familiar/），跨会话与换绑保留。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
@@ -65,6 +65,34 @@ const appendingStep = ref(false);
 const addingStep = ref(false);
 const activityBusy = ref(false);
 const removingFile = ref(false);
+const openingFile = ref(false);
+let filePanelDisposed = false;
+
+async function openFamiliarFile(path: string) {
+    const sessionId = config.value?.sessionId;
+    if (openingFile.value || !sessionId || ctx.session.key !== sessionId) return;
+    openingFile.value = true;
+    const isCurrent = () => !filePanelDisposed && ctx.session.key === sessionId && config.value?.sessionId === sessionId;
+    try {
+        const result = await ctx.api.ext<{ kind: "file" | "directory" | "unavailable"; path?: string }>(
+            `/files/resolve?path=${encodeURIComponent(path)}&sessionId=${encodeURIComponent(sessionId)}`, { silent: true },
+        );
+        if (!isCurrent()) return;
+        if (result.kind === "directory") {
+            ctx.ui.toast.info(tr("这是目录引用，不能作为文件预览。", "This reference is a folder, not a previewable file."));
+            return;
+        }
+        if (result.kind !== "file" || !result.path) {
+            ctx.ui.toast.error(tr("此文件不可用，请检查路径。", "This file is unavailable. Check the path."));
+            return;
+        }
+        if (await ctx.ui.openWorkspaceFile(result.path) && isCurrent()) ctx.ui.closeSelf?.();
+    } catch (err) {
+        if (isCurrent()) ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+        openingFile.value = false;
+    }
+}
 
 // ─── 独立记忆：检索 / 速记 / 白盒编辑 ──────────────────────────────────────
 const memSearchQuery = ref("");
@@ -398,7 +426,7 @@ async function addQuickMemory() {
         quickMemContent.value = "";
         showQuickMemory.value = false;
         await store.refreshMemory(ctx);
-        ctx.ui.toast.success(tr("已写入伴生灵独立记忆", "Saved to Familiar memory"));
+        ctx.ui.toast.success(tr("已写入陪伴精灵独立记忆", "Saved to Familiar memory"));
     } catch (err) {
         ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -590,7 +618,7 @@ async function saveCustomProfile() {
         } else if (await store.refreshState(ctx, { silent: true })) {
             syncCustomFormFromConfig(true);
         }
-        ctx.ui.toast.success(tr("伴生灵设置已更新", "Familiar profile saved"));
+        ctx.ui.toast.success(tr("陪伴精灵设置已更新", "Familiar profile saved"));
     } catch (err) {
         ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -605,7 +633,7 @@ async function clearConversationRecords() {
     const ok = await ctx.ui.confirm({
         title: tr("清空聊天记录", "Clear Chat History"),
         message: tr(
-            "清空后会重置当前伴生灵的聊天记录并开启新对话；伴生灵独立存储的长期记忆、活动时间线、文件账本与人设会完整保留。确定继续吗？",
+            "清空后会重置当前陪伴精灵的聊天记录并开启新对话；陪伴精灵独立存储的长期记忆、活动时间线、文件账本与人设会完整保留。确定继续吗？",
             "This clears the current Familiar chat transcript and starts a fresh thread. Independent memory, activities, files, and persona are preserved. Continue?",
         ),
         confirmText: tr("确认清空聊天记录", "Clear Chat"),
@@ -617,7 +645,7 @@ async function clearConversationRecords() {
             body: { confirmClear: true },
         });
         await store.refreshState(ctx, { silent: true });
-        ctx.ui.toast.success(tr("已清空伴生灵聊天记录", "Familiar chat history cleared"));
+        ctx.ui.toast.success(tr("已清空陪伴精灵聊天记录", "Familiar chat history cleared"));
         if (res?.sessionId) {
             ctx.ui.navigate(`/chat/${encodeURIComponent(res.sessionId)}`);
             ctx.ui.closeSelf?.();
@@ -637,6 +665,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+    filePanelDisposed = true;
     memoryEditorDisposed = true;
     if (memoryDialog.value?.open) memoryDialog.value.close();
     editingMem.value = null;
@@ -794,7 +823,7 @@ onBeforeUnmount(() => {
                         :key="f.path"
                         type="button"
                         class="btn btn-sm btn-ghost gap-2 max-w-full"
-                        @click="ctx.ui.openWorkspaceFile(f.path)"
+                        :disabled="openingFile" @click="openFamiliarFile(f.path)"
                     >
                         <DocumentTextIcon class="w-3 h-3 shrink-0" />
                         <span class="truncate max-w-[200px]">{{ f.label || f.path }}</span>
@@ -911,7 +940,7 @@ onBeforeUnmount(() => {
                 <p class="text-xs max-w-[220px] leading-relaxed">
                     {{
                         tr(
-                            "暂无跟踪中的活动。你在主线里布置跨步骤或后台验收任务时，伴生灵会自动在这里建档并独立持久化保存。",
+                            "暂无跟踪中的活动。你在主线里布置跨步骤或后台验收任务时，陪伴精灵会自动在这里建档并独立持久化保存。",
                             "No activities yet. Multi-step or background tasks assigned in chat are tracked here independently.",
                         )
                     }}
@@ -989,13 +1018,13 @@ onBeforeUnmount(() => {
             <div v-if="store.files.value.length === 0" class="py-12 text-center flex flex-col items-center gap-2 text-base-content/50">
                 <FolderOpenIcon class="w-7 h-7 opacity-40" />
                 <p class="text-xs max-w-[220px] leading-relaxed">
-                    {{ tr("暂无交付成果。伴生灵发布的文档、图片、演示等会显示在这里。", "Documents, images and demos explicitly delivered by Familiar appear here.") }}
+                    {{ tr("暂无交付成果。陪伴精灵发布的文档、图片、演示等会显示在这里。", "Documents, images and demos explicitly delivered by Familiar appear here.") }}
                 </p>
             </div>
             <div v-for="item in store.files.value" :key="item.path"
                 class="border-b border-base-300/70 flex items-center gap-1">
                 <button type="button" class="min-w-0 flex-1 flex items-start gap-2.5 px-3 py-3 text-left hover:bg-base-200/70 rounded-xl cursor-pointer"
-                    @click="ctx.ui.openWorkspaceFile(item.path)">
+                    :disabled="openingFile" @click="openFamiliarFile(item.path)">
                     <DocumentTextIcon class="w-5 h-5 text-primary shrink-0 mt-0.5" />
                     <div class="min-w-0 flex-1">
                         <div class="text-sm font-medium truncate">{{ item.label }}</div>
@@ -1055,7 +1084,7 @@ onBeforeUnmount(() => {
                 <label class="flex flex-col gap-2">
                     <span class="text-sm font-medium">{{ tr("行为说明", "Instructions") }}</span>
                     <textarea v-model="customForm.instructions" rows="4" class="textarea textarea-bordered text-sm leading-relaxed w-full"
-                        :placeholder="tr('只在伴生灵会话生效', 'Applies only to Familiar chats')" />
+                        :placeholder="tr('只在陪伴精灵会话生效', 'Applies only to Familiar chats')" />
                 </label>
                 <button type="button" class="btn btn-sm btn-primary self-end"
                     :disabled="savingProfile || uploadingAvatar || !profileDirty" @click="saveCustomProfile">

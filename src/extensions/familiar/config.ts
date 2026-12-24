@@ -1,7 +1,7 @@
 /**
  * familiar 扩展独立持久化配置（落盘于 <DATA_DIR>/extension-data/familiar/profile.json）。
  *
- * 所有伴生灵身份信息（名称、头像预设/自定义头像文件、行为说明、绑定 Agent、活跃隐藏会话 ID、记忆开关）
+ * 所有陪伴精灵身份信息（名称、头像预设/自定义头像文件、行为说明、绑定 Agent、活跃隐藏会话 ID、记忆开关）
  * 全部独立存储在扩展专属数据目录，不再写入宿主全局 application.json。
  * 若检测到旧版写入在 application.json（ctx.config）的配置，读取或激活时自动一次性迁移并清理。
  */
@@ -266,7 +266,7 @@ function hasLegacyConfigData(raw: Record<string, unknown> | undefined): boolean 
 }
 
 /**
- * 若 extension-data/familiar/profile.json 尚不存在，但旧版 application.json（ctx.config）存在伴生灵配置，
+ * 若 extension-data/familiar/profile.json 尚不存在，但旧版 application.json（ctx.config）存在陪伴精灵配置，
  * 自动迁移到扩展专属目录并清空旧键。
  */
 export function migrateLegacyFamiliarConfigIfNeeded(ctx: ExtensionContext = getFamiliarContext()): FamiliarConfig | undefined {

@@ -20,7 +20,7 @@ const counts = computed(() => store.state.value?.counts ?? { inProgress: 0, need
 const badgeCount = computed(() => counts.value.needsAttention + counts.value.inProgress);
 
 function openFamiliarDrawer() {
-    const title = config.value?.name || tr("伴生灵", "Familiar");
+    const title = config.value?.name || tr("陪伴精灵", "Familiar");
     ctx.ui.openDrawer({
         id: "familiar-panel-drawer",
         title,
@@ -56,8 +56,8 @@ onBeforeUnmount(() => {
         v-if="isFamiliarSession"
         type="button"
         class="btn btn-ghost btn-sm btn-circle relative"
-        :title="tr('打开伴生灵面板', 'Open Familiar panel')"
-        :aria-label="tr('打开伴生灵面板', 'Open Familiar panel') + ' · ' + (config?.name || 'Dot')"
+        :title="tr('打开陪伴精灵面板', 'Open Familiar panel')"
+        :aria-label="tr('打开陪伴精灵面板', 'Open Familiar panel') + ' · ' + (config?.name || 'Dot')"
         @click="openFamiliarDrawer"
     >
         <FamiliarAvatar

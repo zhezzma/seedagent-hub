@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * FamiliarEntryPage.vue — 左侧导航「伴生灵」入口页（sidebar-page 插槽）：
+ * FamiliarEntryPage.vue — 左侧导航「陪伴精灵」入口页（sidebar-page 插槽）：
  * - 已初始化且存在可用 Agent：自动唤醒并无缝跳转至隐藏原生会话 `/chat/:sessionId`；
  * - 首次使用或原绑定 Agent 被删：呈现清爽的初始化引导页（起名 / 选像素形象 / 选绑定 Agent / 立即开启）。
  */
@@ -33,14 +33,14 @@ async function openExistingOrGuide() {
     const data = await store.refreshState(ctx);
     if (!data) {
         stage.value = "error";
-        errMsg.value = store.error.value || tr("加载伴生灵状态失败", "Failed to load Familiar status");
+        errMsg.value = store.error.value || tr("加载陪伴精灵状态失败", "Failed to load Familiar status");
         return;
     }
 
     nameInput.value = data.config.name || "Dot";
     avatarId.value = data.config.avatarId || "owl";
     instructionsInput.value = data.config.instructions || "";
-    props.setTitle?.(data.config.name || tr("伴生灵", "Familiar"));
+    props.setTitle?.(data.config.name || tr("陪伴精灵", "Familiar"));
 
     if (data.initialized && !data.boundAgentMissing) {
         await launchFamiliar(data.config.boundAgentId, false);
@@ -72,7 +72,7 @@ async function launchFamiliar(agentId: string, withFormProfile = true) {
                 : { agentId },
         });
         if (!res?.sessionId) {
-            throw new Error(tr("未能创建伴生灵会话", "Failed to create Familiar session"));
+            throw new Error(tr("未能创建陪伴精灵会话", "Failed to create Familiar session"));
         }
         await store.refreshState(ctx, { silent: true });
         ctx.ui.navigate(`/chat/${encodeURIComponent(res.sessionId)}`);
@@ -100,8 +100,8 @@ onMounted(() => {
                 <span>
                     {{
                         stage === "opening"
-                            ? tr("正在唤醒你的伴生灵…", "Waking up your Familiar…")
-                            : tr("正在连接伴生灵…", "Connecting to Familiar…")
+                            ? tr("正在唤醒你的陪伴精灵…", "Waking up your Familiar…")
+                            : tr("正在连接陪伴精灵…", "Connecting to Familiar…")
                     }}
                 </span>
             </div>
@@ -127,7 +127,7 @@ onMounted(() => {
         >
             <div class="flex flex-col items-center gap-2 text-center">
                 <FamiliarAvatar :avatar-id="avatarId" size="xl" />
-                <h2 class="text-lg font-semibold">{{ tr("唤醒你的常驻伴生灵", "Awaken Your Familiar") }}</h2>
+                <h2 class="text-lg font-semibold">{{ tr("唤醒你的常驻陪伴精灵", "Awaken Your Familiar") }}</h2>
                 <p class="text-xs text-base-content/65 leading-relaxed max-w-sm">
                     {{
                         tr(
@@ -155,7 +155,7 @@ onMounted(() => {
 
             <div class="flex flex-col gap-3">
                 <label class="flex flex-col gap-1.5">
-                    <span class="text-xs font-medium text-base-content/75">{{ tr("伴生灵名字", "Name") }}</span>
+                    <span class="text-xs font-medium text-base-content/75">{{ tr("陪伴精灵名字", "Name") }}</span>
                     <input
                         v-model="nameInput"
                         type="text"
@@ -203,7 +203,7 @@ onMounted(() => {
                     <span class="text-[11px] text-base-content/55">
                         {{
                             tr(
-                                "将复用该智能体的工作区、模型、技能、子代理与语音通话；记忆与活动独立保存，后续可在「扩展管理 → 伴生灵 → 设置」中随时换绑。",
+                                "将复用该智能体的工作区、模型、技能、子代理与语音通话；记忆与活动独立保存，后续可在「扩展管理 → 陪伴精灵 → 设置」中随时换绑。",
                                 "Reuses this agent's workspace, long-term memory, skills, subagents, and MCP. You can rebind later in Extension Settings.",
                             )
                         }}
@@ -235,7 +235,7 @@ onMounted(() => {
                 @click="launchFamiliar(selectedAgentId, true)"
             >
                 <SparklesIcon class="w-4 h-4" />
-                <span>{{ tr("开启伴生灵对话", "Start Talking") }}</span>
+                <span>{{ tr("开启陪伴精灵对话", "Start Talking") }}</span>
             </button>
         </div>
     </div>

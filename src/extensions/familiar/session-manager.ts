@@ -1,9 +1,9 @@
 /**
- * session-manager.ts — 伴生灵隐藏原生会话管理、换绑清空聊天记录、文件聚合与运行时上下文拼装。
+ * session-manager.ts — 陪伴精灵隐藏原生会话管理、换绑清空聊天记录、文件聚合与运行时上下文拼装。
  *
  * 架构边界：
  * - 隐藏会话仅承担「当前聊天流与底层 Agent 执行上下文」（工具、模型、子代理、定时任务、语音通话）；
- * - 伴生灵的活动时间线、独立记忆与文件账本全部持久化在扩展专属目录 <DATA_DIR>/extension-data/familiar/，
+ * - 陪伴精灵的活动时间线、独立记忆与文件账本全部持久化在扩展专属目录 <DATA_DIR>/extension-data/familiar/，
  *   彻底脱离具体会话与 Agent：换绑 Agent 会销毁旧聊天会话并开启全新对话，但独立资产完整保留。
  */
 import type { Message } from "@earendil-works/pi-ai";
@@ -90,7 +90,7 @@ export async function isFamiliarSessionAlive(
     }
 }
 
-/** 销毁旧伴生灵隐藏会话（先尝试中止在飞回合，再软删清空旧聊天记录）。 */
+/** 销毁旧陪伴精灵隐藏会话（先尝试中止在飞回合，再软删清空旧聊天记录）。 */
 async function teardownSession(sessionId: string, agentId: string, ctx: ExtensionContext): Promise<void> {
     if (!await isFamiliarSessionAlive(sessionId, agentId, ctx)) return;
     try {
@@ -130,7 +130,7 @@ async function createBoundHiddenSession(
 }
 
 /**
- * 确保伴生灵隐藏会话就绪：
+ * 确保陪伴精灵隐藏会话就绪：
  * - 若未配置 boundAgentId，可传 targetAgentId 或回落默认 agent（main / 首个可用）；
  * - 若已有存活会话直接复用并同步名称；
  * - 若会话不存在或已被删除，自动重建新隐藏会话。
@@ -199,7 +199,7 @@ export async function ensureFamiliarSession(
             throw new Error("绑定智能体不存在，请显式选择并确认新的智能体。");
         }
         if (!targetAgentId) {
-            throw new Error("当前没有可用的智能体，请先创建一个智能体后再唤醒伴生灵。");
+            throw new Error("当前没有可用的智能体，请先创建一个智能体后再唤醒陪伴精灵。");
         }
 
         const patch: Partial<FamiliarConfig> = {};
@@ -280,7 +280,7 @@ export async function rebindFamiliarAgent(
 }
 
 /**
- * 清空当前伴生灵聊天记录（保留绑定 Agent 与扩展目录内的独立记忆、活动进度、文件账本与人设）。
+ * 清空当前陪伴精灵聊天记录（保留绑定 Agent 与扩展目录内的独立记忆、活动进度、文件账本与人设）。
  */
 export async function clearFamiliarSessionHistory(
     ctx: ExtensionContext = getFamiliarContext(),
@@ -289,7 +289,7 @@ export async function clearFamiliarSessionHistory(
         if (await finishCommittedRetirement(ctx)) await reconcileFamiliarWakes(ctx);
         const prevCfg = readFamiliarConfig(ctx);
         if (!prevCfg.boundAgentId) {
-            throw new Error("伴生灵尚未绑定智能体。");
+            throw new Error("陪伴精灵尚未绑定智能体。");
         }
         const agents = listUserFacingAgents(ctx);
         if (!agents.some((a) => a.id === prevCfg.boundAgentId)) {
@@ -422,7 +422,7 @@ export function collectFamiliarFiles(ctx: ExtensionContext = getFamiliarContext(
 }
 
 /**
- * 拼装单轮伴生灵运行时上下文（仅在伴生灵隐藏会话通过 beforeRequest 注入最后一条 user 消息，
+ * 拼装单轮陪伴精灵运行时上下文（仅在陪伴精灵隐藏会话通过 beforeRequest 注入最后一条 user 消息，
  * 零污染落盘历史，保护主前缀 Prompt Cache）。
  */
 export async function buildFamiliarRuntimeInstruction(
@@ -434,10 +434,10 @@ export async function buildFamiliarRuntimeInstruction(
     if (!cfg.sessionId || cfg.sessionId !== sessionId || !cfg.boundAgentId) return undefined;
 
     const lines: string[] = [
-        `你是用户的常驻伴生灵「${cfg.name}」（单线持续协作模式）。`,
+        `你是用户的常驻陪伴精灵「${cfg.name}」（单线持续协作模式）。`,
         "工作方式：",
         "- 保持像长期默契搭档一样自然、直白、有上下文连贯性的沟通，不官僚不废话；",
-        "- 凡跨步骤、需要后台推进、等待验收或待用户拍板的事项，主动调用 familiar_activity 工具建档、按节点追加进度（append_step）并维护状态（in_progress / needs_attention / completed），让用户在伴生灵面板随时掌握进展；",
+        "- 凡跨步骤、需要后台推进、等待验收或待用户拍板的事项，主动调用 familiar_activity 工具建档、按节点追加进度（append_step）并维护状态（in_progress / needs_attention / completed），让用户在陪伴精灵面板随时掌握进展；",
         "- 同一目标的多个执行步骤用 upsert_task 关联到原活动，记录真实子代理/宿主会话/唤醒计划 ID、检查点与下一步；实际成果确认后才标记任务完成，宿主 idle/已触发不是完成。",
         "- 用户明确安排未来工作或提醒时用 familiar_wake 创建一次或重复唤醒并写明范围、触发条件、通知标准，尽量关联已有活动；仅按授权执行，唤醒回合不自行建新计划。",
         "- 文件页仅登记真正交付给用户的成果（文档、图片、演示、报告等）。用 familiar_activity publish_file 提供实际绝对路径、名称和说明；不要登记工作目录、源码改动清单或中间文件。",
@@ -470,7 +470,7 @@ export async function buildFamiliarRuntimeInstruction(
 }
 
 /**
- * 将运行时伴生灵上下文临时附加到最后一条 user 消息尾部（不修改原数组、不落盘、保留系统前缀 KV Cache）。
+ * 将运行时陪伴精灵上下文临时附加到最后一条 user 消息尾部（不修改原数组、不落盘、保留系统前缀 KV Cache）。
  */
 export function injectFamiliarContextIntoMessages(
     messages: readonly Message[],

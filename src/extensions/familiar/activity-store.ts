@@ -1,5 +1,5 @@
 /**
- * activity-store.ts — 伴生灵独立活动与垂直进度时间线存储。
+ * activity-store.ts — 陪伴精灵独立活动与垂直进度时间线存储。
  *
  * 独立落盘于 <DATA_DIR>/extension-data/familiar/activities.json（原子写 + 串行写链），
  * 完全脱离 pi-durable 会话库与宿主 Agent：换绑 Agent 或清空聊天记录时活动进度不会丢失。

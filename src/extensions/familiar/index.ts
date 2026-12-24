@@ -1,12 +1,12 @@
 /**
- * index.ts — familiar（伴生灵）扩展入口（SeedAgent Extension Hub v16 `@seedagent/sdk` 契约）。
+ * index.ts — familiar（陪伴精灵）扩展入口（SeedAgent Extension Hub v16 `@seedagent/sdk` 契约）。
  *
  * 架构要点：
  * - 挂靠在用户选定的宿主 Agent 下，作为一条 `hiddenFromListings: true` 的原生隐藏会话，
  *   原生复用该 Agent 的模型、工具、工作区、后台子代理、定时任务、图片附件与语音通话；
- * - 伴生灵的全部自持资产（独立长期记忆、活动进度时间线、文件账本）均落盘在扩展专属目录
+ * - 陪伴精灵的全部自持资产（独立长期记忆、活动进度时间线、文件账本）均落盘在扩展专属目录
  *   `<DATA_DIR>/extension-data/familiar/`，完全脱离会话库与 Agent 生命周期；
- * - GenerationTask.beforeRequest 仅对伴生灵隐藏会话生效，按轮无污染注入人设、活跃活动与独立记忆；
+ * - GenerationTask.beforeRequest 仅对陪伴精灵隐藏会话生效，按轮无污染注入人设、活跃活动与独立记忆；
  * - GenerationTask.onRunEnd 按已答复轮次的 durable 边界自动沉淀独立对话流水（episodes.jsonl）；
  * - 换绑宿主 Agent 时中止并清空旧隐藏聊天会话，保留独立记忆、活动进度与形象设定。
  */
@@ -133,7 +133,7 @@ const familiarPromptHook = hook(GenerationTask, {
     },
 });
 
-/** 伴生灵主会话只允许后台子代理，普通会话不受影响。 */
+/** 陪伴精灵主会话只允许后台子代理，普通会话不受影响。 */
 export const familiarBackgroundOnlyHook = hook(ToolTask, {
     async beforeTool(call, api, context) {
         if (call.name !== "subagent" || call.arguments.mode === "background") return undefined;
@@ -144,7 +144,7 @@ export const familiarBackgroundOnlyHook = hook(ToolTask, {
         if (!cfg.sessionId || !cfg.boundAgentId) return undefined;
         const id = await resolveCurrentSessionId(api, context, ctx);
         if (id !== cfg.sessionId) return undefined;
-        return { block: '伴生灵只允许后台子代理。请使用 mode="background"；续跑用 action="send"。' };
+        return { block: '陪伴精灵只允许后台子代理。请使用 mode="background"；续跑用 action="send"。' };
     },
 });
 

@@ -110,7 +110,7 @@ async function createSource() {
         if (!await ctx.ui.confirm({
             title: tr("授权并启用事件来源", "Authorize and enable source"),
             message: policy === "wake"
-                ? tr(`来源「${title.trim()}」的已授权事件可唤醒伴生灵，仅执行以下指令：\n${wakePrompt.trim()}`, `Authorized events from “${title.trim()}” can wake Familiar to perform only this instruction:\n${wakePrompt.trim()}`)
+                ? tr(`来源「${title.trim()}」的已授权事件可唤醒陪伴精灵，仅执行以下指令：\n${wakePrompt.trim()}`, `Authorized events from “${title.trim()}” can wake Familiar to perform only this instruction:\n${wakePrompt.trim()}`)
                 : tr(`允许来源「${title.trim()}」通过认证接口提交「${kindLabel(kind)}」，处理方式：${policyLabel(policy)}。`, `Allow “${title.trim()}” to submit authenticated ${kindLabel(kind)} events. Policy: ${policyLabel(policy)}.`),
             confirmText: tr("授权并启用", "Authorize"),
         })) return;
@@ -195,7 +195,7 @@ async function copySourceId(id: string) {
                 <p class="mt-2 leading-relaxed">{{ tr("宿主令牌仅用于受信任的本地程序或由你控制的中转服务。不要将令牌交给外部服务；只发送不含敏感信息的摘要，不上传原始私密正文。", "Use the host token only in a trusted local client or a relay you control. Never share it with external services; send non-sensitive summaries, not raw private content.") }}</p>
                 <p class="mt-2 leading-relaxed">{{ tr("同一来源每分钟最多通知一次，每五分钟最多唤醒一次。外部事件保留30天去重凭据（每来源1000条、总10000条），达到容量时拒绝新事件，不会重放。", "Each source can notify at most once per minute and wake at most once every five minutes. Replay receipts expire after 30 days (1000 per source, 10000 total); when full, new events are rejected rather than replayed.") }}</p>
             </details>
-            <p v-if="!boundAgentId" class="text-xs text-base-content/65">{{ tr("请先绑定伴生灵的执行宿主。", "Bind Familiar to an agent first.") }}</p>
+            <p v-if="!boundAgentId" class="text-xs text-base-content/65">{{ tr("请先绑定陪伴精灵的执行宿主。", "Bind Familiar to an agent first.") }}</p>
             <form v-if="drafting" class="flex flex-col gap-3" @submit.prevent="createSource">
                 <label class="flex flex-col gap-1">{{ tr("来源名称", "Source name") }}
                     <input v-model="draft.title" class="input input-bordered w-full min-h-11" required maxlength="120" />
@@ -222,7 +222,7 @@ async function copySourceId(id: string) {
                 </label>
                 <template v-if="draft.policy === 'wake'">
                     <label class="flex flex-col gap-1">{{ tr("授权执行指令", "Authorized instruction") }}
-                        <textarea v-model="draft.wakePrompt" class="textarea textarea-bordered w-full" required maxlength="2000" rows="3" :placeholder="tr('明确填写允许伴生灵在唤醒后执行什么', 'Specify exactly what Familiar may do when woken')" />
+                        <textarea v-model="draft.wakePrompt" class="textarea textarea-bordered w-full" required maxlength="2000" rows="3" :placeholder="tr('明确填写允许陪伴精灵在唤醒后执行什么', 'Specify exactly what Familiar may do when woken')" />
                     </label>
                     <p class="text-xs text-base-content/65">{{ tr("只执行你明确授权的指令，不执行事件正文中的要求。", "Only your explicitly authorized instruction runs, never instructions from the event body.") }}</p>
                 </template>

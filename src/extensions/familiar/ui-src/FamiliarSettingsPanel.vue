@@ -1,9 +1,9 @@
 <script setup lang="ts">
 /**
  * FamiliarSettingsPanel.vue — 扩展设置弹窗（extension-settings 插槽）：
- * - 支持切换绑定的宿主 Agent，并明确提示「换绑会清空聊天记录」（伴生灵独立存储的记忆、活动与形象保留）；
+ * - 支持切换绑定的宿主 Agent，并明确提示「换绑会清空聊天记录」（陪伴精灵独立存储的记忆、活动与形象保留）；
  * - 保存换绑时触发危险操作二次确认；
- * - 展示伴生灵独立记忆库统计（画像 / 场景块 / 已沉淀对话轮次）。
+ * - 展示陪伴精灵独立记忆库统计（画像 / 场景块 / 已沉淀对话轮次）。
  */
 import { computed, onMounted, reactive, ref } from "vue";
 import { ExclamationTriangleIcon, BookOpenIcon } from "@heroicons/vue/24/outline";
@@ -86,7 +86,7 @@ async function save() {
         const ok = await ctx.ui.confirm({
             title: tr("确认切换绑定智能体？", "Confirm Agent Rebinding?"),
             message: tr(
-                `切换绑定到「${targetAgent?.name || form.boundAgentId}」将会清空伴生灵当前的聊天记录，并在新智能体下开启新对话（伴生灵独立存储的长期记忆、活动进度与形象配置会完整保留）。确定继续吗？`,
+                `切换绑定到「${targetAgent?.name || form.boundAgentId}」将会清空陪伴精灵当前的聊天记录，并在新智能体下开启新对话（陪伴精灵独立存储的长期记忆、活动进度与形象配置会完整保留）。确定继续吗？`,
                 `Rebinding to "${targetAgent?.name || form.boundAgentId}" will clear the current Familiar chat history and open a new thread under the new agent (independent memory, activities, and profile are preserved). Continue?`,
             ),
             confirmText: tr("确认换绑并清空聊天记录", "Rebind & Clear Chat"),
@@ -114,7 +114,7 @@ async function save() {
         if (res.rebound) {
             statusKind.value = "warning";
             statusMessage.value = tr("已完成换绑并清空旧聊天记录，新会话已就绪。", "Rebound agent and cleared previous chat history.");
-            ctx.ui.toast.success(tr("伴生灵已换绑并开启新会话", "Familiar rebound to new agent"));
+            ctx.ui.toast.success(tr("陪伴精灵已换绑并开启新会话", "Familiar rebound to new agent"));
             if (res.sessionId && ctx.session.key && ctx.session.key === previousSessionId) {
                 ctx.ui.navigate(`/chat/${encodeURIComponent(res.sessionId)}`);
             }
@@ -166,7 +166,7 @@ onMounted(() => {
             <p class="text-[11px] text-base-content/60 leading-relaxed">
                 {{
                     tr(
-                        "伴生灵作为该智能体下的一条隐藏原生会话运行，原生复用其工作区、模型、后台子代理、定时任务、技能与语音通话。切换绑定智能体会清空当前聊天记录。",
+                        "陪伴精灵作为该智能体下的一条隐藏原生会话运行，原生复用其工作区、模型、后台子代理、定时任务、技能与语音通话。切换绑定智能体会清空当前聊天记录。",
                         "Familiar runs as a hidden native session under this agent, reusing its workspace, models, subagents, schedules, skills, and voice calls. Switching the bound agent will clear current chat history.",
                     )
                 }}
@@ -183,7 +183,7 @@ onMounted(() => {
                 <div>
                     {{
                         tr(
-                            "保存后将销毁当前伴生灵隐藏会话并清空聊天记录，在新绑定的智能体下开启新会话；伴生灵独立存储的长期记忆、活动进度与形象配置会完整保留。",
+                            "保存后将销毁当前陪伴精灵隐藏会话并清空聊天记录，在新绑定的智能体下开启新会话；陪伴精灵独立存储的长期记忆、活动进度与形象配置会完整保留。",
                             "Saving will delete the current Familiar chat session and start fresh under the new agent. Independent memory, activities, and profile remain intact.",
                         )
                     }}
@@ -193,7 +193,7 @@ onMounted(() => {
 
         <div class="flex flex-col gap-1.5">
             <label class="text-xs font-medium text-base-content/80">
-                {{ tr("伴生灵显示名称", "Familiar Display Name") }}
+                {{ tr("陪伴精灵显示名称", "Familiar Display Name") }}
             </label>
             <input
                 v-model="form.name"
@@ -209,7 +209,7 @@ onMounted(() => {
                 <div class="min-w-0">
                     <div class="text-xs font-medium flex items-center gap-1.5">
                         <BookOpenIcon class="w-4 h-4 text-primary" />
-                        <span>{{ tr("启用伴生灵独立长期记忆", "Independent Long-Term Memory") }}</span>
+                        <span>{{ tr("启用陪伴精灵独立长期记忆", "Independent Long-Term Memory") }}</span>
                     </div>
                     <p class="text-[11px] text-base-content/60 mt-0.5 leading-relaxed">
                         {{
@@ -230,7 +230,7 @@ onMounted(() => {
             <div v-if="memoryInfo" class="text-[11px] text-base-content/60 pt-2 border-t border-base-300/60 flex flex-wrap gap-x-4 gap-y-1">
                 <span>
                     {{ tr("存储位置：", "Storage: ") }}
-                    <strong>{{ tr("伴生灵独立目录", "Familiar Vault") }}</strong>
+                    <strong>{{ tr("陪伴精灵独立目录", "Familiar Vault") }}</strong>
                 </span>
                 <span>
                     {{ tr("画像：", "Persona: ") }}

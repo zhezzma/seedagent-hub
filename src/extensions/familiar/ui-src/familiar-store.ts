@@ -1,5 +1,5 @@
 /**
- * familiar-store.ts — 伴生灵前端共享响应式状态容器（跨 entry / header / dock 复用）。
+ * familiar-store.ts — 陪伴精灵前端共享响应式状态容器（跨 entry / header / dock 复用）。
  */
 import { ref, type Ref } from "vue";
 import { mergeFamiliarState } from "./state-merge.js";

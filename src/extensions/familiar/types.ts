@@ -36,19 +36,19 @@ export type FamiliarAvatarId = AvatarPresetId | "custom";
 export interface FamiliarConfig {
     /** 绑定的宿主 Agent ID（空串表示尚未初始化，待引导或默认挑选） */
     boundAgentId: string;
-    /** 当前活跃的伴生灵隐藏原生会话 ID */
+    /** 当前活跃的陪伴精灵隐藏原生会话 ID */
     sessionId: string;
     /** A committed replacement whose previous authorized session still needs retirement. */
     pendingRetirement?: { sessionId: string; agentId: string };
-    /** 伴生灵显示名称 */
+    /** 陪伴精灵显示名称 */
     name: string;
     /** 形象预设 ID 或 custom */
     avatarId: FamiliarAvatarId;
     /** 自定义上传头像 dataURL（仅 avatarId === "custom" 时有效） */
     customAvatar?: string;
-    /** 常设行为说明与验收红线（仅伴生灵会话生效，不污染该 Agent 普通会话） */
+    /** 常设行为说明与验收红线（仅陪伴精灵会话生效，不污染该 Agent 普通会话） */
     instructions: string;
-    /** 是否启用伴生灵独立长期记忆自动捕获与注入（默认 true） */
+    /** 是否启用陪伴精灵独立长期记忆自动捕获与注入（默认 true） */
     memorySyncEnabled: boolean;
     /** 最近配置更新时间（Unix ms） */
     updatedAt: number;
