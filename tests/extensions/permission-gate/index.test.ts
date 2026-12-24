@@ -272,3 +272,25 @@ describe("写/读面裁决与会话模式叠加", () => {
         expect(opsState.posted).toHaveLength(0);
     });
 });
+
+describe("terminal permission hook integration", () => {
+    it("opens the existing permission panel for a raw fragment without leaking its value", async () => {
+        const pending = fireBeforeTool(toolCall("terminal_send", { id: "test", data: "synthetic-private-password" }),
+            { approvals: ["delete:sudo *"] });
+        await flushMicrotasks();
+        expect(opsState.posted).toHaveLength(1);
+        expect(opsState.posted[0]!.data).toContain("terminal_send");
+        expect(opsState.posted[0]!.data).toContain("任意终端 shell 能力");
+        expect(opsState.posted[0]!.data).not.toContain("synthetic-private-password");
+        await submitFirstPanel("allow-once");
+        expect(await pending).toBeUndefined();
+    });
+    it("hard denies unrestricted terminal input even in full mode or with capability approval", async () => {
+        const result = await fireBeforeTool(toolCall("terminal_send", { id: "test", data: "x" }), {
+            mode: "full", approvals: ["opaque:terminal-shell:delete"],
+            policy: { surfaces: { delete: { default: "allow", rules: [{ pattern: "private-target/*", action: "deny" }] } } },
+        });
+        expect(result).toMatchObject({ block: expect.stringContaining("private-target/*") });
+        expect(opsState.posted).toHaveLength(0);
+    });
+});

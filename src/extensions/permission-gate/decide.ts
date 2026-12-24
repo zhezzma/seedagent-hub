@@ -6,6 +6,7 @@
  */
 import type { AgentPolicy, PermissionAction, PermissionRule, PermissionSurface, SurfacePolicy } from "./policy.js";
 import { approvalKeyFor, ruleMatches } from "./policy.js";
+import type { OpaquePermissionScope } from "./classify.js";
 
 export interface ConsultedEntry {
     surface: PermissionSurface;
@@ -49,6 +50,17 @@ export function evaluateSurface(
     return { action: policy.default };
 }
 
+/** An opaque capability cannot prove which path or command will be used. No specific rule can
+ * prove it safe: conservatively combine the surface default and all restrictions. */
+function evaluateOpaqueSurface(policy: SurfacePolicy): { action: PermissionAction; matchedRule?: PermissionRule } {
+    const denied = policy.rules.find(rule => rule.action === "deny");
+    if (denied) return { action: "deny", matchedRule: denied };
+    if (policy.default === "deny") return { action: "deny" };
+    const asked = policy.rules.find(rule => rule.action === "ask");
+    if (asked) return { action: "ask", matchedRule: asked };
+    return { action: policy.default };
+}
+
 /**
  * 逐 entry 评估（同面多 entry 取最严 verdict 为代表）；ask 且会话批准命中 →
  * 升级 allow；聚合最严。空 consulted（不该发生）→ allow。
@@ -57,11 +69,16 @@ export function decide(
     policy: AgentPolicy,
     approvals: ReadonlySet<string>,
     consulted: ConsultedEntry[],
+    opaque?: OpaquePermissionScope,
 ): PolicyDecision {
     const bySurface = new Map<PermissionSurface, SurfaceVerdict>();
     for (const entry of consulted) {
-        const { action, matchedRule } = evaluateSurface(policy.surfaces[entry.surface], entry.subject);
-        const approvalKey = approvalKeyFor(entry.surface, matchedRule, entry.subject);
+        const { action, matchedRule } = opaque
+            ? evaluateOpaqueSurface(policy.surfaces[entry.surface])
+            : evaluateSurface(policy.surfaces[entry.surface], entry.subject);
+        // Normal command/path approvals must not authorize a broader terminal capability,
+        // and permission to read an output transcript must not authorize issuing input.
+        const approvalKey = opaque ? `opaque:${opaque}:${entry.surface}` : approvalKeyFor(entry.surface, matchedRule, entry.subject);
         let verdict: SurfaceVerdict = { surface: entry.surface, action, matchedRule, approvalKey };
         if (action === "ask" && approvals.has(approvalKey)) {
             verdict = { ...verdict, action: "allow", approvedBySession: true };

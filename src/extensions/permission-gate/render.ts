@@ -6,6 +6,7 @@
  */
 import { A2UI_VERSION, SEEDCODE_BASIC_CATALOG_ID } from "@seedagent/sdk";
 import type { PermissionAction, PermissionRule, PermissionSurface } from "./policy.js";
+import type { OpaquePermissionScope } from "./classify.js";
 import { ACTION_LABELS, SURFACE_LABELS } from "./policy.js";
 
 export interface PermissionAskView {
@@ -22,6 +23,7 @@ export interface PermissionPanelData {
     /** 命令文本或路径。 */
     subject: string;
     asks: PermissionAskView[];
+    opaque?: OpaquePermissionScope;
 }
 
 export const RESULT_ALLOWED_ONCE = "✅ 已允许（仅这一次）";
@@ -77,7 +79,11 @@ export function renderPermissionPanel(data: PermissionPanelData, surfaceId: stri
     // 缺省 gap:2 会在两行间视觉上多出一条空行（客户端 A2UIColumn 已支持 gap 覆写）
     const options: Array<{ label: string; desc: string; icon: string; decision: string }> = [
         { label: "允许", desc: "仅这一次", icon: "✓", decision: "allow-once" },
-        { label: "本会话总是允许", desc: sessionAllowDesc(data.asks), icon: "✓", decision: "allow-session" },
+        { label: "本会话总是允许", desc: data.opaque === "terminal-shell"
+            ? "本会话放行任意终端 shell 能力（创建/输入）的本次询问面；拒绝规则仍生效"
+            : data.opaque === "terminal-output"
+                ? "本会话放行终端输出读取；拒绝规则仍生效"
+                : sessionAllowDesc(data.asks), icon: "✓", decision: "allow-session" },
         { label: "拒绝", desc: "这次先拒绝", icon: "✕", decision: "deny" },
     ];
     options.forEach((option, i) => {

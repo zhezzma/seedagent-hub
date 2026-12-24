@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { classifyToolCall, consultedEntries } from "@/extensions/permission-gate/classify.js";
 import { DEFAULT_POLICY, type AgentPolicy } from "@/extensions/permission-gate/policy.js";
 import { decide, evaluateSurface, type ConsultedEntry } from "@/extensions/permission-gate/decide.js";
+import { applyMode } from "@/extensions/permission-gate/mode.js";
 
 const policy = (patch: Partial<AgentPolicy["surfaces"]>): AgentPolicy => ({
     version: 1,
@@ -144,5 +145,40 @@ describe("decide", () => {
         expect(d.verdicts).toHaveLength(1);
         expect(d.verdicts[0]!.action).toBe("deny");
         expect(d.verdicts[0]!.approvalKey).toBe("read:secret"); // 严者代表
+    });
+});
+
+describe("opaque terminal permissions", () => {
+    const check = (name: string, p: AgentPolicy, approvals = new Set<string>()) => {
+        const c = classifyToolCall(name, { id: "test", data: "partial-input" })!;
+        return decide(p, approvals, consultedEntries(c), c.opaque);
+    };
+    it("does not bypass a restrictive rule or default when input is split or unparseable", () => {
+        for (const surface of ["read", "write", "delete", "execute"] as const) {
+            const p = policy({ [surface]: { default: "allow", rules: [{ pattern: "private-target/*", action: "deny" }] } });
+            expect(check("terminal_open", p).action).toBe("deny");
+            expect(check("terminal_send", applyMode(p, "full"), new Set([`opaque:terminal-shell:${surface}`])).action).toBe("deny");
+        }
+        expect(check("terminal_open", policy({ execute: { default: "deny", rules: [] } })).action).toBe("deny");
+    });
+    it("uses explicit capability approval distinct from ordinary command/path and output approval", () => {
+        const shell = check("terminal_open", DEFAULT_POLICY, new Set(["delete:sudo *"]));
+        expect(shell.action).toBe("ask");
+        expect(shell.askVerdicts.map(v => v.approvalKey)).toEqual(["opaque:terminal-shell:delete"]);
+        expect(check("terminal_send", DEFAULT_POLICY, new Set(["opaque:terminal-shell:delete"])).action).toBe("allow");
+        const p = policy({ read: { default: "allow", rules: [{ pattern: "private/*", action: "ask" }] } });
+        expect(check("terminal_read", p, new Set(["opaque:terminal-shell:read"])).action).toBe("ask");
+        expect(check("terminal_send", p, new Set(["opaque:terminal-output:read"])).action).toBe("ask");
+        expect(check("terminal_read", p, new Set(["opaque:terminal-output:read"])).action).toBe("allow");
+        expect(check("terminal_send", applyMode(DEFAULT_POLICY, "full")).action).toBe("allow");
+    });
+    it("read-only and lifecycle actions consult only their actual surfaces", () => {
+        const p = policy({ write: { default: "deny", rules: [] }, delete: { default: "deny", rules: [] } });
+        expect(check("terminal_list", p).action).toBe("allow");
+        expect(check("terminal_read", p).action).toBe("allow");
+        expect(check("terminal_resize", p).action).toBe("allow");
+        expect(check("terminal_stop", p).action).toBe("allow");
+        expect(check("terminal_delete", p).action).toBe("deny");
+        expect(check("terminal_send", p).action).toBe("deny");
     });
 });

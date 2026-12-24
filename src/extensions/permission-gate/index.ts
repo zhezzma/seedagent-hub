@@ -137,7 +137,7 @@ export const extension: Extension = defineExtension({
                 const mode: PermissionMode =
                     modeDoc?.mode === "careful" || modeDoc?.mode === "full" ? modeDoc.mode : "autonomous";
 
-                const decision = decide(applyMode(policy, mode), approvals, consultedEntries(classification));
+                const decision = decide(applyMode(policy, mode), approvals, consultedEntries(classification), classification.opaque);
 
                 if (decision.action === "allow") return undefined;
 
@@ -174,7 +174,7 @@ export const extension: Extension = defineExtension({
                         ref.agentId,
                         api.conversationId,
                         "permission-render",
-                        renderPermissionPanel({ tool: call.name, subject: classification.subject, asks }, surfaceId),
+                        renderPermissionPanel({ tool: call.name, subject: classification.subject, asks, opaque: classification.opaque }, surfaceId),
                     );
                 } catch (error) {
                     warn(`权限门禁：面板渲染失败：${error}`);

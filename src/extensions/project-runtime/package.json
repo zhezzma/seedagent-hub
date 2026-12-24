@@ -1,0 +1,46 @@
+{
+  "name": "project-runtime",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "项目运行管理：可重连的交互终端与托管进程监听端口，支持 PC 与移动端查看，默认不对公网开放。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "project-runtime",
+    "category": "coding",
+    "name": "项目运行",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='5' width='18' height='14' rx='2'/><path d='m7 9 3 3-3 3m6 0h4'/></svg>",
+    "extensions": [
+      "./index.ts"
+    ],
+    "views": [
+      {
+        "id": "terminal",
+        "slot": "workspace-tab",
+        "mode": "bundle",
+        "src": "./ui-src/terminal.ts",
+        "entry": "./ui/terminal.mjs",
+        "label": {
+          "zh-CN": "终端",
+          "en-US": "Terminal"
+        },
+        "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='5' width='18' height='14' rx='2'/><path d='m7 9 3 3-3 3m6 0h4'/></svg>",
+        "order": 30
+      },
+      {
+        "id": "ports",
+        "slot": "workspace-tab",
+        "mode": "bundle",
+        "src": "./ui-src/ports.ts",
+        "entry": "./ui/ports.mjs",
+        "label": {
+          "zh-CN": "端口",
+          "en-US": "Ports"
+        },
+        "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='5' width='18' height='14' rx='2'/><path d='M7 9h.01M12 9h5M7 15h.01M12 15h5'/></svg>",
+        "order": 31
+      }
+    ]
+  }
+}

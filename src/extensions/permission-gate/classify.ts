@@ -9,7 +9,11 @@
 import type { PermissionSurface } from "./policy.js";
 import { SURFACES } from "./policy.js";
 
+/** A terminal session can interpret raw keystrokes or emit arbitrary output; it is not a command parser. */
+export type OpaquePermissionScope = "terminal-shell" | "terminal-output";
+
 export interface Classification {
+    opaque?: OpaquePermissionScope;
     /** 文件工具固定面（read→read；write/edit→write）；bash 缺省。 */
     surface?: PermissionSurface;
     /** bash：各段效果并集（SURFACES 序、去重）。 */
@@ -150,6 +154,24 @@ function segmentEffects(segment: string): PermissionSurface[] {
  * （直通）。
  */
 export function classifyToolCall(name: string, args: Record<string, unknown>): Classification | undefined {
+    // Terminal input can be a single byte, control sequence or a complete command. Never infer lesser permissions from it.
+    // Deliberately omit raw input from the approval subject; it may contain a password.
+    const terminalId = typeof args?.id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(args.id) ? ` ${args.id}` : "";
+    if (name === "terminal_open" || name === "terminal_send") {
+        return { effects: [...SURFACES], subject: `${name}${terminalId}（任意交互式 shell 能力，可能读/写/删/执行）`,
+            unproven: false, opaque: "terminal-shell" };
+    }
+    if (name === "terminal_read") {
+        return { surface: "read", effects: ["read"], subject: `${name}${terminalId}（终端输出，无法证明具体文件来源）`,
+            unproven: false, opaque: "terminal-output" };
+    }
+    if (name === "terminal_list") return { surface: "read", effects: ["read"], subject: name, unproven: false };
+    if (name === "terminal_resize" || name === "terminal_stop") {
+        return { surface: "execute", effects: ["execute"], subject: name + terminalId, unproven: false };
+    }
+    if (name === "terminal_delete") {
+        return { effects: ["delete", "execute"], subject: name + terminalId, unproven: false };
+    }
     if (name === "read" || name === "write" || name === "edit") {
         const path = args?.path;
         if (typeof path !== "string") return undefined;

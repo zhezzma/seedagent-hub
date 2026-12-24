@@ -194,3 +194,32 @@ describe("consultedEntries", () => {
         ]);
     });
 });
+
+describe("terminal capability classification", () => {
+    it("treats open and every raw input fragment as opaque read/write/delete/execute", () => {
+        for (const [name, args] of [
+            ["terminal_open", {}],
+            ["terminal_open", { command: "echo hi" }],
+            ["terminal_send", { id: "test-terminal", data: "s" }],
+            ["terminal_send", { id: "test-terminal", data: "\x03" }],
+            ["terminal_send", { id: "test-terminal", data: "synthetic-private-password" }],
+            ["terminal_send", {}],
+        ] as const) {
+            const c = classifyToolCall(name, args)!;
+            expect(c.opaque).toBe("terminal-shell");
+            expect(consultedEntries(c).map(x => x.surface)).toEqual(["read", "write", "delete", "execute"]);
+            expect(c.subject).not.toContain("synthetic-private-password");
+        }
+    });
+    it("covers every lifecycle and observation tool, including invalid/missing arguments", () => {
+        const expected = {
+            terminal_list: ["read"], terminal_read: ["read"],
+            terminal_resize: ["execute"], terminal_stop: ["execute"], terminal_delete: ["delete", "execute"],
+        };
+        for (const [name, surfaces] of Object.entries(expected)) {
+            const c = classifyToolCall(name, {})!;
+            expect(consultedEntries(c).map(x => x.surface)).toEqual(surfaces);
+            expect(c.opaque).toBe(name === "terminal_read" ? "terminal-output" : undefined);
+        }
+    });
+});
