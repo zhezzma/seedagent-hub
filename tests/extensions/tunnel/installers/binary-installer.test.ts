@@ -24,7 +24,7 @@ beforeEach(() => {
         log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
         paths: { vendorDir: (sub?: string) => (sub ? join(mockVendorRoot, "tunnel", sub) : join(mockVendorRoot, "tunnel")) },
         config: { get: () => ({}), update: vi.fn(), host: () => ({ serverPort: 3000 }) },
-        host: { isShuttingDown: () => false, requireBearerToken: () => "test-token" },
+        host: { isShuttingDown: () => false },
     } as unknown as ExtensionContext);
 });
 

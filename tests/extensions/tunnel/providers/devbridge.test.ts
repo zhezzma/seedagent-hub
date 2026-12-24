@@ -27,7 +27,7 @@ configureTunnelRuntime({
         },
         host: () => ({ serverHost: "0.0.0.0", serverPort: Number(process.env.PORT || 18789) }),
     },
-    host: { isShuttingDown: () => false, requireBearerToken: () => "test-token" },
+    host: { isShuttingDown: () => false },
 } as unknown as ExtensionContext);
 
 // killProcessTree 换 mock（其余 process-guard 导出保留真实实现）：不真发信号/不真 spawn taskkill

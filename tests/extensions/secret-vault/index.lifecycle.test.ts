@@ -1,3 +1,4 @@
+import { fixtureCredentials } from "./credential-fixture.js";
 /**
  * secret-vault 扩展契约测试（durable 形态，Task 9 复活适配）。
  *
@@ -83,6 +84,7 @@ function activateVault(mod: typeof import("@/extensions/secret-vault/index.js"))
         id: "secret-vault",
         dataRoot: fixtureDir,
         overrides: {
+        host: { credentials: fixtureCredentials(join(fixtureDir, "extension-data", "secret-vault", "credentials")) },
             paths: {
                 dataDir: join(fixtureDir, "extension-data", "secret-vault"),
             },
@@ -172,7 +174,7 @@ function writeGithubService() {
 /** 向指定 vault 装载 fixture 凭据（prepareBashCommand 纯函数测试用）。 */
 async function loadCreds(v: import("@/extensions/secret-vault/vault.js").SecretVault): Promise<void> {
     const { loadCredentials } = await import("@/extensions/secret-vault/loader.js");
-    await loadCredentials(v, credRoot);
+    await loadCredentials(v, credRoot, fixtureCredentials(credRoot));
 }
 
 beforeEach(() => {

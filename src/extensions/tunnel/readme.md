@@ -13,7 +13,6 @@ registry.ts（provider 注册表：[sshProvider, devbridgeProvider, cloudflarePr
    │     GET  /state        → 聚合全部 provider 状态 + 局域网地址
    │     POST /start/:id    → 拉起指定 provider（失败 502 带原因；未知 id 404）
    │     POST /stop/:id     → 停止指定 provider（幂等）
-   │     POST /share-token  → 生成一次性手机扫码访问链接
    ├── index.ts onStart     → 服务端启动时按各自 autostart 逐个预热
    ├── index.ts onStop      → 停机时全部停止
    └── settings-routes.ts / ui-src/SettingsPanel.vue → 三个 provider 各一个设置页（tab）
@@ -31,6 +30,14 @@ registry.ts（provider 注册表：[sshProvider, devbridgeProvider, cloudflarePr
 - **断线重连**：Ready 后断线 → 指数退避重启（1s → 60s 封顶），三个 provider 同策略。
 - **子进程守卫**：DevBridge host 与 cloudflared 子进程 spawn 前写 guard 快照
   （`<DATA_DIR>/vendor/tunnel/*.guard.json`），spawn 前 `cleanupStaleGuard` 收尸上一实例孤儿。
+
+## 手机或其他设备配对
+
+- 在 LAN 或实际已连接的隧道地址上点击「生成配对码」。扩展调用宿主 owner-only `POST /api/devices/pairing`，仅将一次性 `code` 放入实际地址的 `#pair=` URL fragment；不会取得或显示主控令牌。
+- 配对码10分钟有效、仅可核销一次；生成新码后旧码失效。面板关闭、地址切换或到期会清除当前显示。设备核销后获得独立可撤销的凭据，管理入口在客户端设备设置。
+- HTTP 地址只用于可信网络，公网首选 HTTPS 隧道；即使是一次性配对码，核销 HTTP 请求也不具备传输加密。
+
+- 与客户端设备管理共用同一个配对状态：通过 owner-only `GET /api/devices/pairing/:id` 轮询，成功兑换、过期或被替换时立即清除二维码与链接；两处生成的新码都会使旧码失效。
 
 ## API 契约（挂载于 `/api/extensions/tunnel`）
 
@@ -59,7 +66,7 @@ registry.ts（provider 注册表：[sshProvider, devbridgeProvider, cloudflarePr
 - `id` 取值：`ssh` / `devbridge` / `cloudflare`；未知 id → 404。
 - start：幂等（运行中重复 start 返回当前状态）；前置缺失 → 502 + 中文指引消息。
 - stop：幂等；断开连接/收尸子进程，远端监听随之自动释放。
-- **必填令牌校验在 `POST /start/:id`、`POST /share-token` 分发层（与服务端 onStart 预热共用一处）执行**：未配置非空 `BEARER_TOKEN` 时拒绝启动公网暴露或下发 `shareToken`（返回 500 并记录 error 日志）；`POST /stop/:id` 不校验，始终允许停止（见下文安全段）。
+- 认证由宿主统一处理：没有合法的主控凭据，宿主不会启动；扩展不读取、返回或共享主控凭据。
 
 ## 配置结构（application.json）
 
@@ -234,14 +241,12 @@ sshd -t && systemctl restart sshd                 # 校验后生效（restart �
 各 provider 切片的 `autostart` 勾选项独立生效：服务端启动时（onStart，fire-and-forget，
 不阻塞启动）遍历 registry，凡「勾了 autostart **且** 凭据齐备」的 provider 各自独立拉起。
 凭据不完整时跳过并留 warn 日志（`autostart 已启用但配置不完整`）。
-启动与每次 start 前均校验非空 `BEARER_TOKEN`（缺失时拒绝启动）。表单保存策略：autostart/隧道名等变化不断开
+宿主统一校验非空 `BEARER_TOKEN` 后才启动；扩展不重复读取。表单保存策略：autostart/隧道名等变化不断开
 现有隧道，重启服务端时按新配置预热。
 
 ## 安全现状（已确认的取舍）
 
-- 服务端已彻底废除默认令牌，`BEARER_TOKEN` 为启动必填环境变量（缺失或为空时服务端拒绝启动，
-  隧道分发层 `POST /start/:id`、`POST /share-token` 与 autostart 同样拒绝执行）。公网暴露前
-  请确保使用强随机值（如 `openssl rand -hex 32`），避免弱口令导致 RCE 级 API 被未授权访问；
+- 宿主启动必需主控凭据；不要把主控凭据分享给设备。
 - SSH 隧道账号与管理账号密码明文存于服务端扩展配置（application.json，已接受取舍；
   v2 可换 ed25519 密钥）；
 - SSH 管理密码、DevBridge API Key 与 Cloudflare token 均明文存于服务端扩展配置（`application.json`），设置页接口（`settings-routes.ts`）统一通过 `maskSecret` 掩码返回，前端均使用 `type="password"` 密码框输入；

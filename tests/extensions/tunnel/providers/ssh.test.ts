@@ -90,7 +90,7 @@ configureTunnelRuntime({
         },
         host: () => ({ serverHost: '0.0.0.0', serverPort: Number(process.env.PORT || 18789) }),
     },
-    host: { isShuttingDown: () => shutdownMock.isRestarting, requireBearerToken: () => 'test-token' },
+    host: { isShuttingDown: () => shutdownMock.isRestarting },
 } as unknown as ExtensionContext);
 
 const netConnectMock = vi.fn();

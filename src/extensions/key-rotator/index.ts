@@ -86,6 +86,7 @@ export const activate = definePlugin((ctx: ExtensionContext): ExtensionActivatio
     activeLog = ctx.log;
     configureKeyRotatorRuntime({
         configFile: join(ctx.paths.dataDir, "key-rotator.json"),
+        credentials: ctx.host.credentials,
         log: ctx.log,
         isDisabled: () => ctx.agents.isExtensionDisabled("key-rotator"),
     });

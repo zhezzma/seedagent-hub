@@ -1,5 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
-import { writeFileAtomicSync } from "../../shared/atomic-write.js";
+import type { ExtensionContext } from "@seedagent/sdk";
 
 /** 单个 key 的运行时状态。disabled 且未到 recoverAt 的 key 不参与轮询。 */
 export interface KeyEntry {
@@ -148,129 +147,47 @@ export function getProviderConfig(
     return providers[providerId];
 }
 
-function isEnoent(error: unknown): boolean {
-    if (!error || typeof error !== "object") return false;
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-    return error instanceof Error && error.message.startsWith("ENOENT");
-}
+export type KeyRotatorCredentials = ExtensionContext["host"]["credentials"];
+const CONFIG_PATH = "key-rotator.json";
 
-/**
- * key-rotator 配置文件（JSON）的读取/保存，带 mtime 缓存。
- *
- * - get() 高频调用（每次 LLM 请求的 credential read 都会经过），单次 statSync
- *   命中 mtime 缓存时零文件内容读取；
- * - 外部直接改文件（或另一进程写入）后 mtime 变化，自动重新加载；
- * - 解析失败容错为空配置并记录 logger.warn + 标记 corrupted，供设置表单拒绝盲目覆写，
- *   同时不炸掉 LLM 请求链路。
- */
+/** Only the host decides whether credential JSON is plaintext or protected. */
 export class KeyRotatorConfig {
-    private cache: { mtime: number; data: KeyRotatorConfigShape } | null = null;
     private corrupted = false;
-    private lastWarnedKey: string | null = null;
 
     constructor(
-        private readonly filePath: string,
+        private readonly credentials: KeyRotatorCredentials,
         private readonly warn: (msg: string) => void = (msg) => console.warn(msg),
     ) {}
 
-    /** 最近一次读取是否命中损坏/不可读状态（未配置文件为 false）。 */
     isCorrupted(): boolean {
         return this.corrupted;
     }
 
-    private warnCorrupted(dedupeKey: string, detail: string): void {
-        if (this.lastWarnedKey === dedupeKey) return;
-        this.lastWarnedKey = dedupeKey;
-        this.warn(`[key-rotator] 配置文件损坏或无法读取 (${this.filePath}): ${detail}`);
-    }
-
     get(): KeyRotatorConfigShape {
-        let mtime: number;
         try {
-            mtime = statSync(this.filePath).mtimeMs;
-        } catch (error) {
-            this.cache = null;
-            if (isEnoent(error)) {
+            const parsed = this.credentials.readJson(CONFIG_PATH);
+            if (parsed === undefined) {
                 this.corrupted = false;
-                this.lastWarnedKey = null;
-            } else {
-                const detail = error instanceof Error ? error.message : String(error);
-                this.corrupted = true;
-                this.warnCorrupted(`stat:${detail}`, detail);
+                return EMPTY;
             }
-            return EMPTY;
-        }
-
-        if (this.cache && this.cache.mtime === mtime) {
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid credential configuration");
+            const rawProviders = (parsed as Record<string, unknown>).providers;
+            if (rawProviders !== undefined && (!rawProviders || typeof rawProviders !== "object" || Array.isArray(rawProviders))) {
+                throw new Error("Invalid credential configuration");
+            }
+            const data = sanitizeShape(parsed);
             this.corrupted = false;
-            return this.cache.data;
-        }
-
-        // statSync 之后文件可能已被外部删除（TOCTOU），读取/解析失败一律容错为空配置。
-        // 解析失败不钉缓存：半截文件（外部 in-place 写入的中间态）的 mtime 可能与
-        // 写入完成后的最终 mtime 落在同一时间戳粒度，钉住会无限期遮蔽已修复的文件。
-        let parsed: unknown;
-        try {
-            parsed = JSON.parse(readFileSync(this.filePath, "utf-8"));
-        } catch (error) {
-            this.cache = null;
-            if (isEnoent(error)) {
-                this.corrupted = false;
-                this.lastWarnedKey = null;
-            } else {
-                const detail = error instanceof Error ? error.message : String(error);
-                this.corrupted = true;
-                this.warnCorrupted(`parse:${mtime}:${detail}`, detail);
-            }
-            return EMPTY;
-        }
-
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            this.cache = null;
+            return data;
+        } catch {
+            if (!this.corrupted) this.warn("[key-rotator] credential configuration unavailable");
             this.corrupted = true;
-            this.warnCorrupted(`root:${mtime}`, "根节点必须是 JSON 对象");
-            return EMPTY;
+            throw new Error("[key-rotator] credential configuration unavailable");
         }
-        const rawProviders = (parsed as Record<string, unknown>).providers;
-        if (rawProviders !== undefined && (!rawProviders || typeof rawProviders !== "object" || Array.isArray(rawProviders))) {
-            this.cache = null;
-            this.corrupted = true;
-            this.warnCorrupted(`providers:${mtime}`, "providers 字段必须是对象");
-            return EMPTY;
-        }
-
-        const data = sanitizeShape(parsed);
-        this.corrupted = false;
-        this.lastWarnedKey = null;
-        this.cache = { mtime, data };
-        return data;
     }
 
-    /** 原子写（同目录临时文件 + rename），写后同步更新缓存。 */
     save(shape: KeyRotatorConfigShape): void {
-        // 文件含明文 API key：显式保持现有权限、新文件强制 0600，
-        // 避免 umask 放宽或 rename 替换重置手动收紧的权限（同 models-config-file 惯例）。
-        // stat 失败（文件不存在或竞态删除）回落 0600，不阻断写入本身。
-        let mode = 0o600;
-        try {
-            mode = statSync(this.filePath).mode & 0o777;
-        } catch {
-            mode = 0o600;
-        }
-        // tmpPrefix 保留 ".key-rotator" 以兼容 runtime.ts 启动时的 .key-rotator.*.tmp 残渣清扫。
-        writeFileAtomicSync(this.filePath, JSON.stringify(shape, null, 2), {
-            mode,
-            tmpPrefix: ".key-rotator",
-        });
-
-        this.corrupted = false;
-        this.lastWarnedKey = null;
-        try {
-            // 单进程部署假设：rename→stat 之间若另一进程写入，他方 mtime 会被钉上我方
-            // data（跨进程部署需改用 generation 计数或 utimes 固定 mtime）。
-            this.cache = { mtime: statSync(this.filePath).mtimeMs, data: shape };
-        } catch {
-            this.cache = null;
-        }
+        // Never overwrite an unreadable or corrupted credential configuration.
+        this.get();
+        try { this.credentials.writeJson(CONFIG_PATH, shape); } catch { throw new Error("[key-rotator] credential configuration unavailable"); }
     }
 }

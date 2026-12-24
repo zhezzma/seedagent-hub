@@ -1,3 +1,4 @@
+import { fixtureCredentials } from "./credential-fixture.js";
 /**
  * key-rotator 错误归因集成链路测试（凭证层轮换：wrapper read + lastPick 归因）。
  *
@@ -70,7 +71,7 @@ function fakeBaseStore() {
 }
 
 function writeRotationConfig(keys: Array<{ key: string; disabled?: boolean; recoverAt?: number | null }>) {
-    const config = new KeyRotatorConfig(FILE);
+    const config = new KeyRotatorConfig(fixtureCredentials(FILE));
     config.save({
         providers: {
             mock: {

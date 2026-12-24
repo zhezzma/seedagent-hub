@@ -361,6 +361,9 @@ export function createVoiceCallRoutes(ctx: ExtensionContext, manager: VoiceCallM
     });
 
     app.post("/test/asr/ticket", async (c) => {
+        c.header("Cache-Control", "no-store");
+        const principal = ctx.host.authPrincipal(c.req.raw);
+        if (!principal || !ctx.host.isAuthPrincipalActive(principal)) return fail(c, "Unauthorized", 401);
         const parsed = await parseJsonBody(c);
         if (!parsed.ok) return parsed.response;
         const prev = readConfig(ctx);
@@ -382,7 +385,7 @@ export function createVoiceCallRoutes(ctx: ExtensionContext, manager: VoiceCallM
             rawEntry ? { ...rawEntry, apiKey: resolvedKey } : undefined,
             prevEntry,
         );
-        const res = manager.issueAsrTestTicket(engine, probeCfg);
+        const res = manager.issueAsrTestTicket(engine, probeCfg, principal);
         if (!res.ok) return fail(c, res.error, res.status);
         return reply(c, { ticket: res.ticket, wsPath: res.wsPath });
     });
@@ -427,11 +430,14 @@ export function createVoiceCallRoutes(ctx: ExtensionContext, manager: VoiceCallM
     });
 
     app.post("/ticket", async (c) => {
+        c.header("Cache-Control", "no-store");
+        const principal = ctx.host.authPrincipal(c.req.raw);
+        if (!principal || !ctx.host.isAuthPrincipalActive(principal)) return fail(c, "Unauthorized", 401);
         const parsed = await parseJsonBody(c);
         if (!parsed.ok) return parsed.response;
         const sessionId = typeof parsed.body.sessionId === "string" ? parsed.body.sessionId.trim() : "";
         if (!sessionId) return fail(c, "sessionId 必填", 400);
-        const res = await manager.issueTicket(sessionId);
+        const res = await manager.issueTicket(sessionId, principal);
         if (!res.ok) return fail(c, res.error, res.status);
         return reply(c, {
             ticket: res.ticket,

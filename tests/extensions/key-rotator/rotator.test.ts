@@ -1,3 +1,4 @@
+import { fixtureCredentials } from "./credential-fixture.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Credential, CredentialStore } from "@earendil-works/pi-ai";
 
@@ -83,7 +84,7 @@ const FILE = `/tmp/key-rotator-rotator-test-${process.pid}/config.json`;
 let fakeClock = 4_000_000_000_000;
 
 function writeConfig(shape: KeyRotatorConfigShape): KeyRotatorConfig {
-    const config = new KeyRotatorConfig(FILE);
+    const config = new KeyRotatorConfig(fixtureCredentials(FILE));
     config.save(shape);
     return config;
 }
@@ -200,7 +201,7 @@ describe("KeyRotator.pickKey", () => {
 
     it("F-23：key-rotator.json 损坏时 pickKey()（含 preloadedShape 路径）直接抛错不返回 undefined；ENOENT 与空配置仍正常透传", async () => {
         // 1. ENOENT（文件不存在）→ 返回 undefined 正常透传
-        const missingConfig = new KeyRotatorConfig(FILE);
+        const missingConfig = new KeyRotatorConfig(fixtureCredentials(FILE));
         const missingRotator = new KeyRotator(missingConfig);
         expect(missingRotator.pickKey("p", 1000)).toBeUndefined();
 
@@ -211,12 +212,13 @@ describe("KeyRotator.pickKey", () => {
 
         // 3. 文件 JSON 损坏 → pickKey() 直接抛错，绝不返回 undefined 回退主 key
         state.files.set(FILE, { content: "{ broken json", mtime: 500 });
-        const corruptConfig = new KeyRotatorConfig(FILE);
+        const corruptConfig = new KeyRotatorConfig(fixtureCredentials(FILE));
         const corruptRotator = new KeyRotator(corruptConfig);
         expect(() => corruptRotator.pickKey("p", 1000)).toThrow(/配置文件损坏或无法读取.*provider "p"/);
 
         // 4. preloadedShape 路径（调用方先 get() 再传 shape）同样抛错
-        const preloaded = corruptConfig.get();
+        expect(() => corruptConfig.get()).toThrow(/credential configuration unavailable/);
+        const preloaded = {providers:{}};
         expect(() => corruptRotator.pickKey("p", 1000, preloaded)).toThrow(/配置文件损坏或无法读取.*provider "p"/);
 
         // 5. credentialStoreWithRotation 装饰器路径：损坏时直接 reject，绝不调用 base.read() 回退主 key
@@ -230,13 +232,13 @@ describe("KeyRotator.pickKey", () => {
             modify: async () => undefined,
             delete: async () => {},
         };
-        const wrapped = credentialStoreWithRotation(base, corruptRotator, new KeyRotatorConfig(FILE));
+        const wrapped = credentialStoreWithRotation(base, corruptRotator, new KeyRotatorConfig(fixtureCredentials(FILE)));
         await expect(wrapped.read("p")).rejects.toThrow(/配置文件损坏或无法读取.*provider "p"/);
         expect(baseCalls).toEqual([]);
 
         // 6. ENOENT 场景经装饰器正常透传主 key
         state.files.clear();
-        const wrappedMissing = credentialStoreWithRotation(base, new KeyRotator(new KeyRotatorConfig(FILE)), new KeyRotatorConfig(FILE));
+        const wrappedMissing = credentialStoreWithRotation(base, new KeyRotator(new KeyRotatorConfig(fixtureCredentials(FILE))), new KeyRotatorConfig(fixtureCredentials(FILE)));
         await expect(wrappedMissing.read("p")).resolves.toEqual({ type: "api_key", key: "master-key" });
         expect(baseCalls).toEqual(["p"]);
     });
@@ -360,7 +362,7 @@ describe("credentialStoreWithRotation", () => {
     it("passes through to the base store for unconfigured providers (including oauth)", async () => {
         const { store, calls } = baseStore(() => oauthCredential);
         const rotator = new KeyRotator(writeConfig(shapeWith([{ key: "k1" }])));
-        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(FILE));
+        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(fixtureCredentials(FILE)));
 
         await expect(wrapped.read("other-provider")).resolves.toBe(oauthCredential);
         expect(calls).toEqual(["read:other-provider"]);
@@ -372,7 +374,7 @@ describe("credentialStoreWithRotation", () => {
         const withEnv: Credential = { type: "api_key", key: "original", env: { BASE_URL: "https://x" } } as Credential;
         const { store, calls } = baseStore(() => withEnv);
         const rotator = new KeyRotator(writeConfig(shapeWith([{ key: "k1" }, { key: "k2" }])));
-        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(FILE));
+        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(fixtureCredentials(FILE)));
 
         await expect(wrapped.read("p")).resolves.toEqual({ type: "api_key", key: "k1", env: { BASE_URL: "https://x" } });
         expect(calls).toEqual(["read:p"]);
@@ -381,7 +383,7 @@ describe("credentialStoreWithRotation", () => {
     it("omits env when the base credential has none (no fabricated env key)", async () => {
         const { store } = baseStore(() => ({ type: "api_key", key: "original" }) as Credential);
         const rotator = new KeyRotator(writeConfig(shapeWith([{ key: "k1" }])));
-        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(FILE));
+        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(fixtureCredentials(FILE)));
 
         await expect(wrapped.read("p")).resolves.toEqual({ type: "api_key", key: "k1" });
     });
@@ -389,7 +391,7 @@ describe("credentialStoreWithRotation", () => {
     it("passes an oauth base credential through untouched (key rotation must not override oauth)", async () => {
         const { store, calls } = baseStore(() => oauthCredential);
         const rotator = new KeyRotator(writeConfig(shapeWith([{ key: "k1" }, { key: "k2" }])));
-        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(FILE));
+        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(fixtureCredentials(FILE)));
 
         // OAuth credential 携带刷新语义，整体透传，不轮换不覆盖。
         await expect(wrapped.read("p")).resolves.toBe(oauthCredential);
@@ -404,7 +406,7 @@ describe("credentialStoreWithRotation", () => {
             { key: "k1", disabled: true, recoverAt: recoverAt + 120_000 },
             { key: "k2", disabled: true, recoverAt },
         ])));
-        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(FILE));
+        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(fixtureCredentials(FILE)));
 
         // 全部 key 禁用时直接抛错，绝不静默回退返回原始主 key（先读 base 仅用于判别 OAuth）
         await expect(wrapped.read("p")).rejects.toThrow(
@@ -420,7 +422,7 @@ describe("credentialStoreWithRotation", () => {
         const rotatorAllDisabled = new KeyRotator(allDisabledConfig);
         const pickSpyDisabled = vi.spyOn(rotatorAllDisabled, "pickKey");
         const { store: oauthStore, calls } = baseStore(() => oauthCredential);
-        const wrappedDisabled = credentialStoreWithRotation(oauthStore, rotatorAllDisabled, new KeyRotatorConfig(FILE));
+        const wrappedDisabled = credentialStoreWithRotation(oauthStore, rotatorAllDisabled, new KeyRotatorConfig(fixtureCredentials(FILE)));
 
         await expect(wrappedDisabled.read("p")).resolves.toBe(oauthCredential);
         expect(pickSpyDisabled).not.toHaveBeenCalled();
@@ -430,7 +432,7 @@ describe("credentialStoreWithRotation", () => {
         const activeConfig = writeConfig(shapeWith([{ key: "k1" }, { key: "k2" }]));
         const rotatorActive = new KeyRotator(activeConfig);
         const pickSpyActive = vi.spyOn(rotatorActive, "pickKey");
-        const wrappedActive = credentialStoreWithRotation(oauthStore, rotatorActive, new KeyRotatorConfig(FILE));
+        const wrappedActive = credentialStoreWithRotation(oauthStore, rotatorActive, new KeyRotatorConfig(fixtureCredentials(FILE)));
 
         await expect(wrappedActive.read("p")).resolves.toBe(oauthCredential);
         expect(pickSpyActive).not.toHaveBeenCalled();
@@ -442,7 +444,7 @@ describe("credentialStoreWithRotation", () => {
         const original: Credential = { type: "api_key", key: "original-key" } as Credential;
         const { store, calls } = baseStore((providerId) => (providerId === "p" ? original : undefined));
         const rotator = new KeyRotator(writeConfig(shapeWith([])));
-        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(FILE));
+        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(fixtureCredentials(FILE)));
 
         await expect(wrapped.read("p")).resolves.toBe(original);
         expect(calls).toEqual(["read:p"]);
@@ -451,7 +453,7 @@ describe("credentialStoreWithRotation", () => {
     it("delegates list/modify/delete to the base store", async () => {
         const { store, calls } = baseStore(() => undefined);
         const rotator = new KeyRotator(writeConfig(shapeWith([{ key: "k1" }])));
-        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(FILE));
+        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(fixtureCredentials(FILE)));
 
         await wrapped.list();
         await wrapped.modify("p", async () => undefined);
@@ -460,7 +462,7 @@ describe("credentialStoreWithRotation", () => {
         expect(calls).toEqual(["list", "modify:p", "delete:p"]);
     });
 
-    it("uses mtime-cached config.get() without existsSync or redundant readFileSync on read", async () => {
+    it("rechecks the host credential service before and after asynchronous base read", async () => {
         const fs = await import("node:fs");
         const config = writeConfig(shapeWith([{ key: "k1" }, { key: "k2" }]));
         const rotator = new KeyRotator(config);
@@ -473,8 +475,8 @@ describe("credentialStoreWithRotation", () => {
 
         await expect(wrapped.read("p")).resolves.toEqual({ type: "api_key", key: "k1" });
         expect(vi.mocked(fs.existsSync)).not.toHaveBeenCalled();
-        expect(vi.mocked(fs.readFileSync)).not.toHaveBeenCalled();
-        expect(vi.mocked(fs.statSync)).toHaveBeenCalledTimes(2);
+        expect(vi.mocked(fs.readFileSync)).toHaveBeenCalledTimes(2);
+        expect(vi.mocked(fs.statSync)).not.toHaveBeenCalled();
     });
 
     it("reloads fresh config after await base.read() instead of reusing stale pre-await shape", async () => {
@@ -580,7 +582,7 @@ describe("KeyRotator persistence robustness", () => {
         state.files.set(FILE, { content: JSON.stringify(shapeWith([
             { key: "k1", disabled: true, recoverAt: 5000 },
         ])), mtime: 1 });
-        const config = new KeyRotatorConfig(FILE);
+        const config = new KeyRotatorConfig(fixtureCredentials(FILE));
         const rotator = new KeyRotator(config);
 
         // 真实 config：写盘会成功，这里换成抛错 config 验证容错
@@ -824,7 +826,7 @@ describe("error attribution boundary & abort handling", () => {
             delete: async () => {},
         };
         const rotator = fresh();
-        const wrapped = credentialStoreWithRotation(base, rotator, new KeyRotatorConfig(FILE));
+        const wrapped = credentialStoreWithRotation(base, rotator, new KeyRotatorConfig(fixtureCredentials(FILE)));
         const controller = new AbortController();
         controller.abort();
 
@@ -875,7 +877,7 @@ describe("disabledExtensions hot-passthrough", () => {
         state.configRaw = { resources: { disabledExtensions: ["KEY-Rotator"] } };
         const rotator = fresh();
         const { store, calls } = baseSpy();
-        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(FILE));
+        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(fixtureCredentials(FILE)));
 
         await expect(wrapped.read("p")).resolves.toMatchObject({ key: "original" });
         expect(calls).toEqual(["read:p"]);
@@ -887,7 +889,7 @@ describe("disabledExtensions hot-passthrough", () => {
         state.configRaw = { resources: { disabledExtensions: 5 } };
         const rotator = fresh();
         const { store, calls } = baseSpy();
-        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(FILE));
+        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(fixtureCredentials(FILE)));
 
         // 命中轮换后为 env 合并读一次底层 store（返回无 env 的 api_key → 不附 env）
         await expect(wrapped.read("p")).resolves.toEqual({ type: "api_key", key: "k1" });
@@ -898,7 +900,7 @@ describe("disabledExtensions hot-passthrough", () => {
         state.configGetThrows = true;
         const rotator = fresh();
         const { store, calls } = baseSpy();
-        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(FILE));
+        const wrapped = credentialStoreWithRotation(store, rotator, new KeyRotatorConfig(fixtureCredentials(FILE)));
 
         await expect(wrapped.read("p")).resolves.toEqual({ type: "api_key", key: "k1" });
         expect(calls).toEqual(["read:p"]);
@@ -944,7 +946,7 @@ describe("disabledExtensions TTL cache", () => {
 
     it("reuses the cached value inside the TTL window (config change is not re-read)", async () => {
         const rotator = fresh();
-        const wrapped = credentialStoreWithRotation(baseSpy(), rotator, new KeyRotatorConfig(FILE));
+        const wrapped = credentialStoreWithRotation(baseSpy(), rotator, new KeyRotatorConfig(fixtureCredentials(FILE)));
 
         // 首读：查一次 configManager（缓存 miss）
         await expect(wrapped.read("p")).resolves.toEqual({ type: "api_key", key: "k1" });
@@ -959,7 +961,7 @@ describe("disabledExtensions TTL cache", () => {
 
     it("re-reads config after the TTL expires (hot-disable lands within at most 1s)", async () => {
         const rotator = fresh();
-        const wrapped = credentialStoreWithRotation(baseSpy(), rotator, new KeyRotatorConfig(FILE));
+        const wrapped = credentialStoreWithRotation(baseSpy(), rotator, new KeyRotatorConfig(fixtureCredentials(FILE)));
 
         await expect(wrapped.read("p")).resolves.toEqual({ type: "api_key", key: "k1" });
         expect(state.configGets).toBe(1);
@@ -972,7 +974,7 @@ describe("disabledExtensions TTL cache", () => {
 
     it("does not cache a configManager failure (next call retries the read)", async () => {
         const rotator = fresh();
-        const wrapped = credentialStoreWithRotation(baseSpy(), rotator, new KeyRotatorConfig(FILE));
+        const wrapped = credentialStoreWithRotation(baseSpy(), rotator, new KeyRotatorConfig(fixtureCredentials(FILE)));
 
         state.configGetThrows = true;
         await expect(wrapped.read("p")).resolves.toEqual({ type: "api_key", key: "k1" });

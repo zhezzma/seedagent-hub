@@ -1,7 +1,6 @@
 /**
  * tunnel 扩展的 HTTP 端点（多 provider 分发层，协议无关）：
  *   GET  /state        → {serverPort, lanIps, providers: Record<id, TunnelStateEx>}
- *   POST /share-token  → {shareToken}（按需获取，Cache-Control: no-store，不随 3s 轮询暴露）
  *   POST /start/:id    → 一键拉起指定 provider（含各自预热；失败 502 带原因）
  *   POST /stop/:id     → 停止指定 provider（幂等）
  *   未知 id → 404
@@ -20,9 +19,7 @@ import { providerRegistry } from "./registry.js";
 import type { TunnelProvider, TunnelState } from "./tunnel-provider.js";
 import { getRealLanIps } from "./lan-ip.js";
 import { resolveLocalServerPort } from "./local-port.js";
-import { getTunnelLog, requireTunnelBearerToken } from "./runtime.js";
-
-export { requireTunnelBearerToken };
+import { getTunnelLog } from "./runtime.js";
 
 /** /state 与 start/stop 响应的单 provider 状态形状。 */
 export interface TunnelStateEx extends TunnelState {
@@ -72,14 +69,6 @@ export function createTunnelRoutes(): Hono {
         const id = c.req.param("id")!;
         const provider = findProvider(id);
         if (!provider) return fail(c, `未知隧道 provider: ${id}`, 404);
-        // 前置必填令牌校验：所有 provider 公网暴露共用的安全边界，未配置 BEARER_TOKEN 时拒绝启动
-        try {
-            requireTunnelBearerToken();
-        } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            getTunnelLog().error(`[tunnel] 拒绝启动 ${id}：${message}`);
-            return fail(c, message, 500);
-        }
         try {
             const state = await provider.start();
             return reply(c, { ...state, configured: provider.isConfigured(), label: provider.label });
@@ -96,21 +85,6 @@ export function createTunnelRoutes(): Hono {
         const provider = findProvider(id);
         if (!provider) return fail(c, `未知隧道 provider: ${id}`, 404);
         return reply(c, { ...provider.stop(), configured: provider.isConfigured(), label: provider.label });
-    });
-
-    // 按需获取分享令牌（供二维码与复制链接使用；与 3s 轮询 /state 隔离，禁止缓存）
-    app.post("/share-token", (c: Context) => {
-        c.header("Cache-Control", "no-store");
-        try {
-            return reply(c, {
-                // 服务端受鉴权端点下发已配置的非空分享令牌，客户端不向扩展裸露明文 token
-                shareToken: requireTunnelBearerToken(),
-            });
-        } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            getTunnelLog().error(`[tunnel] 拒绝下发 shareToken：${message}`);
-            return fail(c, message, 500);
-        }
     });
 
     // 查询全部 provider 状态 + 配置完整性 + 局域网地址（面板轮询）

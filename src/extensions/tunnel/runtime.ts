@@ -51,7 +51,3 @@ export function getTunnelServerPort(): number {
 export function isHostShuttingDown(): boolean {
     return activeCtx?.host.isShuttingDown() ?? false;
 }
-
-export function requireTunnelBearerToken(): string {
-    return requireTunnelCtx().host.requireBearerToken();
-}

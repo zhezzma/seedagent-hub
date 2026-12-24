@@ -90,6 +90,11 @@ function createCorruptedConfigError(providerId: string): Error {
  * - reportProviderError 是 session 扩展错误监听的上报入口：错误文本命中该
  *   provider 的 matchText 时禁用最近一次轮询选中的 key。
  */
+function readConfigForProvider(config: KeyRotatorConfig, providerId: string): KeyRotatorConfigShape {
+    try { return config.get(); }
+    catch { throw createCorruptedConfigError(providerId); }
+}
+
 export class KeyRotator {
     private readonly counters = new Map<string, number>();
     private readonly lastPick = new Map<string, { key: string; at: number }>();
@@ -104,7 +109,7 @@ export class KeyRotator {
      *  当轮询池非空但全部 key 均处于禁用/冷却状态时，直接抛出明确错误，绝不回退主 key。
      *  可选接收调用方已读取的 shape 以复用单次 statSync（热路径降 4 次 stat → 1 次）。 */
     pickKey(providerId: string, now: number = Date.now(), preloadedShape?: KeyRotatorConfigShape): string | undefined {
-        const shape = preloadedShape ?? this.config.get();
+        const shape = preloadedShape ?? readConfigForProvider(this.config, providerId);
         // fail-closed：配置文件损坏/不可读时直接抛错，绝不返回 undefined 静默回退 auth.json 主 key
         if (this.config.isCorrupted?.()) {
             throw createCorruptedConfigError(providerId);
@@ -259,7 +264,7 @@ export function credentialStoreWithRotation(
             // 已中止的请求不该推进轮询状态（lastPick/计数器），语义与 InMemoryCredentialStore 对齐
             options?.signal?.throwIfAborted();
             // 必须走自有属性守卫：providers["toString"] 等原型成员名会命中 Object.prototype 函数。
-            const shape = config.get();
+            const shape = readConfigForProvider(config, providerId);
             // fail-closed：配置文件损坏/不可读时直接抛错，绝不透传底层 store 回退主 key
             if (config.isCorrupted?.()) {
                 throw createCorruptedConfigError(providerId);

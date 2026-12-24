@@ -105,7 +105,9 @@ function buildPayload(
 ): KeyRotatorSettingsPayload {
     const { providers: providerIds, readable } = listRotationCapableProviders(readProviderConfigs);
     const runtime = getKeyRotatorRuntime();
-    const shape = runtime.config.get();
+    // The explicit corrupted flag is a display-only error state, never used for rotation or save.
+    let shape: KeyRotatorConfigShape;
+    try { shape = runtime.config.get(); } catch { shape = { providers: {} }; }
     const corrupted = runtime.config.isCorrupted();
 
     const providers: ProviderSettingsEntry[] = providerIds.map((providerId) => {
@@ -170,8 +172,8 @@ export function createKeyRotatorSettingsRoutes(
         }
 
         const runtime = getKeyRotatorRuntime();
-        const currentShape = runtime.config.get();
-        if (runtime.config.isCorrupted()) {
+        let currentShape: KeyRotatorConfigShape;
+        try { currentShape = runtime.config.get(); } catch {
             return fail(
                 c,
                 "当前 <DATA_DIR>/extension-data/key-rotator/key-rotator.json 配置文件损坏或无法读取，为保护已有 API Key 已拒绝覆盖保存，请先手动修复配置文件",
@@ -284,7 +286,7 @@ export function createKeyRotatorSettingsRoutes(
             }
             runtime.config.save(shape);
         } catch (error) {
-            return fail(c, `保存失败：${error instanceof Error ? error.message : String(error)}`, 500);
+            return fail(c, "凭据存储不可用，未确认保存成功", 503);
         }
 
         return reply(c, buildPayload(readProviderConfigs));

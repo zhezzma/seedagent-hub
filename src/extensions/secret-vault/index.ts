@@ -46,7 +46,7 @@ import {
 } from "@seedagent/sdk";
 import { SecretVault } from "./vault.js";
 import { clearLoaderFileCache, loadCredentials, readInvalidationEpoch } from "./loader.js";
-import { configureCredentialsDir, credentialsDir } from "./paths.js";
+import { configureCredentialsDir, credentialsDir, credentialsStore } from "./paths.js";
 import { createSecretVaultRoutes } from "./server-routes.js";
 
 /** 判断路径是否指向 credentials 目录下的 credential.json */
@@ -171,11 +171,11 @@ export function ensureCredentialsLoaded(options?: { force?: boolean }): Promise<
                         // 扫描期间发生写接口失效：立即进入下一轮重扫，确保发起方与等待方均看到写入后的新表
                         continue;
                     }
-                    if (fingerprint !== loadedFingerprint) {
+                    if (force || fingerprint !== loadedFingerprint) {
                         // 原子构建 + 替换：绝不先清空在线 vault 再 await I/O，
                         // 避免并发流式脱敏（api.output / afterTool / beforeRequest）在 I/O 窗口内漏脱敏。
                         const nextVault = new SecretVault();
-                        await loadCredentials(nextVault, credentialsDir(), activeWarn);
+                        await loadCredentials(nextVault, credentialsDir(), credentialsStore(), activeWarn);
                         if (startEpoch !== readInvalidationEpoch()) {
                             continue;
                         }
@@ -189,21 +189,24 @@ export function ensureCredentialsLoaded(options?: { force?: boolean }): Promise<
                         return;
                     }
                 }
+                throw new Error("[secret-vault] Credential reload interrupted by concurrent updates");
             } finally {
                 credentialsLoad = undefined;
             }
-        })().catch((error) => {
-            activeWarn(`[secret-vault] credentials load failed: ${error instanceof Error ? error.message : String(error)}`);
+        })().catch(() => {
+            // Failure cannot become an empty vault or successful reload.
+            // Keep previous known values for redacting in-flight output only.
+            loadedFingerprint = undefined;
+            lastFingerprintScanAt = 0;
+            activeWarn("[secret-vault] credential storage unavailable");
+            throw new Error("[secret-vault] credential storage unavailable");
         });
         return credentialsLoad;
     }
     // force 撞上在飞装载：在飞扫描可能早于本次外部磁盘变更，将并发 force 合并到单份后继重扫
     if (force) {
         if (!pendingForceFollowUp) {
-            pendingForceFollowUp = credentialsLoad.then(() => {
-                pendingForceFollowUp = undefined;
-                return ensureCredentialsLoaded({ force: true });
-            });
+            pendingForceFollowUp = credentialsLoad.finally(() => { pendingForceFollowUp = undefined; }).then(() => ensureCredentialsLoaded({ force: true }));
         }
         return pendingForceFollowUp;
     }
@@ -212,17 +215,17 @@ export function ensureCredentialsLoaded(options?: { force?: boolean }): Promise<
 
 // 无状态脱敏器（dispose 后仍可安全调用：仅依赖已配置的目录路径、日志回调与内存 vault）。
 async function redactText(text: string): Promise<string> {
-    await ensureCredentialsLoaded();
+    await ensureCredentialsLoaded().catch(() => { /* redact already known values only */ });
     return vault.redact(text);
 }
 
 /** 纯文本块脱敏映射（泛型保留原块类型）：返回 [替换后内容, 是否有修改]。 */
-function redactContentBlocks<T extends { type?: unknown; text?: unknown }>(content: readonly T[]): [T[], boolean] {
+function redactContentBlocks<T extends { type?: unknown; text?: unknown }>(content: readonly T[], redactor = vault): [T[], boolean] {
     let modified = false;
     const redacted = content.map((item) => {
         const block = item as { type?: unknown; text?: unknown };
         if (block?.type !== "text" || typeof block.text !== "string") return item;
-        const redactedText = vault.redact(block.text);
+        const redactedText = redactor.redact(block.text);
         if (redactedText === block.text) return item;
         modified = true;
         return { ...item, text: redactedText } as T;
@@ -270,7 +273,7 @@ export function prepareBashCommand(command: string, v: SecretVault): BashPrepare
  * afterTool 只补 output 文本块；bash 的 structuredOutput.output（retained tail）
  * 虽然已由 api.output 包装逐块脱敏，但块边界可能截断密钥——这里对完整文本再过一遍。
  */
-function redactStructuredOutput(result: ToolExecutionResult | ToolPark): ToolExecutionResult | ToolPark {
+function redactStructuredOutput(result: ToolExecutionResult | ToolPark, redactor = vault): ToolExecutionResult | ToolPark {
     // park 原样直通（对象身份保留）：wrapper 契约要求原样返回 base 的 park（BASE_PARKS
     // 身份校验）。判别用共享守卫 agent/contracts/tool-park（与 then-run.ts 同一处实现，
     // 判别知识集中单点）。park 无 structuredOutput，无事可做。
@@ -278,7 +281,7 @@ function redactStructuredOutput(result: ToolExecutionResult | ToolPark): ToolExe
     const so = result.structuredOutput;
     if (so !== null && typeof so === "object" && typeof (so as { output?: unknown }).output === "string") {
         const original = (so as { output: string }).output;
-        const redacted = vault.redact(original);
+        const redacted = redactor.redact(original);
         if (redacted !== original) {
             return { ...result, structuredOutput: { ...so, output: redacted } };
         }
@@ -318,17 +321,14 @@ function buildVaultSystemBlock(services: ReturnType<SecretVault["listServices"]>
 const shellSecretDecorator = <T extends ToolRegistration>(tool: T): T => ({
     ...tool,
     execute: async (args, api: ToolExecutionApi, context) => {
-        await ensureCredentialsLoaded();
         const command = (args as { command?: unknown }).command;
+        // Before injecting any value, force a protected host read even if the
+        // file fingerprint is unchanged (host key/marker might be unavailable).
+        await ensureCredentialsLoaded({ force: typeof command === "string" && vault.hasPlaceholder(command) });
         if (typeof command !== "string") return tool.execute(args, api, context);
 
-        let decision = prepareBashCommand(command, vault);
-        if (decision.kind === "unknown") {
-            // 命中未知占位符：穿透 1 秒冷却强制重扫一次（用户刚在磁盘新增/修改密钥）再判，
-            // 仍未知才报错。常规热路径（占位符全部已知）不触发，仍享冷却。
-            await ensureCredentialsLoaded({ force: true });
-            decision = prepareBashCommand(command, vault);
-        }
+        const executionVault = vault;
+        const decision = prepareBashCommand(command, executionVault);
         if (decision.kind === "block") {
             return { output: [{ type: "text", text: decision.reason }], isError: true } as ToolExecutionResult;
         }
@@ -342,12 +342,14 @@ const shellSecretDecorator = <T extends ToolRegistration>(tool: T): T => ({
         const secApi: ToolExecutionApi = {
             ...api,
             output: (chunk: string | Uint8Array, skipped?: unknown) =>
-                api.output(typeof chunk === "string" ? vault.redact(chunk) : chunk, skipped as never),
+                api.output(typeof chunk === "string" ? executionVault.redact(chunk) : chunk, skipped as never),
             outputWindow: undefined,
         };
 
         const rawResult = await tool.execute({ ...(args as Record<string, unknown>), command: decision.command } as never, secApi, context);
-        return redactStructuredOutput(rawResult);
+        if (isToolPark(rawResult)) return rawResult;
+        const [output, modified] = redactContentBlocks(rawResult.output ?? [], executionVault);
+        return redactStructuredOutput(modified ? { ...rawResult, output } : rawResult, executionVault);
     },
 } as T);
 
@@ -383,7 +385,7 @@ export const extension: Extension = defineExtension({
                 const output = result.output;
                 if (!output?.length) return undefined;
                 if (loadedFingerprint === undefined || seenInvalidationEpoch !== readInvalidationEpoch()) {
-                    await ensureCredentialsLoaded();
+                    await ensureCredentialsLoaded().catch(() => { /* keep redacting known values */ });
                 }
 
                 const [redactedOutput, modified] = redactContentBlocks(output);
@@ -396,7 +398,7 @@ export const extension: Extension = defineExtension({
         hook(GenerationTask, {
             beforeRequest: async (request) => {
                 if (loadedFingerprint === undefined || seenInvalidationEpoch !== readInvalidationEpoch()) {
-                    await ensureCredentialsLoaded();
+                    await ensureCredentialsLoaded().catch(() => { /* keep redacting known values */ });
                 }
                 let modified = false;
                 const cleanMessages = request.messages.map((message) => {
@@ -433,7 +435,7 @@ export const extension: Extension = defineExtension({
 });
 
 export function activate(ctx: ExtensionContext): ExtensionActivation {
-    configureCredentialsDir(ctx.paths.dataDir);
+    configureCredentialsDir(ctx.paths.dataDir, ctx.host.credentials);
     activeWarn = (message) => {
         try {
             ctx.log.warn(message);

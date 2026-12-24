@@ -1,3 +1,4 @@
+import { fixtureCredentials } from "./credential-fixture.js";
 /**
  * key-rotator 扩展机制单测（凭证层轮换：afterResponse 错误上报面）。
  *
@@ -54,6 +55,7 @@ beforeEach(() => {
     rmSync(CONFIG_FILE, { force: true });
     configureKeyRotatorRuntime({
         configFile: CONFIG_FILE,
+        credentials: fixtureCredentials(CONFIG_FILE),
         log: { info: vi.fn(), warn: vi.fn() },
         isDisabled: () => false,
     });

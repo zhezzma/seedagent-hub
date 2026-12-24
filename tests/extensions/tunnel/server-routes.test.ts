@@ -46,12 +46,6 @@ import { configureTunnelRuntime } from '@/extensions/tunnel/runtime.js';
 const store: { config: Record<string, unknown> } = { config: {} };
 const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
 
-const mockRequireBearerToken = () => {
-    const token = process.env.BEARER_TOKEN?.trim();
-    if (!token) throw new Error('未配置 BEARER_TOKEN');
-    return token;
-};
-
 function installTunnelCtx() {
     configureTunnelRuntime({
         id: 'tunnel',
@@ -64,7 +58,7 @@ function installTunnelCtx() {
             }),
             host: vi.fn(() => ({ serverHost: '0.0.0.0', serverPort: Number(process.env.PORT || 18789) })),
         },
-        host: { isShuttingDown: () => false, requireBearerToken: mockRequireBearerToken },
+        host: { isShuttingDown: () => false },
     } as unknown as ExtensionContext);
 }
 
@@ -72,7 +66,7 @@ function installTunnelCtx() {
 const lanIpMock = vi.hoisted(() => ({ getRealLanIps: vi.fn(async () => ['192.168.4.200']) }));
 vi.mock('@/extensions/tunnel/lan-ip.js', () => lanIpMock);
 
-import { createTunnelRoutes, requireTunnelBearerToken } from '@/extensions/tunnel/server-routes.js';
+import { createTunnelRoutes } from '@/extensions/tunnel/server-routes.js';
 import { activate } from '@/extensions/tunnel/index.js';
 
 function createRoutes() {
@@ -89,7 +83,7 @@ function createRoutes() {
             }),
             host: vi.fn(() => ({ serverHost: '0.0.0.0', serverPort: Number(process.env.PORT || 18789) })),
         },
-        host: { isShuttingDown: () => false, requireBearerToken: mockRequireBearerToken },
+        host: { isShuttingDown: () => false },
     } as unknown as ExtensionContext);
 }
 
@@ -125,7 +119,7 @@ describe('tunnel server routes（分发层）', () => {
         const res = await buildApp().request('/api/extensions/tunnel/state');
         expect(res.status).toBe(200);
         const body = await res.json();
-        // 顶层仅包含 serverPort/lanIps/providers（shareToken 剥离至按需 POST /share-token）
+        // 顶层仅包含 serverPort/lanIps/providers（不包含凭据）
         expect(Object.keys(body.payload).sort()).toEqual(['lanIps', 'providers', 'serverPort']);
         expect(body.payload).not.toHaveProperty('shareToken');
         expect(body.payload.serverPort).toBe(18789);
@@ -191,27 +185,11 @@ describe('tunnel server routes（分发层）', () => {
         }
     });
 
-    it('POST /share-token：合法 BEARER_TOKEN 返回 trim 后值，缺失/空白拒绝返回 500 且带 Cache-Control: no-store', async () => {
-        process.env.BEARER_TOKEN = '  custom-token-123  ';
-        const res = await buildApp().request('/api/extensions/tunnel/share-token', { method: 'POST' });
-        expect(res.status).toBe(200);
-        expect(res.headers.get('cache-control')).toBe('no-store');
-        await expect(res.json()).resolves.toEqual({ ok: true, payload: { shareToken: 'custom-token-123' } });
-
-        for (const bad of [undefined, '', '   ']) {
-            if (bad === undefined) delete process.env.BEARER_TOKEN;
-            else process.env.BEARER_TOKEN = bad;
-            vi.mocked(logger.error).mockClear();
-
-            const errRes = await buildApp().request('/api/extensions/tunnel/share-token', { method: 'POST' });
-            expect(errRes.status).toBe(500);
-            expect(errRes.headers.get('cache-control')).toBe('no-store');
-            const body = await errRes.json();
-            expect(body.ok).toBe(false);
-            expect(body.error).toContain('BEARER_TOKEN');
-            expect(body).not.toHaveProperty('payload');
-            expect(vi.mocked(logger.error)).toHaveBeenCalledTimes(1);
-        }
+    it("has no legacy master-credential sharing route", async () => {
+        const response = await buildApp().request("/api/extensions/tunnel/share-token", { method: "POST" });
+        expect(response.status).toBe(404);
+        expect(await response.text()).not.toContain("test-strong-token");
+        expect((await (await buildApp().request("/api/extensions/tunnel/state")).json()).payload).not.toHaveProperty("shareToken");
     });
 
     it('POST /start/ssh 走通：返回 TunnelStateEx 并调用对应 provider', async () => {
@@ -225,22 +203,6 @@ describe('tunnel server routes（分发层）', () => {
         // 分发层协议无关：只触达目标 provider
         expect(registryMock.devbridge.start).not.toHaveBeenCalled();
         expect(registryMock.cloudflare.start).not.toHaveBeenCalled();
-    });
-
-    it('POST /start/ssh：BEARER_TOKEN 缺失或纯空白时拒绝启动并返回 500 + error 日志', async () => {
-        for (const bad of [undefined, '', '   ']) {
-            if (bad === undefined) delete process.env.BEARER_TOKEN;
-            else process.env.BEARER_TOKEN = bad;
-            vi.clearAllMocks();
-
-            const res = await buildApp().request('/api/extensions/tunnel/start/ssh', { method: 'POST' });
-            expect(res.status).toBe(500);
-            const body = await res.json();
-            expect(body.ok).toBe(false);
-            expect(body.error).toContain('BEARER_TOKEN');
-            expect(registryMock.ssh.start).not.toHaveBeenCalled();
-            expect(vi.mocked(logger.error)).toHaveBeenCalledTimes(1);
-        }
     });
 
     it('POST /start/:id provider start 失败 → 502 带原因', async () => {
@@ -310,7 +272,7 @@ describe('tunnel route registration', () => {
         expect(String((logger.warn as ReturnType<typeof vi.fn>).mock.calls[0]?.[0])).toContain('配置不完整');
     });
 
-    it('onStart (autostart) fires provider start asynchronously when BEARER_TOKEN is configured', async () => {
+    it('onStart (autostart) fires provider start asynchronously for configured providers', async () => {
         const provider = createRoutes();
         store.config['tunnel'] = {
             providers: {
@@ -326,21 +288,6 @@ describe('tunnel route registration', () => {
         // 未勾 autostart 的 provider 不得被触达
         expect(registryMock.cloudflare.start).not.toHaveBeenCalled();
         expect(logger.error).not.toHaveBeenCalled();
-    });
-
-    it('onStart (autostart) refuses to start providers when BEARER_TOKEN is missing or blank', async () => {
-        delete process.env.BEARER_TOKEN;
-        const provider = createRoutes();
-        store.config['tunnel'] = {
-            providers: {
-                ssh: { autostart: true },
-            },
-        };
-
-        await provider.server!.onStart!();
-        expect(registryMock.ssh.start).not.toHaveBeenCalled();
-        const errorCalls = vi.mocked(logger.error).mock.calls.map(([m]) => String(m));
-        expect(errorCalls.some((m) => m.includes('BEARER_TOKEN'))).toBe(true);
     });
 
     it('onStart catches provider start failure and logs instead of unhandled rejection', async () => {
@@ -369,22 +316,5 @@ describe('tunnel route registration', () => {
         expect(registryMock.ssh.stop).toHaveBeenCalled();
         expect(registryMock.devbridge.stop).toHaveBeenCalled();
         expect(registryMock.cloudflare.stop).toHaveBeenCalled();
-    });
-});
-
-describe('requireTunnelBearerToken', () => {
-    it('缺失/空白 token 抛错；合法 token 返回 trim 后值', () => {
-        for (const bad of [undefined, '', '   ']) {
-            if (bad === undefined) delete process.env.BEARER_TOKEN;
-            else process.env.BEARER_TOKEN = bad;
-            expect(() => requireTunnelBearerToken()).toThrow(/BEARER_TOKEN/);
-        }
-
-        process.env.BEARER_TOKEN = '  strong-random-value  ';
-        try {
-            expect(requireTunnelBearerToken()).toBe('strong-random-value');
-        } finally {
-            process.env.BEARER_TOKEN = 'test-strong-token';
-        }
     });
 });

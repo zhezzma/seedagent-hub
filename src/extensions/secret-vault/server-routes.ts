@@ -27,6 +27,7 @@ async function readJsonBody(c: { req: { json: () => Promise<unknown> } }): Promi
 
 export function createSecretVaultRoutes(): Hono {
     const app = new Hono();
+    app.onError((_error, c) => fail(c, "Credential storage unavailable; no credential changes were confirmed", 503));
 
     // 所有凭据接口响应含明文密钥：禁止浏览器与中间代理缓存
     app.use("*", async (c, next) => {

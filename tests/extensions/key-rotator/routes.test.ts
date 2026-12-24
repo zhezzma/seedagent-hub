@@ -1,3 +1,4 @@
+import { fixtureCredentials } from "./credential-fixture.js";
 import { join } from "node:path";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,6 +30,7 @@ describe("key-rotator activate registration", () => {
             id: "key-rotator",
             dataRoot: root,
             overrides: {
+                host: { credentials: fixtureCredentials(join(root, "data", "key-rotator", "key-rotator.json")) },
                 paths: { dataDir: join(root, "data", "key-rotator") },
                 models: { readProviderConfigs: () => ({ readable: true, providers: {} }) },
             },

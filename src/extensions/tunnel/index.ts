@@ -10,7 +10,7 @@ import type {
 import { readTunnelProvidersConfig, type TunnelProvidersConfig } from "./config.js";
 import { providerRegistry } from "./registry.js";
 import { configureTunnelRuntime } from "./runtime.js";
-import { createTunnelRoutes, requireTunnelBearerToken } from "./server-routes.js";
+import { createTunnelRoutes } from "./server-routes.js";
 import { createTunnelSettingsRoutes } from "./settings-routes.js";
 
 function listPublicEndpoints(): PublicEndpointInfo[] {
@@ -64,13 +64,6 @@ export function activate(ctx: ExtensionContext): ExtensionActivation {
                     if (!slice?.autostart) continue;
                     if (!provider.isConfigured()) {
                         ctx.log.warn(`[tunnel] ${provider.id} autostart 已启用但配置不完整，本次启动跳过自动连接（请在扩展设置补全凭据）`);
-                        continue;
-                    }
-                    try {
-                        requireTunnelBearerToken();
-                    } catch (error) {
-                        const message = error instanceof Error ? error.message : String(error);
-                        ctx.log.error(`[tunnel] ${provider.id} autostart 已拒绝：${message}`);
                         continue;
                     }
                     ctx.log.info(`[tunnel] ${provider.id} autostart: 初始化并连接远程隧道 on server start`);

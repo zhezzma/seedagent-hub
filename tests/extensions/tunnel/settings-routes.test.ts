@@ -43,7 +43,7 @@ function installTunnelCtx() {
                 configManagerMock.updateExtensionConfig("tunnel", updater),
             host: () => ({ serverHost: "0.0.0.0", serverPort: configManagerMock.get().server?.port ?? 18789 }),
         },
-        host: { isShuttingDown: () => false, requireBearerToken: () => "test-token" },
+        host: { isShuttingDown: () => false },
     } as unknown as ExtensionContext);
 }
 

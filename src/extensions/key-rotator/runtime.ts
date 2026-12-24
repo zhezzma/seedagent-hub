@@ -1,19 +1,22 @@
 import { existsSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ExtensionLogger } from "@seedagent/sdk";
-import { KeyRotatorConfig } from "./config.js";
+import { KeyRotatorConfig, type KeyRotatorCredentials } from "./config.js";
 import { configureKeyRotatorCallbacks, KeyRotator } from "./rotator.js";
 
 let configuredConfigFile: string | undefined;
+let configuredCredentials: KeyRotatorCredentials | undefined;
 let configuredLog: Pick<ExtensionLogger, "info" | "warn"> | undefined;
 let runtimeInstance: KeyRotatorRuntime | undefined;
 
 export function configureKeyRotatorRuntime(opts: {
     configFile: string;
+    credentials: KeyRotatorCredentials;
     log?: Pick<ExtensionLogger, "info" | "warn">;
     isDisabled?: () => boolean;
 }): void {
     configuredConfigFile = opts.configFile;
+    configuredCredentials = opts.credentials;
     configuredLog = opts.log;
     configureKeyRotatorCallbacks({ isDisabled: opts.isDisabled, log: opts.log });
     // Re-create runtime if config path changes (e.g. hot reload or tests)
@@ -71,7 +74,8 @@ export function getKeyRotatorRuntime(): KeyRotatorRuntime {
     if (!runtimeInstance) {
         sweepStaleTempFiles();
         const warn = (msg: string) => (configuredLog?.warn ?? console.warn)(msg);
-        const config = new KeyRotatorConfig(keyRotatorConfigFile(), warn);
+        if (!configuredCredentials) throw new Error("[key-rotator] credential service not configured");
+        const config = new KeyRotatorConfig(configuredCredentials, warn);
         runtimeInstance = { config, rotator: new KeyRotator(config, Math.random, configuredLog) };
     }
     return runtimeInstance;

@@ -1,3 +1,4 @@
+import { fixtureCredentials } from "./credential-fixture.js";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -63,6 +64,7 @@ function writeModels(providers: Record<string, unknown>) {
 beforeEach(() => {
     configureKeyRotatorRuntime({
         configFile: CONFIG_FILE,
+        credentials: fixtureCredentials(CONFIG_FILE),
         log: { info: vi.fn(), warn: vi.fn() },
         isDisabled: () => false,
     });
@@ -301,15 +303,15 @@ describe("key-rotator settings REST routes", () => {
         expect(readConfigFile().providers).toEqual({});
     });
 
-    it("folds fs save errors into 500 response", async () => {
+    it("fails closed with 503 when protected save is unavailable", async () => {
         writeModels({ "glm-coding": { apiKey: "base-key" } });
         const spy = vi.spyOn(getKeyRotatorRuntime().config, "save").mockImplementation(() => {
             throw new Error("EACCES: read-only filesystem");
         });
         try {
             const res = await putSettings({ "glm-coding": { keys: "k1" } });
-            expect(res.status).toBe(500);
-            expect(res.json.error).toContain("保存失败");
+            expect(res.status).toBe(503);
+            expect(res.json.error).toContain("凭据存储不可用");
         } finally {
             spy.mockRestore();
         }

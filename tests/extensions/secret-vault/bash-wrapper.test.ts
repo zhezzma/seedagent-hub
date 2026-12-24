@@ -1,3 +1,5 @@
+import { credentialsStore } from "@/extensions/secret-vault/paths.js";
+import { fixtureCredentials } from "./credential-fixture.js";
 /**
  * 回归测试：secret-vault bash wrapper（wrapTool 装饰器）。
  *
@@ -52,6 +54,7 @@ const activation = secretVault.activate(createMockExtensionContext({
     id: "secret-vault",
     dataRoot: fixtureDir,
     overrides: {
+        host: { credentials: fixtureCredentials(join(fixtureDir, "extension-data", "secret-vault", "credentials")) },
         paths: {
             dataDir: join(fixtureDir, "extension-data", "secret-vault"),
         },
@@ -62,7 +65,7 @@ const redactText = activation.contributions!.textRedactor!;
 /** 构造已装载 fixture 凭据的 vault。 */
 async function loadedVault(): Promise<SecretVault> {
     const v = new SecretVault();
-    await loadCredentials(v, credDir);
+    await loadCredentials(v, credDir, fixtureCredentials(credDir));
     return v;
 }
 
@@ -336,7 +339,7 @@ describe("未知占位符穿透冷却强制重扫", () => {
         expect(result.output[0].text).toContain("NEW_KEY");
     });
 
-    it("冷却窗口内占位符全部已知的常规命令不穿透冷却（零额外扫盘）", async () => {
+    it("已知占位符注入前仍强制验证宿主凭据保护状态", async () => {
         await secretVault.ensureCredentialsLoaded();
         addNewService();
 
@@ -344,6 +347,25 @@ describe("未知占位符穿透冷却强制重扫", () => {
         expect(await redactText(`leak ${NEW_VALUE}`)).toBe(`leak ${NEW_VALUE}`);
         const { api } = mockApi();
         await wrappedBash().execute({ command: "echo {{secret:REPRO_KEY}}" }, api, {});
-        expect(await redactText(`leak ${NEW_VALUE}`)).toBe(`leak ${NEW_VALUE}`);
+        expect(await redactText(`leak ${NEW_VALUE}`)).toBe("leak [REDACTED:NEW_KEY]");
+    });
+});
+
+describe("protected credentials unavailable", () => {
+    it("cannot use cached secrets after a host read failure even with unchanged mtime", async () => {
+        mkdirSync(join(credDir,"repro"),{recursive:true});
+        writeFileSync(join(credDir,"repro","credential.json"),JSON.stringify({api_key:SECRET_VALUE}));
+        writeFileSync(join(credDir,"repro","manifest.json"),JSON.stringify({name:"repro",description:"fixture",secrets:{REPRO_KEY:{field:"api_key",description:"fixture"}}}));
+        secretVault.resetCredentialsLoadForTest();
+        await secretVault.ensureCredentialsLoaded({force:true});
+        const spy=vi.spyOn(credentialsStore(),"readJson").mockImplementation(()=>{throw new Error("simulated host key unavailable");});
+        try {
+            const execute=vi.fn(async()=>({output:[{type:"text",text:"must not execute"}]}));
+            const wrapped=bashDecorator()({name:"bash",execute}) as {execute:(args:unknown,api:unknown,ctx:unknown)=>Promise<unknown>};
+            const {api}=mockApi();
+            await expect(wrapped.execute({command:"echo {{secret:REPRO_KEY}}"},api,{})).rejects.toThrow(/credential storage unavailable/);
+            expect(execute).not.toHaveBeenCalled();
+            expect(await redactText(SECRET_VALUE)).toBe("[REDACTED:REPRO_KEY]");
+        } finally { spy.mockRestore(); }
     });
 });

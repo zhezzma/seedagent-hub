@@ -2,6 +2,8 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 import type { SecretVault, SecretEntry, ParamEntry } from "./vault.js";
+import type { ExtensionContext } from "@seedagent/sdk";
+import { credentialRelativePath } from "./paths.js";
 
 // ── manifest.json 类型定义 ──────────────────────────────────────────
 export interface ManifestSecret {
@@ -122,14 +124,16 @@ function pruneFileCache(credentialsDir: string, seenPaths: ReadonlySet<string>):
 export async function loadCredentials(
     vault: SecretVault,
     credentialsDir: string,
+    credentials: ExtensionContext["host"]["credentials"],
     warn: (message: string) => void = (message) => console.warn(message),
 ): Promise<void> {
     const resolvedDir = resolve(credentialsDir);
     const seenPaths = new Set<string>();
     let entries: string[];
     try {
-        entries = await readdir(resolvedDir);
-    } catch {
+        entries = (await readdir(resolvedDir, { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => entry.name);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("[secret-vault] Credentials directory unavailable");
         pruneFileCache(resolvedDir, seenPaths);
         warn(`[secret-vault] credentials dir not found: ${credentialsDir}`);
         return;
@@ -140,23 +144,16 @@ export async function loadCredentials(
         entries.map(async (entry) => {
             const serviceDir = resolve(resolvedDir, entry);
             const manifestPath = resolve(serviceDir, "manifest.json");
-            const credentialPath = resolve(serviceDir, "credential.json");
-
-            // 两个文件并发读取（走 mtime 缓存）
-            const [manifest, credential] = await Promise.all([
-                readJsonCached<Manifest>(manifestPath),
-                readJsonCached<Record<string, unknown>>(credentialPath),
-            ]);
-
-            if (manifest) seenPaths.add(manifestPath);
-            if (credential) seenPaths.add(credentialPath);
-
-            if (!manifest || !credential) {
-                // 静默跳过：可能是非规范目录或遗留文件
-                return;
+            // Cache plain manifest metadata only; host protects credential values.
+            const manifest = await readJsonCached<Manifest>(manifestPath);
+            if (!manifest) return;
+            seenPaths.add(manifestPath);
+            const credential = credentials.readJson<Record<string, unknown>>(credentialRelativePath(entry));
+            if (credential === undefined) return;
+            if (!credential || typeof credential !== "object" || Array.isArray(credential)) {
+                throw new Error("[secret-vault] Credential data is invalid");
             }
 
-            // 构建密钥列表
             const secrets: SecretEntry[] = [];
             for (const [secretName, def] of Object.entries(manifest.secrets)) {
                 const value = credential[def.field];

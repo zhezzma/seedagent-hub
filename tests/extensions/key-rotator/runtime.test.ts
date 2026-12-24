@@ -1,3 +1,4 @@
+import { fixtureCredentials } from "./credential-fixture.js";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +20,7 @@ describe("key-rotator runtime singleton", () => {
         configFile = join(dataDir, "key-rotator.json");
         configureKeyRotatorRuntime({
             configFile,
+            credentials: fixtureCredentials(configFile),
             log: { info: vi.fn(), warn: vi.fn() },
             isDisabled: () => false,
         });
@@ -50,6 +52,7 @@ describe("key-rotator runtime singleton", () => {
 
         configureKeyRotatorRuntime({
             configFile,
+            credentials: fixtureCredentials(configFile),
             log: { info: vi.fn(), warn: vi.fn() },
             isDisabled: () => false,
         });

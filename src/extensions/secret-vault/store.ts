@@ -8,7 +8,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { writeFileAtomicSync } from "../../shared/atomic-write.js";
 import { isRecord } from "../../shared/record.js";
 import { invalidateCredentialsCache, type Manifest, type ManifestParam, type ManifestSecret } from "./loader.js";
-import { credentialsDir } from "./paths.js";
+import { credentialsDir, credentialsStore, credentialRelativePath } from "./paths.js";
 
 export interface VaultSecretItem {
     /** 占位符名称（如 GITHUB_TOKEN，匹配 /^[A-Z0-9_]+$/） */
@@ -154,16 +154,9 @@ function readServiceDir(root: string, entry: string): VaultServiceRecord | null 
         return null;
     }
 
-    let credential: Record<string, unknown> = {};
-    try {
-        const rawCred = readFileSync(join(serviceDir, "credential.json"), "utf-8");
-        const parsedCred = JSON.parse(rawCred) as unknown;
-        if (isRecord(parsedCred)) {
-            credential = parsedCred;
-        }
-    } catch {
-        // 缺少或无法解析 credential.json 时允许展示并在 UI 中补全保存
-    }
+    const parsedCred = credentialsStore().readJson(credentialRelativePath(entry));
+    if (parsedCred !== undefined && !isRecord(parsedCred)) throw new Error("[secret-vault] Credential data is invalid");
+    const credential = parsedCred ?? {};
 
     const secrets: VaultSecretItem[] = [];
     if (isRecord(manifest.secrets)) {
@@ -427,11 +420,7 @@ function persistServiceFiles(serviceDir: string, record: VaultServiceRecord): vo
     }
 
     // 先写 credential.json（含真实密钥，0o600 权限），再写 manifest.json
-    writeFileAtomicSync(
-        join(serviceDir, "credential.json"),
-        `${JSON.stringify(credentialObj, null, 2)}\n`,
-        { dirMode: 0o700, mode: 0o600, windowsRetry: {} },
-    );
+    credentialsStore().writeJson(credentialRelativePath(record.dir), credentialObj);
     writeFileAtomicSync(
         join(serviceDir, "manifest.json"),
         `${JSON.stringify(manifestObj, null, 2)}\n`,
@@ -519,6 +508,8 @@ export function deleteVaultService(rawDir: string): StoreResult<{ deleted: strin
         return { ok: false, status: 404, message: `未找到账号 "${dir}"` };
     }
 
+    // Refuse to erase an unreadable/locked credential store.
+    credentialsStore().readJson(credentialRelativePath(dir));
     rmSync(verifiedDir, { recursive: true, force: true });
     // 方案 B：删后立即归零冷却时间戳与指纹缓存，已删密钥立即退出内存表
     invalidateCredentialsCache(credentialsDir());

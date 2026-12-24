@@ -1,3 +1,4 @@
+import { fixtureCredentials } from "./credential-fixture.js";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -154,19 +155,19 @@ describe("loadCredentials fileCache 清理（P19）", () => {
         try {
             writeSvc("old_secret_value_111");
             const v1 = new SecretVault();
-            await loadCredentials(v1, credsDir);
+            await loadCredentials(v1, credsDir, fixtureCredentials(credsDir));
             expect(v1.redact("x=old_secret_value_111")).toBe("x=[REDACTED:SVC_TOKEN]");
 
             // 删除服务目录后再次扫描，应剔除 fileCache 中的旧路径条目
             rmSync(svcDir, { recursive: true, force: true });
             const v2 = new SecretVault();
-            await loadCredentials(v2, credsDir);
+            await loadCredentials(v2, credsDir, fixtureCredentials(credsDir));
             expect(v2.listServices()).toEqual([]);
 
             // 用完全相同 mtime 重建不同明文：若旧缓存未剔除会命中 mtime 缓存返回旧值
             writeSvc("new_secret_value_222");
             const v3 = new SecretVault();
-            await loadCredentials(v3, credsDir);
+            await loadCredentials(v3, credsDir, fixtureCredentials(credsDir));
             expect(v3.redact("x=new_secret_value_222")).toBe("x=[REDACTED:SVC_TOKEN]");
             expect(v3.redact("x=old_secret_value_111")).toBe("x=old_secret_value_111");
         } finally {
@@ -203,29 +204,29 @@ describe("loadCredentials fileCache 清理（P19）", () => {
             // 1) "." 相对路径写入缓存 → 删除服务后用 "." 重扫应清理缓存
             writeSvc("rel_old_secret_111");
             const v1 = new SecretVault();
-            await loadCredentials(v1, ".");
+            await loadCredentials(v1, ".", fixtureCredentials("."));
             expect(v1.redact("x=rel_old_secret_111")).toBe("x=[REDACTED:REL_TOKEN]");
 
             rmSync(svcDir, { recursive: true, force: true });
             const v2 = new SecretVault();
-            await loadCredentials(v2, ".");
+            await loadCredentials(v2, ".", fixtureCredentials("."));
             expect(v2.listServices()).toEqual([]);
 
             writeSvc("rel_new_secret_222");
             const v3 = new SecretVault();
-            await loadCredentials(v3, ".");
+            await loadCredentials(v3, ".", fixtureCredentials("."));
             expect(v3.redact("x=rel_new_secret_222")).toBe("x=[REDACTED:REL_TOKEN]");
             expect(v3.redact("x=rel_old_secret_111")).toBe("x=rel_old_secret_111");
 
             // 2) "" 空相对路径同样与 "."/绝对路径命中同一规范化键并能清理
             rmSync(svcDir, { recursive: true, force: true });
             const v4 = new SecretVault();
-            await loadCredentials(v4, "");
+            await loadCredentials(v4, "", fixtureCredentials(""));
             expect(v4.listServices()).toEqual([]);
 
             writeSvc("rel_third_secret_333");
             const v5 = new SecretVault();
-            await loadCredentials(v5, credsDir);
+            await loadCredentials(v5, credsDir, fixtureCredentials(credsDir));
             expect(v5.redact("x=rel_third_secret_333")).toBe("x=[REDACTED:REL_TOKEN]");
             expect(v5.redact("x=rel_new_secret_222")).toBe("x=rel_new_secret_222");
         } finally {

@@ -25,6 +25,7 @@ export function createMockExtensionContext(opts: MockContextOptions = {}): Exten
     mkdirSync(logs, { recursive: true });
 
     let extConfig: Record<string, unknown> = { ...(opts.extensionConfig ?? {}) };
+    const mockCredentials = new Map<string, unknown>();
     const noop = () => {};
     const noopAsync = async () => undefined;
 
@@ -131,7 +132,13 @@ export function createMockExtensionContext(opts: MockContextOptions = {}): Exten
             notify: noopAsync,
         },
         host: {
-            requireBearerToken: () => "test-token",
+            credentials: {
+                readJson: (path: string) => structuredClone(mockCredentials.get(path)),
+                writeJson: (path: string, value: unknown) => { mockCredentials.set(path, structuredClone(value)); },
+            },
+            authPrincipal: (request: Request) => request.headers.get("Authorization") === "Bearer test-token" ? { kind: "owner" } : undefined,
+            isAuthPrincipalActive: (principal: { kind: string }) => principal.kind === "owner",
+            onAuthPrincipalRevoked: () => noop,
             resolveSafePath: (_base: string, rel: string) => join(root, rel),
             isShuttingDown: () => false,
             serverPort: () => 3000,

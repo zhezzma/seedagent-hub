@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type {
     ExtensionContext,
+    HostAuthPrincipal,
     ExtensionWebSocketSocket,
     OutboundWebSocketClient,
     SessionObserverHandle,
@@ -93,6 +94,10 @@ function createDefaultVoiceConfig(overrides: Record<string, unknown> = {}): Reco
     };
 }
 
+const OWNER: HostAuthPrincipal = { kind: "owner" };
+const DEVICE_A: HostAuthPrincipal = { kind: "device", id: "phone-a", label: "Phone A" };
+const DEVICE_B: HostAuthPrincipal = { kind: "device", id: "phone-b", label: "Phone B" };
+
 function createVoiceTestCtx(configInit?: Record<string, unknown>, rawConfig = false) {
     let cfg: Record<string, unknown> = rawConfig
         ? { ...(configInit ?? {}) }
@@ -104,9 +109,20 @@ function createVoiceTestCtx(configInit?: Record<string, unknown>, rawConfig = fa
     const ensureSpy = vi.fn(async () => undefined);
     const sessionDetails = new Map<string, { id: string; ownerExtensionId?: string }>([
         ["coder-1", { id: "coder-1" }],
+        ["coder-2", { id: "coder-2" }],
+        ["coder-3", { id: "coder-3" }],
         ["coder-team", { id: "coder-team", ownerExtensionId: "team-chat" }],
     ]);
 
+    const revoked = new Set<string>();
+    const watchers = new Map<string, Set<() => void>>();
+    const isActive = (principal: HostAuthPrincipal) => principal.kind === "owner" || !revoked.has(principal.id);
+    const revoke = (principal: HostAuthPrincipal) => {
+        if (principal.kind === "owner") return;
+        revoked.add(principal.id);
+        for (const fn of [...(watchers.get(principal.id) ?? [])]) fn();
+        watchers.delete(principal.id);
+    };
     const ctx = {
         id: "voice-call",
         log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
@@ -129,6 +145,20 @@ function createVoiceTestCtx(configInit?: Record<string, unknown>, rawConfig = fa
             abort: abortSpy,
         },
         host: {
+            authPrincipal: (request: Request) => {
+                const header = request.headers.get("authorization");
+                const principal = header === "Bearer owner-fixture" ? OWNER : header === "Bearer device-a" ? DEVICE_A : header === "Bearer device-b" ? DEVICE_B : undefined;
+                return principal && isActive(principal) ? principal : undefined;
+            },
+            isAuthPrincipalActive: isActive,
+            onAuthPrincipalRevoked: (principal: HostAuthPrincipal, fn: () => void) => {
+                if (principal.kind === "owner") return () => {};
+                if (!isActive(principal)) { fn(); return () => {}; }
+                const set = watchers.get(principal.id) ?? new Set();
+                watchers.set(principal.id, set);
+                set.add(fn);
+                return () => { set.delete(fn); if (!set.size) watchers.delete(principal.id); };
+            },
             createWebSocket: (url: string, opts?: { headers?: Record<string, string> }) => {
                 const ws = new FakeOutboundWs(url, opts?.headers);
                 outbound.push(ws);
@@ -137,8 +167,107 @@ function createVoiceTestCtx(configInit?: Record<string, unknown>, rawConfig = fa
         },
     } as unknown as ExtensionContext;
 
-    return { ctx, outbound, promptSpy, steerSpy, abortSpy, ensureSpy };
+    return { ctx, outbound, promptSpy, steerSpy, abortSpy, ensureSpy, revoke, watchers };
 }
+
+describe("voice tickets bind to authenticated, revocable device principals", () => {
+    it("requires a real REST principal and rejects unused/redeemed tickets after revoke without disturbing the owner", async () => {
+        const { ctx, revoke, watchers, outbound } = createVoiceTestCtx();
+        const manager = new VoiceCallManager(ctx);
+        const app = createVoiceCallRoutes(ctx, manager);
+        const mint = (token?: string) => app.request("/ticket", {
+            method: "POST", headers: { "content-type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}) },
+            body: JSON.stringify({ sessionId: "coder-1" }),
+        });
+        expect((await mint()).status).toBe(401);
+        const ownerResponse = await mint("owner-fixture");
+        expect(ownerResponse.status).toBe(200);
+        expect(ownerResponse.headers.get("cache-control")).toBe("no-store");
+        const owner = (await ownerResponse.json()).payload.ticket;
+        const ownerWs = createFakeClientWs();
+        await manager.createWebSocketHandler("/call", owner).onOpen?.(ownerWs.ws);
+        const unused = (await (await mint("device-a")).json()).payload.ticket;
+        const consumed = (await (await mint("device-b")).json()).payload.ticket;
+        const late = manager.createWebSocketHandler("/call", consumed);
+        revoke(DEVICE_A);
+        revoke(DEVICE_B);
+        expect((await mint("device-a")).status).toBe(401);
+        const revokedWs = createFakeClientWs();
+        await manager.createWebSocketHandler("/call", unused).onOpen?.(revokedWs.ws);
+        expect(revokedWs.closed[0]?.code).toBe(4401);
+        const lateWs = createFakeClientWs();
+        await late.onOpen?.(lateWs.ws);
+        expect(lateWs.closed[0]?.code).toBe(4401);
+        expect(ownerWs.closed).toHaveLength(0);
+        expect(manager.isSessionInCall("coder-1")).toBe(true);
+        expect(outbound).toHaveLength(2);
+        expect(watchers.size).toBe(0);
+        manager.disposeAll();
+    });
+
+    it("checks authorization again after the awaited session lookup before minting", async () => {
+        const { ctx, revoke } = createVoiceTestCtx();
+        const deferred = Promise.withResolvers<Record<string, unknown> | undefined>();
+        ctx.sessions.getSessionDetail = () => deferred.promise;
+        const manager = new VoiceCallManager(ctx);
+        const pending = manager.issueTicket("coder-1", DEVICE_A);
+        revoke(DEVICE_A);
+        deferred.resolve({ id: "coder-1" });
+        expect(await pending).toMatchObject({ ok: false, status: 401 });
+        manager.disposeAll();
+    });
+
+    it("revokes exactly that device's active call and ASR test, not other devices or shared Agent runs", async () => {
+        const { ctx, revoke, watchers, abortSpy } = createVoiceTestCtx();
+        const manager = new VoiceCallManager(ctx);
+        const open = async (sid: string, principal: HostAuthPrincipal) => {
+            const ticket = await manager.issueTicket(sid, principal);
+            if (!ticket.ok) throw Error("fixture ticket failed");
+            const client = createFakeClientWs();
+            await manager.createWebSocketHandler("/call", ticket.ticket).onOpen?.(client.ws);
+            return client;
+        };
+        const owner = await open("coder-1", OWNER);
+        const phoneA = await open("coder-2", DEVICE_A);
+        const phoneB = await open("coder-3", DEVICE_B);
+        const app = createVoiceCallRoutes(ctx, manager);
+        const asr = async (token: string) => {
+            const response = await app.request("/test/asr/ticket", {
+                method: "POST", headers: { "content-type": "application/json", Authorization: "Bearer " + token },
+                body: JSON.stringify({}),
+            });
+            expect(response.status).toBe(200);
+            return (await response.json()).payload.ticket as string;
+        };
+        const testA = createFakeClientWs();
+        const activeA = manager.createWebSocketHandler("/test-asr", await asr("device-a"));
+        await activeA.onOpen?.(testA.ws);
+        const unusedA = await asr("device-a");
+        const testB = createFakeClientWs();
+        const activeB = manager.createWebSocketHandler("/test-asr", await asr("device-b"));
+        await activeB.onOpen?.(testB.ws);
+        expect(watchers.get("phone-a")?.size).toBe(2);
+        expect(watchers.get("phone-b")?.size).toBe(2);
+        revoke(DEVICE_A);
+        expect(phoneA.closed[0]?.code).toBe(4401);
+        expect(testA.closed[0]?.code).toBe(4401);
+        expect(owner.closed).toHaveLength(0);
+        expect(phoneB.closed).toHaveLength(0);
+        expect(testB.closed).toHaveLength(0);
+        expect(manager.isSessionInCall("coder-2")).toBe(false);
+        expect(manager.isSessionInCall("coder-1")).toBe(true);
+        expect(manager.isSessionInCall("coder-3")).toBe(true);
+        expect(abortSpy).not.toHaveBeenCalled();
+        const invalid = createFakeClientWs();
+        await manager.createWebSocketHandler("/test-asr", unusedA).onOpen?.(invalid.ws);
+        expect(invalid.closed[0]?.code).toBe(4401);
+        expect(watchers.has("phone-a")).toBe(false);
+        await activeB.onClose?.(1000, "", testB.ws);
+        expect(watchers.get("phone-b")?.size).toBe(1);
+        manager.disposeAll();
+        expect(watchers.size).toBe(0);
+    });
+});
 
 describe("voice-call config & Deepgram provider URL builders", () => {
     it("normalizes bare zh to zh-CN and builds Flux v2 ASR/TTS URLs", () => {
@@ -173,7 +302,7 @@ describe("voice-call config & Deepgram provider URL builders", () => {
         expect(parsed.asrConfigs.deepgram.apiKey).toBe("");
         expect(parsed.ttsConfigs.deepgram.apiKey).toBe("");
         const legacyMgr = new VoiceCallManager(legacy.ctx);
-        const legacyTicket = await legacyMgr.issueTicket("coder-1");
+        const legacyTicket = await legacyMgr.issueTicket("coder-1", OWNER);
         expect(legacyTicket.ok).toBe(false);
 
         // 仅配了 ASR Key、未配 TTS Key：必须拒绝签发，不借用 ASR Key
@@ -187,7 +316,7 @@ describe("voice-call config & Deepgram provider URL builders", () => {
             true,
         );
         const partialMgr = new VoiceCallManager(partial.ctx);
-        const partialTicket = await partialMgr.issueTicket("coder-1");
+        const partialTicket = await partialMgr.issueTicket("coder-1", OWNER);
         expect(partialTicket.ok).toBe(false);
         if (!partialTicket.ok) {
             expect(partialTicket.error).toContain("TTS");
@@ -204,7 +333,7 @@ describe("voice-call config & Deepgram provider URL builders", () => {
             true,
         );
         const ttsOnlyMgr = new VoiceCallManager(ttsOnly.ctx);
-        const ttsOnlyTicket = await ttsOnlyMgr.issueTicket("coder-1");
+        const ttsOnlyTicket = await ttsOnlyMgr.issueTicket("coder-1", OWNER);
         expect(ttsOnlyTicket.ok).toBe(false);
         if (!ttsOnlyTicket.ok) {
             expect(ttsOnlyTicket.error).toContain("ASR");
@@ -226,10 +355,10 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         const { ctx } = createVoiceTestCtx();
         const mgr = new VoiceCallManager(ctx);
 
-        const groupRes = await mgr.issueTicket("coder-team");
+        const groupRes = await mgr.issueTicket("coder-team", OWNER);
         expect(groupRes.ok).toBe(false);
 
-        const okRes = await mgr.issueTicket("coder-1");
+        const okRes = await mgr.issueTicket("coder-1", OWNER);
         expect(okRes.ok).toBe(true);
         if (!okRes.ok) return;
 
@@ -268,7 +397,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         } as unknown as SessionObserverHandle;
         mgr.attachSessionObserver("coder", observerHandle);
 
-        const ticketRes = await mgr.issueTicket("coder-1");
+        const ticketRes = await mgr.issueTicket("coder-1", OWNER);
         expect(ticketRes.ok).toBe(true);
         if (!ticketRes.ok) return;
 
@@ -388,7 +517,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
             },
         } as unknown as SessionObserverHandle);
 
-        const ticketRes = await mgr.issueTicket("coder-1");
+        const ticketRes = await mgr.issueTicket("coder-1", OWNER);
         if (!ticketRes.ok) throw new Error("expected ticket");
         const handler = mgr.createWebSocketHandler("/call", ticketRes.ticket);
         const client = createFakeClientWs();
@@ -427,7 +556,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
             },
         } as unknown as SessionObserverHandle);
 
-        const ticketRes = await mgr.issueTicket("coder-1");
+        const ticketRes = await mgr.issueTicket("coder-1", OWNER);
         if (!ticketRes.ok) throw new Error("expected ticket");
         const handler = mgr.createWebSocketHandler("/call", ticketRes.ticket);
         const client = createFakeClientWs();
@@ -468,7 +597,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
             },
         } as unknown as SessionObserverHandle);
 
-        const ticketRes = await mgr.issueTicket("coder-1");
+        const ticketRes = await mgr.issueTicket("coder-1", OWNER);
         if (!ticketRes.ok) throw new Error("expected ticket");
         const handler = mgr.createWebSocketHandler("/call", ticketRes.ticket);
         const client = createFakeClientWs();
@@ -542,7 +671,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
             },
         } as unknown as SessionObserverHandle);
 
-        const ticketRes = await mgr.issueTicket("coder-1");
+        const ticketRes = await mgr.issueTicket("coder-1", OWNER);
         if (!ticketRes.ok) throw new Error("expected ticket");
         const handler = mgr.createWebSocketHandler("/call", ticketRes.ticket);
         const client = createFakeClientWs();
@@ -689,7 +818,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         // 独立测试 ASR（签发一次性测试票据 + 实时流式识别 + stop 收尾）
         const testAsrTicketRes = await app.request("/test/asr/ticket", {
             method: "POST",
-            headers: { "content-type": "application/json" },
+            headers: { "content-type": "application/json", Authorization: "Bearer owner-fixture" },
             body: JSON.stringify({
                 engine: "deepgram",
                 config: { apiKey: p.asrConfigs.deepgram.apiKey, model: "flux-general-multi-v1.5" },
@@ -775,7 +904,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         // Nova-3 ASR 测试：stop 发送 Finalize，不提前丢尾字，收到 speech_final 才返回 done
         const novaTicketRes = await app.request("/test/asr/ticket", {
             method: "POST",
-            headers: { "content-type": "application/json" },
+            headers: { "content-type": "application/json", Authorization: "Bearer owner-fixture" },
             body: JSON.stringify({
                 engine: "deepgram",
                 config: { apiKey: p.asrConfigs.deepgram.apiKey, model: "nova-3" },
@@ -859,7 +988,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         // disposeAll 正确关闭未结束的活跃 ASR 测试会话，且不影响其他隔离状态
         const danglingTicketRes = await app.request("/test/asr/ticket", {
             method: "POST",
-            headers: { "content-type": "application/json" },
+            headers: { "content-type": "application/json", Authorization: "Bearer owner-fixture" },
             body: JSON.stringify({ engine: "deepgram", config: { apiKey: p.asrConfigs.deepgram.apiKey } }),
         });
         const danglingTicket = ((await danglingTicketRes.json()) as { payload: { ticket: string } }).payload.ticket;
@@ -929,7 +1058,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
             },
         } as unknown as SessionObserverHandle);
 
-        const ticketRes = await mgr.issueTicket("coder-1");
+        const ticketRes = await mgr.issueTicket("coder-1", OWNER);
         if (!ticketRes.ok) throw new Error("expected ticket");
         const handler = mgr.createWebSocketHandler("/call", ticketRes.ticket);
         const client = createFakeClientWs();
@@ -968,7 +1097,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         // 1) 口令快捷挂断（0 LLM 往返）
         const t1 = createVoiceTestCtx({ voiceCommandHangup: true });
         const mgr1 = new VoiceCallManager(t1.ctx);
-        const tk1 = await mgr1.issueTicket("coder-1");
+        const tk1 = await mgr1.issueTicket("coder-1", OWNER);
         if (!tk1.ok) throw new Error("expected ticket");
         const h1 = mgr1.createWebSocketHandler("/call", tk1.ticket);
         const c1 = createFakeClientWs();
@@ -996,7 +1125,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
                 return () => {};
             },
         } as unknown as SessionObserverHandle);
-        const tk2 = await mgr2.issueTicket("coder-1");
+        const tk2 = await mgr2.issueTicket("coder-1", OWNER);
         if (!tk2.ok) throw new Error("expected ticket");
         const h2 = mgr2.createWebSocketHandler("/call", tk2.ticket);
         const c2 = createFakeClientWs();
@@ -1067,7 +1196,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
 
         const ticketRes = await app.request("/ticket", {
             method: "POST",
-            headers: { "content-type": "application/json" },
+            headers: { "content-type": "application/json", Authorization: "Bearer owner-fixture" },
             body: JSON.stringify({ sessionId: "coder-1" }),
         });
         expect(ticketRes.status).toBe(200);
@@ -1101,7 +1230,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
             },
         } as unknown as SessionObserverHandle);
 
-        const tk = await mgr.issueTicket("coder-1");
+        const tk = await mgr.issueTicket("coder-1", OWNER);
         if (!tk.ok) throw new Error("expected ticket");
         const h = mgr.createWebSocketHandler("/call", tk.ticket);
         const c = createFakeClientWs();

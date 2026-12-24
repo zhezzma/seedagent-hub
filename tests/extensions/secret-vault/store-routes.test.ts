@@ -1,3 +1,5 @@
+import { credentialsStore } from "@/extensions/secret-vault/paths.js";
+import { fixtureCredentials } from "./credential-fixture.js";
 import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -58,6 +60,7 @@ const activation = activate(createMockExtensionContext({
     id: "secret-vault",
     dataRoot: fixtureDir,
     overrides: {
+        host: { credentials: fixtureCredentials(join(fixtureDir, "extension-data", "secret-vault", "credentials")) },
         paths: {
             dataDir: join(fixtureDir, "extension-data", "secret-vault"),
         },
@@ -83,6 +86,31 @@ afterEach(() => {
 });
 
 describe("secret-vault CRUD HTTP 接口", () => {
+    it("reads opaque protected payloads only through host and refuses mutations on decrypt failure",async()=>{
+        const app=makeApp();
+        const dir=join(credRoot,"protected");mkdirSync(dir,{recursive:true});
+        const file=join(dir,"credential.json");
+        const opaque="sealed fixture, not JSON";
+        writeFileSync(file,opaque);
+        writeFileSync(join(dir,"manifest.json"),JSON.stringify({name:"Protected",description:"fixture",secrets:{TOKEN:{field:"token",description:"fixture"}}}));
+        const read=vi.spyOn(credentialsStore(),"readJson").mockImplementation(<T,>(relative:string)=> {
+            expect(relative).toBe("credentials/protected/credential.json");
+            return {token:"synthetic-decrypted-value"} as T;
+        });
+        const write=vi.spyOn(credentialsStore(),"writeJson");
+        try {
+            const loaded=await app.request("/services/protected");
+            expect(loaded.status).toBe(200);
+            expect((await loaded.json()).payload.service.secrets[0].value).toBe("synthetic-decrypted-value");
+            read.mockImplementation(()=>{throw new Error("simulated bad ciphertext");});
+            expect((await app.request("/services")).status).toBe(503);
+            const body=JSON.stringify({name:"Protected",description:"",secrets:[{name:"TOKEN",field:"token",value:"replacement",description:""}]});
+            expect((await app.request("/services/protected",{method:"PUT",headers:{"content-type":"application/json"},body})).status).toBe(503);
+            expect((await app.request("/services/protected",{method:"DELETE"})).status).toBe(503);
+            expect(write).not.toHaveBeenCalled();
+            expect(readFileSync(file,"utf8")).toBe(opaque);
+        } finally {read.mockRestore();write.mockRestore();}
+    });
     it("完整生命周期：空列表 → 新增(201) → 查询 → 更新(200) → 删除(200)", async () => {
         const app = makeApp();
 
@@ -464,13 +492,13 @@ describe("方案 B：写接口立即失效热装载（1 秒冷却窗口内立即
         const firstEnteredPromise = new Promise<void>((r) => { firstEntered = r; });
         const firstGate = new Promise<void>((r) => { releaseFirst = r; });
         let calls = 0;
-        const loadSpy = vi.spyOn(loaderMod, "loadCredentials").mockImplementation(async (v, dir) => {
+        const loadSpy = vi.spyOn(loaderMod, "loadCredentials").mockImplementation(async (v, dir, credentials, warn) => {
             calls++;
             if (calls === 1) {
                 firstEntered();
                 await firstGate;
             }
-            return realLoad(v, dir);
+            return realLoad(v, dir, credentials, warn);
         });
 
         try {

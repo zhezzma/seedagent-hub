@@ -13,6 +13,7 @@ import {
     type ExtensionWebSocketHandler,
     type ExtensionWebSocketSocket,
     type SessionObserverHandle,
+    type HostAuthPrincipal,
 } from "@seedagent/sdk";
 import {
     getActiveAsrConfig,
@@ -36,12 +37,14 @@ export type CallState =
     | "speaking";
 
 interface WsTicket {
+    principal: HostAuthPrincipal;
     sessionId: string;
     agentId: string;
     expiresAt: number;
 }
 
 interface AsrTestTicket {
+    principal: HostAuthPrincipal;
     engine: AsrEngineId;
     cfg: AsrEngineConfig;
     expiresAt: number;
@@ -56,6 +59,7 @@ const HANGUP_AFTER_PLAYBACK_TIMEOUT_MS = 15_000;
 const MAX_TICKETS = 128;
 
 export class VoiceCallManager {
+    private disposed = false;
     private readonly tickets = new Map<string, WsTicket>();
     private readonly asrTestTickets = new Map<string, AsrTestTicket>();
     private readonly callsBySession = new Map<string, ActiveVoiceCall>();
@@ -95,10 +99,11 @@ export class VoiceCallManager {
     }
 
     /** 签发一次性 WS 连接票据（仅允许未禁用扩展的普通 Agent 会话）。 */
-    async issueTicket(sessionId: string): Promise<
+    async issueTicket(sessionId: string, principal: HostAuthPrincipal): Promise<
         { ok: true; ticket: string; wsPath: string; defaultDisplayMode: VoiceDisplayMode }
         | { ok: false; error: string; status: number }
     > {
+        if (this.disposed || !this.ctx.host.isAuthPrincipalActive(principal)) return { ok: false, error: "Unauthorized", status: 401 };
         const cfg = readConfig(this.ctx);
         const cfgErr = validateActiveCallConfig(cfg);
         if (cfgErr) {
@@ -112,6 +117,7 @@ export class VoiceCallManager {
             return { ok: false, error: "当前智能体已禁用实时语音通话扩展", status: 403 };
         }
         const detail = await this.ctx.sessions.getSessionDetail(sessionId);
+        if (this.disposed || !this.ctx.host.isAuthPrincipalActive(principal)) return { ok: false, error: "Unauthorized", status: 401 };
         if (!detail) {
             return { ok: false, error: "会话不存在", status: 404 };
         }
@@ -127,6 +133,7 @@ export class VoiceCallManager {
 
         const ticket = randomBytes(24).toString("base64url");
         this.tickets.set(ticket, {
+            principal,
             sessionId,
             agentId,
             expiresAt: Date.now() + TICKET_TTL_MS,
@@ -143,7 +150,9 @@ export class VoiceCallManager {
     issueAsrTestTicket(
         engine: AsrEngineId,
         cfg: AsrEngineConfig,
+        principal: HostAuthPrincipal,
     ): { ok: true; ticket: string; wsPath: string } | { ok: false; error: string; status: number } {
+        if (this.disposed || !this.ctx.host.isAuthPrincipalActive(principal)) return { ok: false, error: "Unauthorized", status: 401 };
         const provider = getAsrProvider(engine);
         const cfgErr = provider.validateConfig(cfg);
         if (cfgErr) {
@@ -156,6 +165,7 @@ export class VoiceCallManager {
         }
         const ticket = randomBytes(24).toString("base64url");
         this.asrTestTickets.set(ticket, {
+            principal,
             engine,
             cfg: { ...cfg },
             expiresAt: Date.now() + TICKET_TTL_MS,
@@ -183,7 +193,7 @@ export class VoiceCallManager {
         const entry = ticketRaw ? this.tickets.get(ticketRaw) : undefined;
         if (ticketRaw) this.tickets.delete(ticketRaw);
 
-        if (!entry || entry.expiresAt < Date.now()) {
+        if (this.disposed || !entry || entry.expiresAt <= Date.now() || !this.ctx.host.isAuthPrincipalActive(entry.principal)) {
             return {
                 onOpen(ws) {
                     ws.close(4401, "Invalid or expired voice ticket");
@@ -209,30 +219,50 @@ export class VoiceCallManager {
         }
 
         let call: ActiveVoiceCall | null = null;
+        let opened = false;
+        let detach = () => {};
         return {
             onOpen: async (ws) => {
-                // 同会话重连/再拨：先干净结束旧通话
+                if (opened || this.disposed || entry.expiresAt <= Date.now() || !this.ctx.host.isAuthPrincipalActive(entry.principal)) {
+                    ws.close(4401, "Invalid or expired voice ticket");
+                    return;
+                }
+                opened = true;
+                if (this.ctx.agents.isExtensionDisabled(this.ctx.id, entry.agentId)) {
+                    ws.close(4403, "Extension disabled for agent");
+                    return;
+                }
+                // A revoked ticket cannot replace an existing, independently authorized call.
                 const existing = this.callsBySession.get(entry.sessionId);
                 if (existing) existing.end("replaced");
-
-                call = new ActiveVoiceCall(this.ctx, entry.sessionId, cfg, ws, () => {
-                    if (this.callsBySession.get(entry.sessionId) === call) {
-                        this.callsBySession.delete(entry.sessionId);
-                    }
+                const activeCall = new ActiveVoiceCall(this.ctx, entry.sessionId, cfg, ws, () => {
+                    detach();
+                    if (this.callsBySession.get(entry.sessionId) === activeCall) this.callsBySession.delete(entry.sessionId);
                 });
-                this.callsBySession.set(entry.sessionId, call);
-                await call.start();
+                call = activeCall;
+                this.callsBySession.set(entry.sessionId, activeCall);
+                detach = this.ctx.host.onAuthPrincipalRevoked(entry.principal, () => activeCall.end("device_revoked", 4401));
+                // The watcher may run immediately if revocation preceded registration.
+                if (!this.ctx.host.isAuthPrincipalActive(entry.principal)) {
+                    activeCall.end("device_revoked", 4401);
+                    detach();
+                    return;
+                }
+                await activeCall.start();
             },
             onMessage: (data) => {
+                if (!this.ctx.host.isAuthPrincipalActive(entry.principal)) { call?.end("device_revoked", 4401); return; }
                 call?.onClientMessage(data);
             },
             onClose: () => {
                 call?.end("client_closed");
                 call = null;
+                detach();
             },
             onError: () => {
                 call?.end("client_error");
                 call = null;
+                detach();
             },
         };
     }
@@ -242,7 +272,7 @@ export class VoiceCallManager {
         const entry = ticketRaw ? this.asrTestTickets.get(ticketRaw) : undefined;
         if (ticketRaw) this.asrTestTickets.delete(ticketRaw);
 
-        if (!entry || entry.expiresAt < Date.now()) {
+        if (this.disposed || !entry || entry.expiresAt <= Date.now() || !this.ctx.host.isAuthPrincipalActive(entry.principal)) {
             return {
                 onOpen(ws) {
                     ws.close(4401, "Invalid or expired ASR test ticket");
@@ -251,24 +281,42 @@ export class VoiceCallManager {
         }
 
         let session: ActiveAsrTestSession | null = null;
+        let opened = false;
+        let detach = () => {};
         return {
             onOpen: (ws) => {
-                session = new ActiveAsrTestSession(this.ctx, entry.engine, entry.cfg, ws, () => {
-                    if (session) this.asrTestSessions.delete(session);
+                if (opened || this.disposed || entry.expiresAt <= Date.now() || !this.ctx.host.isAuthPrincipalActive(entry.principal)) {
+                    ws.close(4401, "Invalid or expired ASR test ticket");
+                    return;
+                }
+                opened = true;
+                const activeTest = new ActiveAsrTestSession(this.ctx, entry.engine, entry.cfg, ws, () => {
+                    detach();
+                    this.asrTestSessions.delete(activeTest);
                 });
-                this.asrTestSessions.add(session);
-                session.start();
+                session = activeTest;
+                this.asrTestSessions.add(activeTest);
+                detach = this.ctx.host.onAuthPrincipalRevoked(entry.principal, () => activeTest.close(4401, "device_revoked"));
+                if (!this.ctx.host.isAuthPrincipalActive(entry.principal)) {
+                    activeTest.close(4401, "device_revoked");
+                    detach();
+                    return;
+                }
+                activeTest.start();
             },
             onMessage: (data) => {
+                if (!this.ctx.host.isAuthPrincipalActive(entry.principal)) { session?.close(4401, "device_revoked"); return; }
                 session?.onClientMessage(data);
             },
             onClose: () => {
                 session?.close();
                 session = null;
+                detach();
             },
             onError: () => {
                 session?.close();
                 session = null;
+                detach();
             },
         };
     }
@@ -278,6 +326,7 @@ export class VoiceCallManager {
     }
 
     disposeAll(): void {
+        this.disposed = true;
         this.tickets.clear();
         this.asrTestTickets.clear();
         for (const call of [...this.callsBySession.values()]) {
@@ -293,10 +342,10 @@ export class VoiceCallManager {
     private sweepExpiredTickets(): void {
         const now = Date.now();
         for (const [k, v] of this.tickets) {
-            if (v.expiresAt <= now) this.tickets.delete(k);
+            if (v.expiresAt <= now || !this.ctx.host.isAuthPrincipalActive(v.principal)) this.tickets.delete(k);
         }
         for (const [k, v] of this.asrTestTickets) {
-            if (v.expiresAt <= now) this.asrTestTickets.delete(k);
+            if (v.expiresAt <= now || !this.ctx.host.isAuthPrincipalActive(v.principal)) this.asrTestTickets.delete(k);
         }
     }
 }
@@ -941,6 +990,7 @@ class ActiveVoiceCall {
                 this.sendJson({ type: "turn_submitted", sessionId: this.sessionId });
                 return;
             } catch (err) {
+                if (this.closed) return;
                 this.ctx.log.warn(`[voice-call] steer failed, falling back to prompt: ${err instanceof Error ? err.message : String(err)}`);
             }
         }
@@ -1056,6 +1106,7 @@ class ActiveAsrTestSession {
     ) {}
 
     start(): void {
+        if (this.closed) return;
         this.connectTimer = setTimeout(() => {
             if (!this.ready && !this.closed) {
                 this.failAndClose("ASR 连接超时，请检查 API Key、节点或网络");
@@ -1154,7 +1205,7 @@ class ActiveAsrTestSession {
         this.close();
     }
 
-    close(): void {
+    close(code = 1000, reason = "ASR test ended"): void {
         if (this.closed) return;
         this.closed = true;
         if (this.connectTimer) {
@@ -1172,7 +1223,7 @@ class ActiveAsrTestSession {
         this.asr?.close();
         this.asr = null;
         try {
-            this.clientWs.close(1000, "ASR test ended");
+            this.clientWs.close(code, reason);
         } catch {
             // ignore
         }

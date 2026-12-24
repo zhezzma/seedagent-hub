@@ -83,7 +83,7 @@ function installTunnelCtx() {
             update: (updater: (cur: Record<string, unknown>) => Record<string, unknown>) => configStore.update(updater),
             host: () => ({ serverHost: '0.0.0.0', serverPort: 18789 }),
         },
-        host: { isShuttingDown: () => false, requireBearerToken: () => 'test-token' },
+        host: { isShuttingDown: () => false },
     } as unknown as ExtensionContext);
 }
 
