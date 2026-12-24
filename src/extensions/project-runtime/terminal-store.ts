@@ -1,7 +1,7 @@
 /** Agent-owned real PTYs with bounded persistent output. Never replay a process after service restart. */
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ExtensionContext } from "@seedagent/sdk";
 import { decodeSessionId } from "@seedagent/sdk";
 import type { RemoteTerminal } from "@earendil-works/pi-env";
@@ -17,17 +17,19 @@ const MAX_RUNNING_TOTAL = 16;
 const MAX_RECORDS = 64;
 const ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REQUEST_RE = /^[\w:-]{1,128}$/;
+export type TerminalCwdScope = "workspace" | "session";
 type TerminalStatus = "opening" | "running" | "exited" | "stopped" | "interrupted" | "failed";
 export interface TerminalRow {
-    id: string; agentId: string; sessionId?: string; name: string; cwd: string;
+    id: string; agentId: string; sessionId?: string; name: string; cwd: string; cwdScope?: TerminalCwdScope;
     status: TerminalStatus; pid?: number; startedAt: number; exitCode?: number;
     cols: number; rows: number; reason?: string; needsCleanup?: true;
 }
 export interface TerminalOpenInput {
-    sessionId?: string; name?: string; cwd?: string; command?: string;
+    sessionId?: string; name?: string; cwd?: string; cwdScope?: TerminalCwdScope; command?: string;
     cols?: number; rows?: number; requestId: string;
 }
 interface RecordData {
+    // Existing persisted field: canonical selected root (workspace, or session when row.cwdScope says so).
     row: TerminalRow; requestId: string; workspaceRoot: string; holderId?: string; tail: Buffer; end: number;
     handle?: RemoteTerminal;
 }
@@ -144,7 +146,7 @@ export class TerminalStore {
                 if (statSync(path).size>MAX_RECORD_BYTES) continue;
                 const saved = JSON.parse(readFileSync(path, "utf8")) as SavedRecord;
                 if (saved.row.id !== file.slice(0,-5) || typeof saved.row.agentId !== "string"
-                    || typeof saved.workspaceRoot !== "string" || !Number.isSafeInteger(saved.end) || saved.end < 0 || typeof saved.dataBase64 !== "string") continue;
+                    || typeof saved.workspaceRoot !== "string" || (saved.row.cwdScope!==undefined&&saved.row.cwdScope!=="session"&&saved.row.cwdScope!=="workspace") || !Number.isSafeInteger(saved.end) || saved.end < 0 || typeof saved.dataBase64 !== "string") continue;
                 const tail = Buffer.from(Buffer.from(saved.dataBase64,"base64").subarray(-MAX_TAIL));
                 const record: RecordData = {row:saved.row,requestId:saved.requestId,workspaceRoot:saved.workspaceRoot,holderId:saved.holderId,
                     tail:tail.subarray(Math.max(0,tail.length-saved.end)),end:saved.end};
@@ -212,21 +214,88 @@ export class TerminalStore {
     private workspace(agentId:string) {
         return realpathSync(this.ctx.paths.resolveExecutionCwd(this.ctx.agents.load(agentId)));
     }
-    private assertCurrentWorkspace(record:RecordData) {
-        const current=this.workspace(record.row.agentId);
-        const same=process.platform==="win32"?current.toLowerCase()===record.workspaceRoot.toLowerCase():current===record.workspaceRoot;
-        if(!same) throw new TerminalError("Terminal belongs to the previous workspace; stop it before opening another",409);
+    private samePath(left:string,right:string):boolean {
+        return process.platform==="win32"?left.toLowerCase()===right.toLowerCase():left===right;
     }
-    private resolveCwd(root: string, cwd?: string) {
+    private within(root:string,path:string):boolean {
+        const rel=relative(root,path);
+        return rel!==".."&&!rel.startsWith(".."+sep)&&!isAbsolute(rel);
+    }
+    private validateCwd(cwd: unknown): asserts cwd is string|undefined {
         if (cwd !== undefined && (typeof cwd !== "string" || cwd.length > 1024 || cwd.includes("\0")))
             throw new TerminalError("Invalid terminal directory");
+    }
+    private sessionPath(sessionId:string):string {
+        if(typeof this.ctx.paths.sessionDataDir!=="function")throw new TerminalError("Update SeedAgent to use a session terminal",503);
+        const dir=this.ctx.paths.sessionDataDir(sessionId),base=resolve(this.ctx.paths.rootDir);
+        if(!isAbsolute(dir)||!this.within(base,resolve(dir))||this.samePath(base,resolve(dir)))
+            throw new TerminalError("Session directory is outside the host data root");
+        return resolve(dir);
+    }
+    /** Session directories are host-owned, not arbitrary user-selected roots.
+     * Inspect every component from the canonical data root, including junctions.
+     * Only create the exact session root (and its host-owned parents), never a requested child. */
+    private resolveSessionCwd(sessionId:string,cwd?:string,allowCreate=false) {
+        const logical=this.sessionPath(sessionId);
+        const target=resolve(logical,cwd||".");
+        if(!this.within(logical,target)) throw new TerminalError("Terminal directory must be inside the current session directory");
+        const base=realpathSync(this.ctx.paths.rootDir);
+        const relativeRoot=relative(resolve(this.ctx.paths.rootDir),logical);
+        const requested=relative(logical,target);
+        const root=join(base,relativeRoot),dir=join(root,requested);
+        const create=allowCreate&&!requested;
+        let current=base;
+        for(const part of relative(base,dir).split(sep)){
+            // On Windows, reject reserved/alias components even before mkdir.
+            if(!part||part==="."||part===".."||/[\0-\x1f\x7f]/.test(part)||
+                process.platform==="win32"&&(/[<>:"|?*]/.test(part)||/[. ]$/.test(part)||/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)))
+                throw new TerminalError("Invalid session directory");
+            current=join(current,part);
+            let stat;
+            try {stat=lstatSync(current);}
+            catch(error){
+                if(!isMissing(error)||!create)throw new TerminalError("Terminal session directory does not exist");
+                try {mkdirSync(current,{mode:0o700});stat=lstatSync(current);}
+                catch {throw new TerminalError("Cannot create terminal session directory");}
+            }
+            if(stat.isSymbolicLink()||!stat.isDirectory()||!this.samePath(realpathSync(current),current))
+                throw new TerminalError("Linked or non-regular session directory");
+        }
+        return {root,cwd:dir};
+    }
+    private assertCurrentRoot(record:RecordData) {
+        if(record.row.cwdScope==="session"){
+            if(!record.row.sessionId)throw new TerminalError("Terminal session is unavailable",409);
+            try{
+                // Revalidate both the exact session root and retained cwd.
+                const session=this.resolveSessionCwd(record.row.sessionId);
+                if(!this.samePath(session.root,record.workspaceRoot)||!this.within(session.root,record.row.cwd))
+                    throw new TerminalError("Terminal session directory changed",409);
+                const resolved=this.resolveSessionCwd(record.row.sessionId,relative(session.root,record.row.cwd));
+                if(!this.samePath(resolved.cwd,record.row.cwd))throw new TerminalError("Terminal session directory changed",409);
+            }catch{throw new TerminalError("Terminal session directory is unavailable; stop the terminal",409);}
+            return;
+        }
+        const current=this.workspace(record.row.agentId);
+        if(!this.samePath(current,record.workspaceRoot)) throw new TerminalError("Terminal belongs to the previous workspace; stop it before opening another",409);
+    }
+    private resolveCwd(root: string, cwd?: string) {
+        this.validateCwd(cwd);
         let dir: string;
         try { dir = realpathSync(resolve(root,cwd || ".")); }
         catch { throw new TerminalError("Terminal directory does not exist"); }
-        const rel = relative(root,dir);
-        if (rel === ".." || rel.startsWith(".." + (process.platform === "win32" ? "\\" : "/")) || isAbsolute(rel)
-            || !statSync(dir).isDirectory()) throw new TerminalError("Terminal directory must be inside the agent workspace");
+        if (!this.within(root,dir)|| !statSync(dir).isDirectory())
+            throw new TerminalError("Terminal directory must be inside the agent workspace");
         return dir;
+    }
+    private resolveOpenDirectory(agentId:string,input:TerminalOpenInput):{scope:TerminalCwdScope;root:string;cwd:string}{
+        const scope=input.cwdScope??(input.sessionId&&input.cwd&&isAbsolute(input.cwd)&&typeof this.ctx.paths.sessionDataDir==="function"&&this.within(this.sessionPath(input.sessionId),resolve(input.cwd))?"session":"workspace");
+        if(scope==="session"){
+            if(!input.sessionId)throw new TerminalError("Current session is required for a session terminal");
+            return {scope,...this.resolveSessionCwd(input.sessionId,input.cwd,true)};
+        }
+        const root=this.workspace(agentId);
+        return {scope,root,cwd:this.resolveCwd(root,input.cwd)};
     }
     private record(agentId: string,id: string): RecordData {
         this.checkAgent(agentId);
@@ -289,7 +358,10 @@ export class TerminalStore {
                 if(guard.cancelled) throw new TerminalError("Terminal owner was deleted",409);
                 if (this.stopped || this.ctx.host.isShuttingDown()) throw new TerminalError("Service is stopping",503);
                 if (typeof input?.requestId !== "string" || !REQUEST_RE.test(input.requestId)) throw new TerminalError("Invalid requestId");
-                const existing = [...this.records.values()].find(r=>r.row.agentId===agentId && r.requestId===input.requestId);
+                this.validateCwd(input.cwd);
+                if(input.cwdScope!==undefined&&input.cwdScope!=="workspace"&&input.cwdScope!=="session")throw new TerminalError("Invalid terminal directory scope");
+                if(input.cwdScope==="session"&&!input.sessionId)throw new TerminalError("Current session is required for a session terminal");
+                const existing = [...this.records.values()].find(r=>r.row.agentId===agentId && r.row.sessionId===input.sessionId && r.requestId===input.requestId);
                 if (existing) return {...existing.row};
                 if (this.cleanupFailed) {
                     try { await this.cleanupScope(); this.cleanupFailed = false; }
@@ -299,16 +371,17 @@ export class TerminalStore {
                 const running = [...this.records.values()].filter(r=>needsClose(r.row));
                 if (running.length>=MAX_RUNNING_TOTAL || running.filter(r=>r.row.agentId===agentId).length>=MAX_RUNNING_PER_AGENT)
                     throw new TerminalError("Running terminal limit reached",409);
-                const workspaceRoot=this.workspace(agentId),cwd=this.resolveCwd(workspaceRoot,input.cwd);
+                const name=safeName(input.name);
                 const cols=size(input.cols,80,10,400),rows=size(input.rows,24,5,200);
                 if (input.command!==undefined && (typeof input.command!=="string" || Buffer.byteLength(input.command)>MAX_INPUT_BYTES || input.command.includes("\0")))
                     throw new TerminalError("Invalid terminal command");
+                const selected=this.resolveOpenDirectory(agentId,input);
                 this.trimEnded();
-                const row:TerminalRow={id:randomUUID(),agentId,sessionId:input.sessionId,name:safeName(input.name),cwd,status:"opening",startedAt:Date.now(),cols,rows};
-                const record:RecordData={row,requestId:input.requestId,workspaceRoot,tail:Buffer.alloc(0),end:0};
+                const row:TerminalRow={id:randomUUID(),agentId,sessionId:input.sessionId,name,cwd:selected.cwd,cwdScope:selected.scope,status:"opening",startedAt:Date.now(),cols,rows};
+                const record:RecordData={row,requestId:input.requestId,workspaceRoot:selected.root,tail:Buffer.alloc(0),end:0};
                 this.persist(record); this.records.set(row.id,record); this.changed(row.agentId);
                 try {
-                    const handle=await this.engine.open({cwd,argv:shellArgv(),inheritEnv:false,env:shellEnv(),cols,rows,
+                    const handle=await this.engine.open({cwd:row.cwd,argv:shellArgv(),inheritEnv:false,env:shellEnv(),cols,rows,
                         keep:{scope:this.scope,tag:{id:row.id,agentId,sessionId:input.sessionId??null}},
                         onData:(bytes,offset)=>this.append(record,bytes,offset)});
                     record.holderId=handle.kept;
@@ -324,7 +397,7 @@ export class TerminalStore {
                     }
                     // Deletion/shutdown can begin while the native open is in flight.
                     this.checkAgent(agentId);
-                    this.assertCurrentWorkspace(record);
+                    this.assertCurrentRoot(record);
                     if(guard.cancelled||this.stopped||this.ctx.host.isShuttingDown()||(input.sessionId&&this.removingSessions.has(input.sessionId)))
                         throw new TerminalError("Terminal owner is closing",409);
                     this.persist(record);
@@ -367,7 +440,7 @@ export class TerminalStore {
     }
     private assertWritable(record:RecordData) {
         this.checkAgent(record.row.agentId);
-        this.assertCurrentWorkspace(record);
+        this.assertCurrentRoot(record);
         if (this.stopped || this.ctx.host.isShuttingDown()) throw new TerminalError("Service is stopping",503);
         if (record.row.sessionId && this.removingSessions.has(record.row.sessionId)) throw new TerminalError("Terminal owner is closing",409);
     }
@@ -430,7 +503,7 @@ export class TerminalStore {
         this.checkAgent(agentId);
         return [...this.records.values()].filter(r=>{
             if(r.row.agentId!==agentId||r.row.status!=="running"||!r.handle||r.row.pid===undefined)return false;
-            try { this.assertCurrentWorkspace(r); return true; }
+            try { this.assertCurrentRoot(r); return true; }
             catch { return false; } // Old workspace terminals remain visible for manual stop, not port attribution.
         }).map(r=>({id:r.row.id,agentId,sessionId:r.row.sessionId,cwd:r.row.cwd,pid:r.row.pid!,startedAt:r.row.startedAt}));
     }

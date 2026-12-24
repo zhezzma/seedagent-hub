@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, mkdirSync, copyFileSync, chmodSync, existsSync, rmSync, readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, copyFileSync, chmodSync, existsSync, rmSync, readFileSync, writeFileSync, realpathSync, symlinkSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ExtensionContext } from "@seedagent/sdk";
 import { localDaemon, type RemoteTerminal, type TerminalOptions, type KeptTerminal } from "@earendil-works/pi-env";
 import { TerminalStore, type TerminalRow } from "@/extensions/project-runtime/terminal-store.js";
+import { selectProjectPorts } from "@/extensions/project-runtime/ports.js";
 import { createTerminalRoutes } from "@/extensions/project-runtime/terminal-routes.js";
 import type { TerminalEngine } from "@/extensions/project-runtime/terminal-engine.js";
 
@@ -13,6 +14,7 @@ let dir: string;
 let cwd: string;
 let ctx: ExtensionContext;
 let stores:TerminalStore[];
+const sessionPath=(sid="coder-1")=>join(dir,"agents",sid.split("-")[0],"sessions",sid);
 beforeEach(()=>{
     dir=mkdtempSync(join(tmpdir(),"seed-project-runtime-"));cwd=join(dir,"project");
     mkdirSync(cwd);
@@ -26,9 +28,9 @@ beforeEach(()=>{
     ctx={
         id:"project-runtime",
         paths:{rootDir:dir,dataDir:join(dir,"data"),vendorDir:()=>join(dir,"vendor"),
-            resolveExecutionCwd:()=>cwd},
+            resolveExecutionCwd:()=>cwd,sessionDataDir:sessionPath},
         agents:{has:(id:string)=>["coder","other"].includes(id),load:()=>({createdAt:"fixture1"}),isExtensionDisabled:()=>false},
-        sessions:{getSessionDetail:async(sid:string)=>sid==="coder-1"?{agentId:"coder",deleted:false}:undefined},
+        sessions:{getSessionDetail:async(sid:string)=>["coder-1","coder-2"].includes(sid)?{agentId:"coder",deleted:false}:sid==="coder-3"?{agentId:"coder",archived:true}:sid==="coder-4"?{agentId:"coder",deleted:true}:undefined},
         host:{isShuttingDown:()=>false},
         log:{warn:vi.fn(),error:vi.fn()},events:{broadcast:vi.fn()},
     } as unknown as ExtensionContext;
@@ -125,21 +127,110 @@ describe("Project runtime terminals",()=>{
         await delay(1100);
         expect(existsSync(join(dir,"data","terminals",row.id+".json"))).toBe(false);
     });
+    it("opens a new session root or an existing subdirectory and keeps it across workspace rebind",async()=>{
+        const fake=fakeEngine(),store=build(fake.engine);
+        const root=sessionPath(),relativeChild="demo";
+        expect(existsSync(root)).toBe(false);
+        const row=await store.open("coder",{sessionId:"coder-1",requestId:"session-root",cwdScope:"session"});
+        expect(row).toMatchObject({cwd:realpathSync(root),cwdScope:"session",sessionId:"coder-1",status:"running"});
+        expect(fake.options().cwd).toBe(row.cwd);
+        mkdirSync(join(root,relativeChild));
+        const sub=await store.open("coder",{sessionId:"coder-1",requestId:"subdir",cwdScope:"session",cwd:relativeChild});
+        expect(sub.cwd).toBe(realpathSync(join(root,relativeChild)));
+        const auto=await store.open("coder",{sessionId:"coder-1",requestId:"auto",cwd:join(root,relativeChild)});
+        expect(auto.cwdScope).toBe("session");
+        const other=await store.open("coder",{sessionId:"coder-2",requestId:"session-root",cwdScope:"session"});
+        expect(other.id).not.toBe(row.id);
+        expect(other.cwd).toBe(realpathSync(sessionPath("coder-2")));
+        const workspace=await store.open("coder",{sessionId:"coder-1",requestId:"workspace"});
+        expect(workspace.cwdScope).toBe("workspace");
+        cwd=join(dir,"rebound");mkdirSync(cwd);
+        expect(store.listRunningProcesses("coder").map(p=>p.id)).toEqual([row.id,sub.id,auto.id,other.id]);
+        await expect(store.input("coder",workspace.id,"blocked")).rejects.toThrow(/previous workspace/);
+        await expect(store.input("coder",sub.id,"ok")).resolves.toMatchObject({cwdScope:"session"});
+        // Port ownership stays tied to the managed shell/process tree, not directory scope.
+        const process=store.listRunningProcesses("coder").find(p=>p.id===sub.id)!;
+        const native={pid:process.pid,parentPid:1,startedAt:process.startedAt};
+        const foreign={pid:999999,parentPid:1,startedAt:process.startedAt};
+        const snapshot={before:[native,foreign],after:[native,foreign],lanAddresses:[],netstat:
+            `TCP 127.0.0.1:8123 0.0.0.0:0 LISTENING ${native.pid}\nTCP 127.0.0.1:8124 0.0.0.0:0 LISTENING ${foreign.pid}`};
+        expect(selectProjectPorts([process],snapshot,18789)).toMatchObject([{terminalId:sub.id,sessionId:"coder-1",port:8123}]);
+        await store.removeOwned("coder","coder-1");
+        expect(store.list("coder").map(r=>r.id)).toEqual([other.id]);
+    });
+    it("rejects missing, other, deleted and archived sessions and never creates requested child paths",async()=>{
+        const fake=fakeEngine(),store=build(fake.engine),base="/agents/coder/terminals",app=createTerminalRoutes(ctx,store);
+        const request=(body:object)=>app.request(base,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+        for(const sessionId of ["other-1","coder-3","coder-4","coder-999"]){
+            expect((await request({sessionId,requestId:"bad",cwdScope:"session"})).status).toBe(404);
+        }
+        for(const body of [
+            {cwdScope:"session"},{sessionId:"coder-1",cwdScope:"bogus"},{sessionId:"coder-1",cwdScope:"session",cwd:"child"},
+            {sessionId:"coder-1",cwdScope:"session",cwd:"../coder-2"},{sessionId:"coder-1",cwdScope:"session",cwd:sessionPath("coder-2")},
+            {sessionId:"coder-1",cwd:sessionPath("coder-2")},{sessionId:"coder-1",cwdScope:"session",name:""},
+            {sessionId:"coder-1",cwdScope:"session",cols:0},
+        ]){
+            expect((await request({requestId:"bad",...body})).status).toBe(400);
+        }
+        expect(existsSync(sessionPath())).toBe(false);
+        expect(existsSync(sessionPath("coder-2"))).toBe(false);
+        expect(fake.opens()).toBe(0);
+    });
+    it("keeps existing workspace opens usable with an older host path surface",async()=>{
+        const fake=fakeEngine(),store=build(fake.engine);
+        Reflect.deleteProperty(ctx.paths,"sessionDataDir");
+        const open=await store.open("coder",{sessionId:"coder-1",requestId:"old-host",cwd});
+        expect(open.cwdScope).toBe("workspace");
+        await expect(store.open("coder",{sessionId:"coder-1",requestId:"requires-update",cwdScope:"session"})).rejects.toThrow(/Update SeedAgent/);
+        expect(fake.opens()).toBe(1);
+    });
+    it("rejects linked session roots, ancestors and children; drops stale port/writes after retargeting",async()=>{
+        const fake=fakeEngine(),store=build(fake.engine),root=sessionPath(),outside=join(dir,"outside");
+        mkdirSync(outside);mkdirSync(join(dir,"agents","coder","sessions"),{recursive:true});
+        const linkType=process.platform==="win32"?"junction":"dir";
+        symlinkSync(outside,root,linkType);
+        await expect(store.open("coder",{sessionId:"coder-1",cwdScope:"session",requestId:"link"})).rejects.toThrow(/Linked/);
+        rmSync(root);mkdirSync(root);
+        symlinkSync(outside,join(root,"alias"),linkType);
+        await expect(store.open("coder",{sessionId:"coder-1",cwdScope:"session",cwd:"alias",requestId:"link-child"})).rejects.toThrow(/Linked/);
+        const row=await store.open("coder",{sessionId:"coder-1",cwdScope:"session",requestId:"valid"});
+        expect(store.listRunningProcesses("coder")).toHaveLength(1);
+        renameSync(root,root+"-old");symlinkSync(outside,root,linkType);
+        expect(store.listRunningProcesses("coder")).toHaveLength(0);
+        await expect(store.input("coder",row.id,"blocked")).rejects.toThrow(/session directory/);
+        expect((await store.stop("coder",row.id)).status).toBe("stopped");
+        const sessions=join(dir,"agents","coder","sessions");
+        renameSync(sessions,sessions+"-old");symlinkSync(outside,sessions,linkType);
+        await expect(store.open("coder",{sessionId:"coder-2",cwdScope:"session",requestId:"ancestor"})).rejects.toThrow(/Linked/);
+        expect(existsSync(join(outside,"coder-2"))).toBe(false);
+    });
     it("cleans old native holders at startup without re-running interrupted commands",async()=>{
         const fake=fakeEngine(),first=build(fake.engine);
-        const row=await first.open("coder",{requestId:"old",sessionId:"coder-1"});
+        const row=await first.open("coder",{requestId:"old",sessionId:"coder-1",cwdScope:"session"});
         fake.emit(Buffer.from("old log"),0);
         // Simulate a crash: persist an active row and leave its native holder running.
         const saved=join(dir,"data","terminals",row.id+".json");
         await delay(1100);
         expect(JSON.parse(readFileSync(saved,"utf8")).row.status).toBe("running");
         const restarted=build(fake.engine);
-        expect(restarted.list("coder")[0].status).toBe("interrupted");
+        expect(restarted.list("coder")[0]).toMatchObject({status:"interrupted",cwdScope:"session",cwd:row.cwd});
         expect((await restarted.output("coder",row.id)).terminal.status).toBe("interrupted");
         expect(fake.handles.size).toBe(0);
         expect((await restarted.open("coder",{requestId:"old",sessionId:"coder-1"})).status).toBe("interrupted");
         expect(fake.opens()).toBe(1);
         expect(Buffer.from((await restarted.output("coder",row.id)).dataBase64,"base64").toString()).toBe("old log");
+    });
+    it("keeps pre-scope persisted workspace records readable without replay",async()=>{
+        const fake=fakeEngine(),store=build(fake.engine);
+        const row=await store.open("coder",{requestId:"legacy"});
+        await store.stop("coder",row.id);
+        const file=join(dir,"data","terminals",row.id+".json");
+        const saved=JSON.parse(readFileSync(file,"utf8"));delete saved.row.cwdScope;
+        writeFileSync(file,JSON.stringify(saved));
+        const restart=build(fake.engine);
+        expect(restart.list("coder")[0]).toMatchObject({id:row.id,status:"stopped",cwd:row.cwd});
+        expect((await restart.open("coder",{requestId:"legacy"})).id).toBe(row.id);
+        expect(fake.opens()).toBe(1);
     });
     it("purge can acquire the terminal line while host session preflight holds an agent lock",async()=>{
         const fake=fakeEngine(),store=build(fake.engine);
@@ -198,13 +289,16 @@ describe("Project runtime terminals",()=>{
         copyFileSync(localDaemon(),bin);if(process.platform!=="win32")chmodSync(bin,0o755);
         const store=build();
         const cmd=process.platform==="win32"?"Write-Output ('PTY-' + 'READY')":"printf 'PTY-%s\\n' READY";
-        const row=await store.open("coder",{sessionId:"coder-1",requestId:"native",command:cmd});
+        const row=await store.open("coder",{sessionId:"coder-1",requestId:"native",cwdScope:"session",command:cmd});
+        expect(row.cwd).toBe(realpathSync(sessionPath()));
         const read=()=>store.output("coder",row.id);
         const output=await until(read,o=>Buffer.from(o.dataBase64,"base64").toString().includes("PTY-READY"));
         expect(output.terminal.status).toBe("running");
         await store.resize("coder",row.id,96,32);
         await store.input("coder",row.id,(process.platform==="win32"?"Write-Output ('PTY-'+'SECOND')":"printf 'PTY-%s\\n' SECOND")+"\r");
         await until(read,o=>Buffer.from(o.dataBase64,"base64").toString().includes("PTY-SECOND"));
+        await store.input("coder",row.id,(process.platform==="win32"?"Write-Output ('SCOPE-' + (Split-Path -Leaf (Get-Location).Path))":"printf 'SCOPE-%s\\n' \"$(basename \"$PWD\")\"")+"\r");
+        await until(read,o=>Buffer.from(o.dataBase64,"base64").toString().includes("SCOPE-coder-1"));
         expect((await store.engine.list(store.scope))[0]).toMatchObject({pid:row.pid,cols:96,rows:32});
         expect((await store.stop("coder",row.id)).status).toBe("stopped");
         expect(await store.engine.list(store.scope)).toHaveLength(0);

@@ -11,3 +11,17 @@
 普通一次性命令继续由 `bash`、`powershell` 工具承担；只在需要长时间运行、交互或观察持续输出时使用本扩展。终端与端口分别使用工作区「终端」「端口」标签，不依赖其他扩展。
 
 **Windows 已知限制（Pi Env 1.11.0）**：持久 PTY 的 Ctrl+C 会发送原始 ETX 字节，原始输入模式程序可以收到，但 PowerShell 启动的部分普通前台程序不会中断。需要结束运行时请使用停止终端按钮；它关闭该托管终端及其进程树，不将 Ctrl+C 悄悄替换为强杀。
+
+
+### Session-local terminal and HTTP preview
+
+`terminal_open` defaults to the Agent workspace. To work in the active
+conversation's own data directory, pass `cwdScope: "session"` (omit
+`cwd` for that root), or use an absolute path within that exact session
+directory. Relative paths are resolved in the selected root; existing
+subdirectories are supported. No other session or arbitrary data root is
+allowed. The UI's New Terminal still opens the workspace by default.
+Session-scoped terminals remain associated with that session across
+workspace changes, and are closed by session deletion/purge. HTTP previews
+discover only listeners owned by running managed terminals, regardless of
+the chosen root. Bind a development server to `127.0.0.1` by default.
