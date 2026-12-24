@@ -223,3 +223,48 @@ describe("terminal capability classification", () => {
         }
     });
 });
+describe("Agent communication capability classification", () => {
+    it("delegation consults all surfaces without disclosing message or arbitrary fields", () => {
+        for (const args of [{ targetAgentId: "agent-two", targetSessionId: "agent-two-4", message: "synthetic-private-token" }, {}, { message: "r" }]) {
+            const c = classifyToolCall("agent_send", args)!;
+            expect(c.opaque).toBe("agent-delegate");
+            expect(consultedEntries(c).map(x => x.surface)).toEqual(["read", "write", "delete", "execute"]);
+            expect(c.subject).not.toContain("synthetic-private-token");
+        }
+        expect(classifyToolCall("agent_send", { targetAgentId: "agent-two" })?.subject).toContain("agent-two");
+    });
+    it("list and result are read-only; arbitrary result source receives independent opaque scope", () => {
+        const list = classifyToolCall("agent_list", {})!;
+        const result = classifyToolCall("agent_result", { requestId: "request-1" })!;
+        expect(consultedEntries(list).map(x => x.surface)).toEqual(["read"]);
+        expect(consultedEntries(result).map(x => x.surface)).toEqual(["read"]);
+        expect(list.opaque).toBeUndefined();
+        expect(result.opaque).toBe("agent-result");
+    });
+});
+describe("Agent history capability classification", () => {
+    it("both history tools consult only read with their own opaque scope and safe target", () => {
+        for (const name of ["agent_history_search", "agent_history_read"]) {
+            const c = classifyToolCall(name, { targetAgentId: "agent-two", query: "synthetic-private-query", sessionId: "secret-session", entryId: 17 })!;
+            expect(c.opaque).toBe("agent-history");
+            expect(consultedEntries(c).map(e => e.surface)).toEqual(["read"]);
+            expect(c.subject).toContain("agent-two");
+            expect(c.subject).not.toContain("synthetic-private-query");
+            expect(c.subject).not.toContain("secret-session");
+            expect(classifyToolCall(name, { targetAgentId: "unsafe\nsecret" })?.subject).not.toContain("secret");
+        }
+    });
+});
+describe("capability document read classification", () => {
+    it("classifies real docs and unknown kind conservatively, not tool metadata", () => {
+        for (const kind of ["extension", "skill", "unknown", undefined]) {
+            const c = classifyToolCall("capability_read", { kind, id: "fixture-skill" })!;
+            expect(c.opaque).toBe("capability-docs");
+            expect(consultedEntries(c).map(e => e.surface)).toEqual(["read"]);
+            expect(c.subject).toContain("fixture-skill");
+            expect(classifyToolCall("capability_read", { kind, id: "../private/credentials", body: "secret-value" })?.subject).not.toMatch(/private|credentials|secret-value/);
+        }
+        expect(classifyToolCall("capability_read", {kind:"tool",id:"bash"})).toBeUndefined();
+        expect(classifyToolCall("capability_list", {})).toBeUndefined();
+    });
+});

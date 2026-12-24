@@ -42,7 +42,18 @@ export function buildRuleText(matchedRule: PermissionRule | undefined, action: P
  *  命中规则 → 按规则记（同规则覆盖的所有命令都放行）；
  *  走面默认（如 careful 模式）→ 按目标记（只这个文件/命令，其他仍会问）。
  *  静态的「相同操作不再询问」会被误读成整类操作都放行。 */
-function sessionAllowDesc(asks: PermissionAskView[]): string {
+function sessionAllowDesc(asks: PermissionAskView[], opaque?: OpaquePermissionScope): string {
+    if (opaque) {
+        const descriptions: Record<OpaquePermissionScope, string> = {
+            "terminal-shell": "本会话放行任意终端 shell 能力（创建/输入）的本次询问面；拒绝规则仍生效",
+            "terminal-output": "本会话放行终端输出读取；拒绝规则仍生效",
+            "agent-delegate": "本会话放行跨智能体委派能力（任意目标）的本次询问面；拒绝规则仍生效",
+            "agent-result": "本会话放行委派结果读取；拒绝规则仍生效",
+            "agent-history": "本会话放行已授权目标的跨智能体历史读取；各目标授权和拒绝规则仍生效",
+            "capability-docs": "本会话放行当前可见能力文档读取；拒绝规则仍生效",
+        };
+        return descriptions[opaque];
+    }
     const fromRule = asks.filter(ask => ask.matchedRule).length;
     if (fromRule === asks.length) return "命中相同规则时不再询问";
     if (fromRule === 0) return "完全相同的文件/命令不再询问，其他仍会询问";
@@ -79,11 +90,7 @@ export function renderPermissionPanel(data: PermissionPanelData, surfaceId: stri
     // 缺省 gap:2 会在两行间视觉上多出一条空行（客户端 A2UIColumn 已支持 gap 覆写）
     const options: Array<{ label: string; desc: string; icon: string; decision: string }> = [
         { label: "允许", desc: "仅这一次", icon: "✓", decision: "allow-once" },
-        { label: "本会话总是允许", desc: data.opaque === "terminal-shell"
-            ? "本会话放行任意终端 shell 能力（创建/输入）的本次询问面；拒绝规则仍生效"
-            : data.opaque === "terminal-output"
-                ? "本会话放行终端输出读取；拒绝规则仍生效"
-                : sessionAllowDesc(data.asks), icon: "✓", decision: "allow-session" },
+        { label: "本会话总是允许", desc: sessionAllowDesc(data.asks, data.opaque), icon: "✓", decision: "allow-session" },
         { label: "拒绝", desc: "这次先拒绝", icon: "✕", decision: "deny" },
     ];
     options.forEach((option, i) => {

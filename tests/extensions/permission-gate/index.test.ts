@@ -294,3 +294,53 @@ describe("terminal permission hook integration", () => {
         expect(opsState.posted).toHaveLength(0);
     });
 });
+describe("Agent communication permission hook integration", () => {
+    it("requests capability approval in the existing panel without including message text", async () => {
+        const pending = fireBeforeTool(toolCall("agent_send", { targetAgentId: "other-agent", message: "synthetic-private-credential" }), {
+            approvals: ["opaque:terminal-shell:delete", "delete:sudo *"],
+        });
+        await flushMicrotasks();
+        expect(opsState.posted).toHaveLength(1);
+        expect(opsState.posted[0]!.data).toContain("other-agent");
+        expect(opsState.posted[0]!.data).toContain("跨智能体委派能力");
+        expect(opsState.posted[0]!.data).not.toContain("synthetic-private-credential");
+        await submitFirstPanel("allow-once");
+        expect(await pending).toBeUndefined();
+    });
+    it("blocks delegated tool execution when the caller denies a path even in full mode", async () => {
+        const result = await fireBeforeTool(toolCall("agent_send", { targetAgentId: "other-agent", message: "x" }), {
+            mode: "full", approvals: ["opaque:agent-delegate:read"],
+            policy: { surfaces: { read: { default: "allow", rules: [{ pattern: "private-target/*", action: "deny" }] } } },
+        });
+        expect(result).toMatchObject({ block: expect.stringContaining("private-target/*") });
+        expect(opsState.posted).toHaveLength(0);
+    });
+});
+describe("Agent history permission hook integration", () => {
+    it("uses the existing permission panel without revealing the query or mistaking gate approval for target grant", async () => {
+        const pending = fireBeforeTool(toolCall("agent_history_search", { targetAgentId: "other-agent", query: "synthetic-private-query" }), {
+            approvals: ["opaque:agent-result:read"], policy: { surfaces: { read: { default: "ask", rules: [] } } },
+        });
+        await flushMicrotasks();
+        expect(opsState.posted).toHaveLength(1);
+        expect(opsState.posted[0]!.data).toContain("other-agent");
+        expect(opsState.posted[0]!.data).toContain("各目标授权和拒绝规则仍生效");
+        expect(opsState.posted[0]!.data).not.toContain("synthetic-private-query");
+        await submitFirstPanel("allow-once");
+        expect(await pending).toBeUndefined();
+    });
+});
+describe("capability document read permission hook", () => {
+    it("asks for actual document access without exposing path, but does not gate metadata", async () => {
+        const policy = { surfaces: { read: { default: "ask", rules: [] } } };
+        expect(await fireBeforeTool(toolCall("capability_list", {}), { policy })).toBeUndefined();
+        expect(await fireBeforeTool(toolCall("capability_read", {kind:"tool",id:"read"}), { policy })).toBeUndefined();
+        const pending = fireBeforeTool(toolCall("capability_read", {kind:"skill",id:"../synthetic-private-path"}), { policy });
+        await flushMicrotasks();
+        expect(opsState.posted).toHaveLength(1);
+        expect(opsState.posted[0]!.data).toContain("capability_read skill");
+        expect(opsState.posted[0]!.data).not.toContain("synthetic-private-path");
+        await submitFirstPanel("allow-once");
+        expect(await pending).toBeUndefined();
+    });
+});

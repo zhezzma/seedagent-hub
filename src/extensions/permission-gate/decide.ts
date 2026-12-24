@@ -76,8 +76,8 @@ export function decide(
         const { action, matchedRule } = opaque
             ? evaluateOpaqueSurface(policy.surfaces[entry.surface])
             : evaluateSurface(policy.surfaces[entry.surface], entry.subject);
-        // Normal command/path approvals must not authorize a broader terminal capability,
-        // and permission to read an output transcript must not authorize issuing input.
+        // Normal command/path approvals cannot authorize opaque capabilities. Each scope keeps
+        // independent approvals: output is not input, and terminal permission is not Agent delegation.
         const approvalKey = opaque ? `opaque:${opaque}:${entry.surface}` : approvalKeyFor(entry.surface, matchedRule, entry.subject);
         let verdict: SurfaceVerdict = { surface: entry.surface, action, matchedRule, approvalKey };
         if (action === "ask" && approvals.has(approvalKey)) {

@@ -9,8 +9,8 @@
 import type { PermissionSurface } from "./policy.js";
 import { SURFACES } from "./policy.js";
 
-/** A terminal session can interpret raw keystrokes or emit arbitrary output; it is not a command parser. */
-export type OpaquePermissionScope = "terminal-shell" | "terminal-output";
+/** Opaque capabilities cannot prove the concrete file or command before the operation. */
+export type OpaquePermissionScope = "terminal-shell" | "terminal-output" | "agent-delegate" | "agent-result" | "agent-history" | "capability-docs";
 
 export interface Classification {
     opaque?: OpaquePermissionScope;
@@ -168,6 +168,31 @@ export function classifyToolCall(name: string, args: Record<string, unknown>): C
     if (name === "terminal_list") return { surface: "read", effects: ["read"], subject: name, unproven: false };
     if (name === "terminal_resize" || name === "terminal_stop") {
         return { surface: "execute", effects: ["execute"], subject: name + terminalId, unproven: false };
+    }
+    if (name === "capability_read" && args?.kind !== "tool") {
+        // Tool schemas are already visible metadata. Extension README and skill content are actual document reads.
+        // Unknown/malformed kinds conservatively consult read; native validation still rejects invalid inputs.
+        const kind = args?.kind === "extension" || args?.kind === "skill" ? args.kind : "invalid";
+        const id = typeof args?.id === "string" && /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/.test(args.id) ? ` ${args.id}` : "";
+        return { surface: "read", effects: ["read"], subject: `capability_read ${kind}${id}（能力文档读取）`,
+            unproven: false, opaque: "capability-docs" };
+    }
+    if (name === "agent_list") return { surface: "read", effects: ["read"], subject: name, unproven: false };
+    const target = typeof args?.targetAgentId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(args.targetAgentId) ? ` ${args.targetAgentId}` : "";
+    if (name === "agent_history_search" || name === "agent_history_read") {
+        return { surface: "read", effects: ["read"], subject: `${name}${target}（跨智能体历史读取，无法证明具体内容来源）`,
+            unproven: false, opaque: "agent-history" };
+    }
+    if (name === "agent_send") {
+        // A receiving Agent may use arbitrary tools. Check the caller's full capability without
+        // copying its message into the permission UI or treating message fragments as proof of safety.
+
+        return { effects: [...SURFACES], subject: `${name}${target}（跨智能体委派能力，可能读/写/删/执行）`,
+            unproven: false, opaque: "agent-delegate" };
+    }
+    if (name === "agent_result") {
+        return { surface: "read", effects: ["read"], subject: "agent_result（委派结果，无法证明具体文件来源）",
+            unproven: false, opaque: "agent-result" };
     }
     if (name === "terminal_delete") {
         return { effects: ["delete", "execute"], subject: name + terminalId, unproven: false };

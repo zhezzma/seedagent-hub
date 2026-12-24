@@ -182,3 +182,82 @@ describe("opaque terminal permissions", () => {
         expect(check("terminal_send", p).action).toBe("deny");
     });
 });
+describe("opaque Agent delegation permissions", () => {
+    const check = (name: string, p: AgentPolicy, approvals = new Set<string>()) => {
+        const c = classifyToolCall(name, { targetAgentId: "agent-two", message: "synthetic-task" })!;
+        return decide(p, approvals, consultedEntries(c), c.opaque);
+    };
+    it("hard denies every restricted effect even with full mode and prior capability grants", () => {
+        for (const surface of ["read", "write", "delete", "execute"] as const) {
+            const p = policy({ [surface]: { default: "allow", rules: [{ pattern: "private-target/*", action: "deny" }] } });
+            expect(check("agent_send", p).action).toBe("deny");
+            expect(check("agent_send", applyMode(p, "full"), new Set([`opaque:agent-delegate:${surface}`])).action).toBe("deny");
+        }
+        expect(check("agent_send", policy({ write: { default: "deny", rules: [] } })).action).toBe("deny");
+    });
+    it("does not reuse terminal or ordinary command approvals for Agent delegation or result", () => {
+        const d = check("agent_send", DEFAULT_POLICY, new Set(["opaque:terminal-shell:delete", "delete:sudo *"]));
+        expect(d.action).toBe("ask");
+        expect(d.askVerdicts.map(v => v.approvalKey)).toEqual(["opaque:agent-delegate:delete"]);
+        expect(check("agent_send", DEFAULT_POLICY, new Set(["opaque:agent-delegate:delete"])).action).toBe("allow");
+        expect(check("terminal_send", DEFAULT_POLICY, new Set(["opaque:agent-delegate:delete"])).action).toBe("ask");
+        const p = policy({ read: { default: "allow", rules: [{ pattern: "private/*", action: "ask" }] } });
+        expect(check("agent_result", p, new Set(["opaque:agent-delegate:read", "opaque:terminal-output:read"])).action).toBe("ask");
+        expect(check("agent_send", p, new Set(["opaque:agent-result:read"])).action).toBe("ask");
+        expect(check("agent_result", p, new Set(["opaque:agent-result:read"])).action).toBe("allow");
+        expect(check("agent_send", applyMode(DEFAULT_POLICY, "full")).action).toBe("allow");
+    });
+    it("read-only Agent operations cannot mutate; result refuses specifically denied arbitrary read provenance", () => {
+        const p = policy({ write: { default: "deny", rules: [] }, delete: { default: "deny", rules: [] }, execute: { default: "deny", rules: [] } });
+        expect(check("agent_list", p).action).toBe("allow");
+        expect(check("agent_result", p).action).toBe("allow");
+        expect(check("agent_send", p).action).toBe("deny");
+        const restricted = policy({ read: { default: "allow", rules: [{ pattern: "private/*", action: "deny" }] } });
+        expect(check("agent_result", restricted).action).toBe("deny");
+        expect(check("agent_list", restricted).action).toBe("allow");
+    });
+});
+describe("opaque Agent history gate", () => {
+    const check = (name: string, p: AgentPolicy, approvals = new Set<string>()) => {
+        const c = classifyToolCall(name, { targetAgentId: "agent-two", query: "x" })!;
+        return decide(p, approvals, consultedEntries(c), c.opaque);
+    };
+    it("history search/read do not reuse other read approval namespaces", () => {
+        const p = policy({ read: { default: "allow", rules: [{ pattern: "private/*", action: "ask" }] } });
+        const existing = new Set(["opaque:agent-result:read", "opaque:agent-delegate:read", "opaque:terminal-output:read", "read:private/*"]);
+        for (const name of ["agent_history_search", "agent_history_read"]) {
+            const decision = check(name, p, existing);
+            expect(decision.action).toBe("ask");
+            expect(decision.askVerdicts.map(v => v.approvalKey)).toEqual(["opaque:agent-history:read"]);
+            expect(check(name, p, new Set(["opaque:agent-history:read"])).action).toBe("allow");
+        }
+        expect(check("agent_result", p, new Set(["opaque:agent-history:read"])).action).toBe("ask");
+    });
+    it("explicit read deny blocks both history tools regardless of full mode, but other surfaces are not consulted", () => {
+        const blocked = policy({ read: { default: "allow", rules: [{ pattern: "private/*", action: "deny" }] } });
+        const readOnly = policy({ write: { default: "deny", rules: [] }, delete: { default: "deny", rules: [] }, execute: { default: "deny", rules: [] } });
+        for (const name of ["agent_history_search", "agent_history_read"]) {
+            expect(check(name, applyMode(blocked, "full"), new Set(["opaque:agent-history:read"])).action).toBe("deny");
+            expect(check(name, readOnly).action).toBe("allow");
+        }
+    });
+});
+describe("opaque capability documents", () => {
+    it("consults only read, does not reuse other reads and preserves actual read denies in full mode", () => {
+        const check = (name: string, args: Record<string, unknown>, p: AgentPolicy, approvals = new Set<string>()) => {
+            const c = classifyToolCall(name, args)!;
+            return decide(p, approvals, consultedEntries(c), c.opaque);
+        };
+        const ask = policy({ read: { default: "allow", rules: [{ pattern: "private/*", action: "ask" }] } });
+        const previous = new Set(["opaque:agent-history:read", "opaque:agent-result:read", "opaque:terminal-output:read", "read:private/*"]);
+        const blocked = policy({read:{default:"allow",rules:[{pattern:"private/*",action:"deny"}]}});
+        for (const kind of ["extension", "skill"]) {
+            const d = check("capability_read", { kind, id: "fixture" }, ask, previous);
+            expect(d.action).toBe("ask");
+            expect(d.askVerdicts.map(v=>v.approvalKey)).toEqual(["opaque:capability-docs:read"]);
+            expect(check("capability_read", { kind, id: "fixture" }, ask, new Set(["opaque:capability-docs:read"])).action).toBe("allow");
+            expect(check("capability_read", { kind, id: "fixture" }, applyMode(blocked,"full"), new Set(["opaque:capability-docs:read"])).action).toBe("deny");
+        }
+        expect(check("agent_history_read", { targetAgentId:"other" }, ask, new Set(["opaque:capability-docs:read"])).action).toBe("ask");
+    });
+});
