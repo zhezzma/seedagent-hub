@@ -5,6 +5,7 @@
     "type": "module",
     "description": "Official & community extensions hub for SeedAgent (v16)",
     "scripts": {
+        "check": "npm run typecheck && vitest run",
         "sync:sdk": "node scripts/sync-sdk.mjs",
         "build:sdk": "npm --prefix packages/sdk run build",
         "build": "npm run build:sdk && node scripts/build-official.mjs",

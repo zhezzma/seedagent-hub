@@ -27,7 +27,6 @@ import {
     readActivitiesStateSync,
 } from "@/extensions/familiar/activity-store.js";
 import {
-    appendMemoryFact,
     extractLatestFamiliarEpisode,
     familiarEpisodesPath,
     familiarMemoryDir,
@@ -35,9 +34,10 @@ import {
     readMemoryOverview,
     recordFamiliarEpisode,
     searchFamiliarMemory,
-    writeMemoryDoc,
 } from "@/extensions/familiar/memory-store.js";
+import { readFamiliarDocument,writeFamiliarDocument } from "@/extensions/familiar/document-store.js";
 import { filesLedgerPath, readFileLedgerSync, publishFamiliarFile } from "@/extensions/familiar/file-store.js";
+import * as familiarSessionModule from "@/extensions/familiar/session-manager.js";
 import {
     buildFamiliarRuntimeInstruction,
     ensureFamiliarSession,
@@ -281,8 +281,8 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
             });
             return { nextState, result: activity, changed: true };
         }, h.ctx);
-        await writeMemoryDoc("persona", "# 画像\n偏好先自测再交付", undefined, h.ctx);
-        await appendMemoryFact("项目采用纯 TypeScript 严格模式", "workflow", h.ctx);
+        writeFamiliarDocument("user", "# 画像\n偏好先自测再交付", readFamiliarDocument("user",h.ctx).revision,h.ctx);
+        writeFileSync(join(familiarMemoryDir(h.ctx),"scene_blocks","workflow.md"),"# workflow\n\n- 项目采用 TypeScript 严格模式");
         await recordFamiliarEpisode(
             {
                 agentId: "main",
@@ -373,6 +373,41 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
 
         // 陪伴精灵会话正常执行
         const famApi = { conversationId: convId, __agentId: "main" } as never;
+        writeFamiliarDocument("memory","Curated manual fact",readFamiliarDocument("memory",h.ctx).revision,h.ctx);
+        writeFamiliarConfig({memorySyncEnabled:false},h.ctx);
+        const curated=await memTool.execute({action:"read_document",document:"memory"},famApi,BACKGROUND_CONTEXT);
+        expect(JSON.stringify(curated.output)).toContain("Curated manual fact");
+        for (const id of ["identity","soul","user","memory"] as const) {
+            const prefix=id==="identity"?"Name: Dot\n":"";
+            const text=prefix+"界".repeat(8000-prefix.length)+"😀TAIL";
+            writeFamiliarDocument(id,text,readFamiliarDocument(id,h.ctx).revision,h.ctx);
+            const first=await memTool.execute({action:"read_document",document:id},famApi,BACKGROUND_CONTEXT);
+            expect(first.details).toMatchObject({ok:true,id,nextOffset:8000,total:8005});
+            expect(JSON.stringify(first.output)).not.toContain("TAIL");
+            const second=await memTool.execute({action:"read_document",document:id,offset:8000,limit:1},famApi,BACKGROUND_CONTEXT);
+            expect(JSON.stringify(second.output)).toContain("😀");
+            expect(second.details).toMatchObject({ok:true,nextOffset:8001});
+            const third=await memTool.execute({action:"read_document",document:id,offset:8001,limit:4},famApi,BACKGROUND_CONTEXT);
+            expect(JSON.stringify(third.output)).toContain("TAIL");
+            expect(third.details).toMatchObject({ok:true,nextOffset:null});
+        }
+        expect((await memTool.execute({action:"read_document",document:"../profile.json"},famApi,BACKGROUND_CONTEXT)).details).toMatchObject({ok:false});
+        expect((await memTool.execute({action:"read_document",document:"soul",limit:8001},famApi,BACKGROUND_CONTEXT)).details).toMatchObject({ok:false});
+        writeFamiliarDocument("memory","api_key: a123456789\nVisible fact",readFamiliarDocument("memory",h.ctx).revision,h.ctx);
+        const secret=await memTool.execute({action:"read_document",document:"memory",offset:20},famApi,BACKGROUND_CONTEXT);
+        expect(secret.details).toMatchObject({ok:false});
+        expect(JSON.stringify(secret.output)).not.toContain("Visible fact");
+        writeFamiliarDocument("memory","Curated manual fact",readFamiliarDocument("memory",h.ctx).revision,h.ctx);
+
+        writeFamiliarDocument("identity","Name: Dot\n",readFamiliarDocument("identity",h.ctx).revision,h.ctx);
+        writeFamiliarDocument("soul","",readFamiliarDocument("soul",h.ctx).revision,h.ctx);
+        writeFamiliarDocument("user","",readFamiliarDocument("user",h.ctx).revision,h.ctx);
+        const autoDenied=await memTool.execute({action:"list_records"},famApi,BACKGROUND_CONTEXT);
+        expect(autoDenied.details).toMatchObject({error:"memory_disabled"});
+        const ordinaryDenied=await memTool.execute({action:"read_document",document:"memory"},regularApi,BACKGROUND_CONTEXT);
+        expect(ordinaryDenied.details).toMatchObject({error:"not_familiar_session"});
+        writeFamiliarConfig({memorySyncEnabled:true},h.ctx);
+
         const created = await actTool.execute(
             {
                 action: "create",
@@ -457,7 +492,7 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
             expect(readMemoryOverview(h.ctx).recentEpisodes.map(e => [e.user, e.assistant])).toEqual(expect.arrayContaining([
                 ["第一轮问题", "第一轮回复"], ["第二轮问题", "第二轮回复"],
             ]));
-            const wake = await root.submit({ type: "input", content: `${FAMILIAR_WAKE_PREFIX} test`, whenBusy: "reject" }, BACKGROUND_CONTEXT);
+            const wake = await root.submit({ type: "input", content: `${FAMILIAR_WAKE_PREFIX} test`, entry: {kind:"seed.message",data:{role:"user",content:"scheduled",meta:{seedScheduled:{extensionId:"familiar",kind:"schedule"}}}}, whenBusy: "reject" }, BACKGROUND_CONTEXT);
             await wake.wait(BACKGROUND_CONTEXT);
             await vi.waitFor(() => expect(origin).toHaveBeenCalledTimes(3));
             const synthetic = await root.submit({ type: "input", content: "子代理伪用户", entry: { kind: "subagent-result" }, whenBusy: "reject" }, BACKGROUND_CONTEXT);
@@ -479,6 +514,65 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
             { kind: "pi.assistant", model: [{ role: "assistant", content: "好的", timestamp: 2 }] },
         ] as never[])).toBeUndefined();
     });
+    it("curated document endpoints enforce exact ids, CAS and identity projection; auto memory is read-only", async () => {
+        const app = new Hono();
+        app.route("/api/extensions/familiar", createFamiliarRoutes());
+        const path="/api/extensions/familiar";
+        await ensureFamiliarSession({agentId:"main",name:"Dot"},h.ctx);
+        const identity=await app.request(path+"/documents/identity");
+        expect(identity.status).toBe(200);
+        const {payload:doc}=await identity.json() as {payload:{content:string;revision:string}};
+        const save=(content:string,revision:string)=>app.request(path+"/documents/identity",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({content,revision})});
+        expect((await save("Name: Changed\nIdentity body",doc.revision)).status).toBe(200);
+        expect(readFamiliarConfig(h.ctx).name).toBe("Changed");
+        expect(h.sessions.get(readFamiliarConfig(h.ctx).sessionId)?.meta.title).toBe("Changed");
+        expect((await save("Name: Stale",doc.revision)).status).toBe(409);
+        expect((await app.request(path+"/documents/IDENTITY.md")).status).toBe(404);
+        expect((await app.request(path+"/memory/records",{method:"POST",body:"{}"})).status).toBe(404);
+        expect((await app.request(path+"/memory/doc",{method:"PUT",body:"{}"})).status).toBe(404);
+        expect((await app.request(path+"/memory/records/id",{method:"DELETE"})).status).toBe(404);
+        expect((await app.request(path+"/memory/scene/notes.md",{method:"DELETE"})).status).toBe(404);
+        expect((await app.request(path+"/profile",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:"Ignored",instructions:"Ignored"})})).status).toBe(200);
+        expect(readFamiliarConfig(h.ctx).name).toBe("Changed");
+        const updateMeta = vi.spyOn(h.ctx.sessions,"updateMeta");
+        try {
+            const settings = await app.request(path+"/settings",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({avatarId:"sprout",memorySyncEnabled:false})});
+            expect(settings.status).toBe(200);
+            expect(readFamiliarConfig(h.ctx)).toMatchObject({avatarId:"sprout",memorySyncEnabled:false,name:"Changed"});
+            expect(updateMeta).not.toHaveBeenCalled();
+        } finally { updateMeta.mockRestore(); }
+        await ensureFamiliarSession({agentId:"main",name:"Ignored"},h.ctx);
+        expect(readFamiliarConfig(h.ctx).name).toBe("Changed");
+    });
+
+    it("does not inject retired context when a rebind occurs after request assembly", async () => {
+        const current = await ensureFamiliarSession({agentId:"main"},h.ctx);
+        const conversationId=Number(current.sessionId.split("-").pop());
+        const handler=familiarExtension.hooks!.find(reg=>reg.task==="pi.generation")!.handlers.beforeRequest!;
+        const request={messages:[{role:"user",content:"question"}]};
+        const fire=()=>handler(request as never,{conversationId,__agentId:"main"} as never,BACKGROUND_CONTEXT);
+        expect(JSON.stringify(await fire())).toContain("familiar_runtime_context");
+        expect(JSON.stringify(request)).not.toContain("familiar_runtime_context");
+        let entered!:()=>void, release!:()=>void;
+        const start=new Promise<void>(resolve=>{entered=resolve;});
+        const gate=new Promise<void>(resolve=>{release=resolve;});
+        const real=familiarSessionModule.buildFamiliarRuntimeInstruction;
+        const spy=vi.spyOn(familiarSessionModule,"buildFamiliarRuntimeInstruction").mockImplementationOnce(async (...args)=>{
+            const instruction=await real(...args);
+            entered();
+            await gate;
+            return instruction;
+        });
+        try {
+            const pending=fire();
+            await start;
+            writeFamiliarConfig({boundAgentId:"coder",sessionId:encodeSessionId("coder",999)},h.ctx);
+            release();
+            expect(await pending).toBeUndefined();
+            expect(JSON.stringify(request)).not.toContain("familiar_runtime_context");
+        } finally { release();spy.mockRestore(); }
+    });
+
     it("REST 路由：PUT /settings 换绑必须显式 confirmRebind:true；支持 /memory/search 与活动 CRUD", async () => {
         const app = new Hono();
         app.route("/api/extensions/familiar", createFamiliarRoutes());
@@ -516,7 +610,8 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ topic: "prefs", content: "喜欢像素风猫头鹰图标" }),
         });
-        expect(remRes.status).toBe(200);
+        expect(remRes.status).toBe(404);
+        writeFileSync(join(familiarMemoryDir(h.ctx),"scene_blocks","prefs.md"),"# prefs\n\n- 喜欢复古猫头鹰图标");
 
         const searchRes = await app.request("/api/extensions/familiar/memory/search?q=%E7%8C%AB%E5%A4%B4%E9%B9%B0");
         expect(searchRes.status).toBe(200);

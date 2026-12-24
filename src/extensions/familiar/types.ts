@@ -154,7 +154,7 @@ export interface FamiliarMemoryRecord {
 }
 
 export interface FamiliarMemorySearchHit {
-    source: "persona" | "scene" | "episode" | "record";
+    source: "persona" | "document" | "scene" | "episode" | "record";
     recordId?: string;
     recordKind?: FamiliarMemoryKind;
     label: string;
@@ -199,6 +199,7 @@ export interface FamiliarCapabilitiesSummary {
 
 export interface FamiliarStatePayload {
     initialized: boolean;
+    canSetInitialName?: boolean;
     config: FamiliarConfig;
     sessionExists: boolean;
     boundAgentMissing: boolean;

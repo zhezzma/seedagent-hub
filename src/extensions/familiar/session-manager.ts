@@ -10,12 +10,13 @@ import type { Message } from "@earendil-works/pi-ai";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { decodeSessionId, encodeSessionId, type ExtensionContext } from "@seedagent/sdk";
 import { countActivities, readActivitiesStateSync, sortActivities } from "./activity-store.js";
-import { readFamiliarConfig, writeFamiliarConfig } from "./config.js";
+import { canSetInitialFamiliarName, readFamiliarConfig, writeFamiliarConfig } from "./config.js";
+import { readFamiliarDocument } from "./document-store.js";
 import { getFamiliarContext } from "./ctx.js";
 import { readFileLedgerSync } from "./file-store.js";
 import { cancelFamiliarSessionWakeTasks, pauseFamiliarWakesForAgent, reconcileFamiliarWakes } from "./wake.js";
 import { pauseEventSourcesForAgent } from "./event-inbox.js";
-import { buildFamiliarMemoryPromptBlock, readMemoryOverview } from "./memory-store.js";
+import { buildFamiliarCuratedPromptBlock, buildFamiliarMemoryPromptBlock, readMemoryOverview } from "./memory-store.js";
 import {
     FAMILIAR_ORIGIN_KEY,
     hasFamiliarOrigin,
@@ -176,6 +177,19 @@ async function finishCommittedRetirement(ctx: ExtensionContext): Promise<boolean
         throw new Error("新会话已切换，旧会话收尾待重试或确认：" + String(err));
     }
 }
+/** Identity is authoritative; serialize title projection with ensure/rebind/clear. */
+export async function refreshFamiliarIdentity(ctx: ExtensionContext = getFamiliarContext()): Promise<void> {
+    return serializeSessionOp(async () => {
+        const cfg = writeFamiliarConfig({},ctx);
+        if (cfg.sessionId && cfg.boundAgentId && await isFamiliarSessionAlive(cfg.sessionId,cfg.boundAgentId,ctx)) {
+            const latest = readFamiliarConfig(ctx);
+            if (latest.sessionId === cfg.sessionId && latest.boundAgentId === cfg.boundAgentId) {
+                await ctx.sessions.updateMeta(cfg.sessionId,{title:latest.name,titleSet:true});
+            }
+        }
+        await broadcastFamiliarState(ctx);
+    });
+}
 export async function ensureFamiliarSession(
     opts?: {
         agentId?: string;
@@ -203,7 +217,7 @@ export async function ensureFamiliarSession(
         }
 
         const patch: Partial<FamiliarConfig> = {};
-        if (opts?.name !== undefined) patch.name = opts.name;
+        if (opts?.name !== undefined && canSetInitialFamiliarName(ctx)) patch.name = opts.name;
         if (opts?.avatarId !== undefined) patch.avatarId = opts.avatarId;
         if (opts?.customAvatar !== undefined) patch.customAvatar = opts.customAvatar;
         if (opts?.instructions !== undefined) patch.instructions = opts.instructions;
@@ -373,6 +387,7 @@ export async function buildFamiliarStatePayload(
 
     return {
         initialized: Boolean(config.boundAgentId && !boundAgentMissing),
+        canSetInitialName: canSetInitialFamiliarName(ctx),
         config,
         sessionExists,
         boundAgentMissing,
@@ -444,8 +459,10 @@ export async function buildFamiliarRuntimeInstruction(
         "- 仅允许后台子代理（subagent，必须显式指定 mode=background；续跑使用 send）。复杂任务委派后台执行，保持主会话可随时交流，验收通过后再汇报。",
     ];
 
-    if (cfg.instructions) {
-        lines.push("", `用户自定义行为准则与红线：\n${cfg.instructions}`);
+    for (const id of ["identity", "soul"] as const) {
+        const content = readFamiliarDocument(id,ctx).content;
+        const chars = Array.from(content);
+        if (content.trim()) lines.push("", `[${id.toUpperCase()}.md]\n${chars.slice(0,8000).join("")}${chars.length > 8000 ? "\n[截断；使用 familiar_memory read_document 继续读取 offset=8000]" : ""}`);
     }
 
     // 独立活动面板摘要（跨会话、跨压缩、跨换绑永久可见）
@@ -462,6 +479,8 @@ export async function buildFamiliarRuntimeInstruction(
         lines.push("", `当前未完成活动面板：\n${boardLines.join("\n")}`);
     }
 
+    const curated = buildFamiliarCuratedPromptBlock(ctx);
+    if (curated) lines.push("", curated);
     if (cfg.memorySyncEnabled) {
         lines.push("", buildFamiliarMemoryPromptBlock(ctx, query));
     }

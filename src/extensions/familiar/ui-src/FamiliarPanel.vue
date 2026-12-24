@@ -7,7 +7,6 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import {
     ArrowLeftIcon,
     ArrowPathIcon,
-    ChevronDownIcon,
     ChevronRightIcon,
     ChatBubbleLeftRightIcon,
     CheckCircleIcon,
@@ -15,7 +14,6 @@ import {
     DocumentTextIcon,
     ExclamationCircleIcon,
     FolderOpenIcon,
-    MagnifyingGlassIcon,
     PhotoIcon,
     PlusIcon,
     SparklesIcon,
@@ -23,7 +21,7 @@ import {
     XMarkIcon,
 } from "@heroicons/vue/24/outline";
 import { MarkdownRenderer, pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
-import type { ActivityStatus, FamiliarActivity, FamiliarAvatarId, FamiliarMemorySearchHit } from "../types.js";
+import type { ActivityStatus, FamiliarActivity, FamiliarAvatarId } from "../types.js";
 import { compressAvatarFile, FAMILIAR_AVATAR_PRESETS } from "./avatars.js";
 import FamiliarAvatar from "./FamiliarAvatar.vue";
 import FamiliarTaskList from "./FamiliarTaskList.vue";
@@ -95,45 +93,37 @@ async function openFamiliarFile(path: string) {
 }
 
 // ─── 独立记忆：检索 / 速记 / 白盒编辑 ──────────────────────────────────────
-const memSearchQuery = ref("");
-const memSearchHits = ref<FamiliarMemorySearchHit[] | null>(null);
-const searchingMem = ref(false);
-
-const quickMemTopic = ref("preferences");
-const quickMemContent = ref("");
-const savingQuickMem = ref(false);
-const showQuickMemory = ref(false);
-const showAvatarChoices = ref(false);
+type DocumentId = "identity" | "soul" | "user" | "memory";
+const documentEntries = computed<Array<{ id: DocumentId; filename: string; description: string }>>(() => [
+    { id: "identity", filename: "IDENTITY.md", description: tr("角色定位、名称和自我介绍", "Identity, name and role") },
+    { id: "soul", filename: "SOUL.md", description: tr("性格、行为准则与回应方式", "Personality, conduct and response style") },
+    { id: "user", filename: "USER.md", description: tr("用户信息、偏好与工作方式", "User profile, preferences and ways of working") },
+    { id: "memory", filename: "MEMORY.md", description: tr("手动保存的长期记忆", "Long-term memory you curate by hand") },
+]);
+const customSection = ref<"avatar" | "document" | "automatic" | null>(null);
+const customDialog = ref<HTMLDialogElement | null>(null);
+const confirmingCustomClose = ref(false);
 const uploadingAvatar = ref(false);
-const confirmingEditorClose = ref(false);
-const memoryDialog = ref<HTMLDialogElement | null>(null);
 const memoryTextarea = ref<HTMLTextAreaElement | null>(null);
 let memoryEditorDisposed = false;
-const deletingScene = ref("");
-
 const editingMem = ref<{
-    target: "persona" | "scene";
+    id?: DocumentId;
     filename: string;
+    description: string;
     content: string;
     originalContent: string;
+    revision: string;
     mode: "view" | "edit";
     error: string;
     saveError: string;
     loading: boolean;
     saving: boolean;
 } | null>(null);
-
-// ─── 自定义表单 ───────────────────────────────────────────────────────────
-const customForm = reactive({
-    name: "Dot",
-    avatarId: "owl" as FamiliarAvatarId,
-    customAvatar: "" as string,
-    instructions: "",
-});
-const savingProfile = ref(false);
-const savedProfile = ref<typeof customForm | null>(null);
+type DocumentPayload = { id: DocumentId; content: string; revision: string };
+const avatarDraft = reactive({ avatarId: "owl" as FamiliarAvatarId, customAvatar: "" });
+const savedAvatar = ref<typeof avatarDraft | null>(null);
+const savingAvatar = ref(false);
 const pendingMemorySync = ref<boolean | null>(null);
-const recordPanel = ref<InstanceType<typeof FamiliarMemoryRecords> | null>(null);
 const clearingHistory = ref(false);
 const avatarFileInputRef = ref<HTMLInputElement | null>(null);
 
@@ -167,26 +157,17 @@ const visibleSteps = computed(() => {
     };
 });
 
-function syncCustomFormFromConfig(force = false) {
+function syncAvatarFromConfig() {
     const cfg = config.value;
     if (!cfg) return;
-    const next = { name: cfg.name, avatarId: cfg.avatarId, customAvatar: cfg.customAvatar ?? "", instructions: cfg.instructions };
-    const previous = savedProfile.value;
-    if (force || !previous || customForm.name === previous.name) customForm.name = next.name;
-    if (force || !previous || (customForm.avatarId === previous.avatarId && customForm.customAvatar === previous.customAvatar)) {
-        customForm.avatarId = next.avatarId;
-        customForm.customAvatar = next.customAvatar;
-    }
-    if (force || !previous || customForm.instructions === previous.instructions) customForm.instructions = next.instructions;
-    savedProfile.value = next;
+    const next = { avatarId: cfg.avatarId, customAvatar: cfg.customAvatar ?? "" };
+    Object.assign(avatarDraft, next);
+    savedAvatar.value = next;
 }
 
 const memorySyncEnabled = computed(() => pendingMemorySync.value ?? config.value?.memorySyncEnabled ?? false);
-const profileDirty = computed(() => {
-    const saved = savedProfile.value;
-    return !!saved && (customForm.name !== saved.name || customForm.avatarId !== saved.avatarId
-        || customForm.customAvatar !== saved.customAvatar || customForm.instructions !== saved.instructions);
-});
+const avatarDirty = computed(() => savedAvatar.value !== null &&
+    (avatarDraft.avatarId !== savedAvatar.value.avatarId || avatarDraft.customAvatar !== savedAvatar.value.customAvatar));
 
 async function changeMemorySync(event: Event) {
     if (pendingMemorySync.value !== null || !config.value) return;
@@ -205,12 +186,6 @@ async function changeMemorySync(event: Event) {
         pendingMemorySync.value = null;
     }
 }
-
-watch(
-    () => config.value?.updatedAt,
-    () => syncCustomFormFromConfig(),
-    { immediate: true },
-);
 
 watch(activeTab, (tab) => {
     store.activePanelTab.value = tab;
@@ -374,80 +349,72 @@ function askAboutActivity(act: FamiliarActivity) {
 
 // ─── 独立记忆操作 ─────────────────────────────────────────────────────────
 
-async function runMemorySearch() {
-    if (searchingMem.value) return;
-    const q = memSearchQuery.value.trim();
-    if (!q) {
-        memSearchHits.value = null;
-        return;
-    }
-    searchingMem.value = true;
-    try {
-        const res = await ctx.api.ext<{ hits?: FamiliarMemorySearchHit[] }>(
-            `/memory/search?q=${encodeURIComponent(q)}&limit=10`,
-            { silent: true },
-        );
-        memSearchHits.value = Array.isArray(res?.hits) ? res.hits : [];
-    } catch (err) {
-        ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-        searchingMem.value = false;
-    }
+const customTitle = computed(() => customSection.value === "avatar"
+    ? tr("角色形象", "Avatar")
+    : customSection.value === "document" && editingMem.value
+        ? editingMem.value.filename
+        : tr("自动记忆", "Automatic memories"));
+const customBusy = computed(() => savingAvatar.value || uploadingAvatar.value
+    || !!editingMem.value?.saving || confirmingCustomClose.value);
+
+function newMemoryDocument(filename: string, description: string, id?: DocumentId) {
+    return { id, filename, description, content: "", originalContent: "", revision: "", mode: "view" as const,
+        error: "", saveError: "", loading: true, saving: false };
 }
 
-async function openMemorySearchHit(hit: FamiliarMemorySearchHit) {
-    if (hit.source === "persona") {
-        await openMemoryEditor("persona", "persona.md");
-    } else if (hit.source === "scene") {
-        const filename = hit.label.startsWith("scene_blocks/") ? hit.label.slice("scene_blocks/".length) : "";
-        if (filename) await openMemoryEditor("scene", filename);
-    } else if (hit.source === "record" && hit.recordId) {
-        recordPanel.value?.editById(hit.recordId);
+async function openCustomDialog(section: "avatar" | "document" | "automatic", id?: DocumentId) {
+    if (customSection.value || memoryEditorDisposed || !config.value) return;
+    if (section === "avatar") syncAvatarFromConfig();
+    if (section === "document") {
+        const entry = documentEntries.value.find(item => item.id === id);
+        if (!entry) return;
+        editingMem.value = newMemoryDocument(entry.filename, entry.description, entry.id);
     }
-}
-
-function clearMemorySearch() {
-    memSearchQuery.value = "";
-    memSearchHits.value = null;
-}
-
-async function addQuickMemory() {
-    const content = quickMemContent.value.trim();
-    if (!content || savingQuickMem.value) return;
-    savingQuickMem.value = true;
-    try {
-        await ctx.api.ext("/memory/remember", {
-            method: "POST",
-            body: {
-                topic: quickMemTopic.value.trim() || "notes",
-                content,
-            },
-        });
-        quickMemContent.value = "";
-        showQuickMemory.value = false;
-        await store.refreshMemory(ctx);
-        ctx.ui.toast.success(tr("已写入陪伴精灵独立记忆", "Saved to Familiar memory"));
-    } catch (err) {
-        ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-        savingQuickMem.value = false;
-    }
-}
-
-async function openMemoryEditor(target: "persona" | "scene", filename = "persona.md") {
-    if (editingMem.value || memoryEditorDisposed) return;
-    editingMem.value = { target, filename, content: "", originalContent: "", mode: "view", error: "", saveError: "", loading: true, saving: false };
-    const ed = editingMem.value;
+    customSection.value = section;
     await nextTick();
-    if (memoryEditorDisposed || editingMem.value !== ed) return;
+    if (memoryEditorDisposed || customSection.value !== section) return;
     try {
-        if (!memoryDialog.value) throw new Error(tr("编辑窗口不可用", "Editor unavailable"));
-        memoryDialog.value.showModal();
+        if (!customDialog.value) throw new Error(tr("编辑窗口不可用", "Editor unavailable"));
+        customDialog.value.showModal();
     } catch (err) {
-        editingMem.value = null;
+        finishCustomDialog();
         ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
         return;
     }
+    if (section === "automatic") void store.refreshMemory(ctx);
+    if (section === "document") await loadMemoryDocument();
+}
+
+function finishCustomDialog() {
+    editingMem.value = null;
+    customDialog.value?.close();
+    customSection.value = null;
+}
+
+async function confirmDiscardChanges(): Promise<boolean> {
+    const section = customSection.value;
+    const ed = editingMem.value;
+    if (customBusy.value || !section || memoryEditorDisposed) return false;
+    const dirty = section === "avatar" ? avatarDirty.value : ed?.mode === "edit" && ed.content !== ed.originalContent;
+    if (!dirty) return true;
+    confirmingCustomClose.value = true;
+    try {
+        const accepted = await ctx.ui.confirm({
+            title: tr("放弃未保存的修改？", "Discard unsaved changes?"),
+            message: tr("未保存的内容不会生效。", "Unsaved changes will not be applied."),
+            confirmText: tr("放弃修改", "Discard"), danger: true,
+        });
+        return accepted && !memoryEditorDisposed && customSection.value === section && editingMem.value === ed;
+    } finally { confirmingCustomClose.value = false; }
+}
+
+async function closeCustomDialog() {
+    if (await confirmDiscardChanges()) finishCustomDialog();
+}
+
+async function openSceneDocument(filename: string) {
+    if (customSection.value !== "automatic" || editingMem.value || customBusy.value || memoryEditorDisposed) return;
+    editingMem.value = newMemoryDocument(filename, tr("自动生成的场景记忆，仅供查阅。", "Automatically recorded scene memory, read-only."));
     await loadMemoryDocument();
 }
 
@@ -457,16 +424,22 @@ async function loadMemoryDocument() {
     ed.loading = true;
     ed.error = "";
     try {
-        const query = ed.target === "scene"
-            ? `/memory/doc?target=scene&filename=${encodeURIComponent(ed.filename)}`
-            : "/memory/doc?target=persona";
-        const res = await ctx.api.ext<{ content?: string; filename?: string }>(query, { silent: true });
-        if (memoryEditorDisposed || editingMem.value !== ed) return;
-        ed.content = res?.content ?? "";
+        if (ed.id) {
+            const res = await ctx.api.ext<DocumentPayload>(`/documents/${ed.id}`, { silent: true });
+            if (memoryEditorDisposed || editingMem.value !== ed) return;
+            if (res?.id !== ed.id || typeof res.content !== "string" || !res.revision) throw new Error(tr("文档响应无效", "Invalid document response"));
+            ed.content = res.content;
+            ed.revision = res.revision;
+        } else {
+            const res = await ctx.api.ext<{ content: string }>(`/memory/doc?target=scene&filename=${encodeURIComponent(ed.filename)}`, { silent: true });
+            if (memoryEditorDisposed || editingMem.value !== ed) return;
+            ed.content = res?.content ?? "";
+        }
         ed.originalContent = ed.content;
-        ed.filename = res?.filename ?? ed.filename;
+        ed.saveError = "";
+        ed.mode = "view";
     } catch (err) {
-        if (editingMem.value === ed) ed.error = err instanceof Error ? err.message : String(err);
+        if (!memoryEditorDisposed && editingMem.value === ed) ed.error = err instanceof Error ? err.message : String(err);
     } finally {
         if (editingMem.value === ed) ed.loading = false;
     }
@@ -474,67 +447,48 @@ async function loadMemoryDocument() {
 
 async function editMemoryDocument() {
     const ed = editingMem.value;
-    if (!ed || ed.loading || ed.saving || ed.error) return;
+    if (!ed?.id || ed.loading || ed.saving || ed.error || !ed.revision) return;
     ed.saveError = "";
     ed.mode = "edit";
     await nextTick();
-    memoryTextarea.value?.focus({ preventScroll: true });
-}
-
-async function confirmDiscardMemoryChanges(): Promise<boolean> {
-    const ed = editingMem.value;
-    if (!ed || ed.saving || confirmingEditorClose.value) return false;
-    if (ed.mode !== "edit" || ed.content === ed.originalContent) return true;
-    confirmingEditorClose.value = true;
-    try {
-        const accepted = await ctx.ui.confirm({
-            title: tr("放弃未保存的修改？", "Discard unsaved changes?"),
-            message: tr("记忆文件不会被修改。", "The original memory stays unchanged."),
-            confirmText: tr("放弃修改", "Discard"),
-            danger: true,
-        });
-        return accepted && !memoryEditorDisposed && editingMem.value === ed;
-    } finally {
-        confirmingEditorClose.value = false;
-    }
+    if (!memoryEditorDisposed && editingMem.value === ed) memoryTextarea.value?.focus({ preventScroll: true });
 }
 
 async function cancelMemoryEditing() {
     const ed = editingMem.value;
-    if (!ed || !await confirmDiscardMemoryChanges() || editingMem.value !== ed) return;
+    if (!ed || !await confirmDiscardChanges() || editingMem.value !== ed) return;
     ed.content = ed.originalContent;
     ed.saveError = "";
     ed.mode = "view";
 }
 
-async function closeMemoryEditor() {
+async function reloadDocument() {
     const ed = editingMem.value;
-    if (!ed || !await confirmDiscardMemoryChanges() || editingMem.value !== ed) return;
-    memoryDialog.value?.close();
-    editingMem.value = null;
+    if (!ed?.id || !await confirmDiscardChanges() || editingMem.value !== ed) return;
+    await loadMemoryDocument();
 }
 
-function onMemoryDialogClose() {
-    if (!memoryDialog.value?.open) editingMem.value = null;
+function closeSceneDocument() {
+    if (customSection.value === "automatic" && !customBusy.value) editingMem.value = null;
 }
 
 async function saveMemoryEditor() {
     const ed = editingMem.value;
-    if (!ed || ed.mode !== "edit" || ed.loading || ed.saving || ed.content === ed.originalContent) return;
+    if (!ed?.id || ed.mode !== "edit" || ed.loading || ed.saving || ed.error || ed.content === ed.originalContent || !ed.revision) return;
     ed.saveError = "";
     ed.saving = true;
     try {
-        await ctx.api.ext("/memory/doc", {
-            method: "PUT",
-            body: { target: ed.target, ...(ed.target === "scene" ? { filename: ed.filename } : {}), content: ed.content },
+        const updated = await ctx.api.ext<DocumentPayload>(`/documents/${ed.id}`, {
+            method: "PUT", body: { content: ed.content, revision: ed.revision }, silent: true,
         });
         if (memoryEditorDisposed || editingMem.value !== ed) return;
-        ed.originalContent = ed.content;
-        await store.refreshMemory(ctx);
-        if (!memoryEditorDisposed && editingMem.value === ed) {
-            ed.mode = "view";
-            ctx.ui.toast.success(tr("记忆已保存", "Memory saved"));
-        }
+        if (updated?.id !== ed.id || typeof updated.content !== "string" || !updated.revision) throw new Error(tr("文档响应无效", "Invalid document response"));
+        ed.content = updated.content;
+        ed.originalContent = updated.content;
+        ed.revision = updated.revision;
+        ed.mode = "view";
+        await store.refreshState(ctx, { silent: true });
+        if (!memoryEditorDisposed && editingMem.value === ed) ctx.ui.toast.success(tr("文档已保存", "Document saved"));
     } catch (err) {
         if (!memoryEditorDisposed && editingMem.value === ed) ed.saveError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -542,28 +496,7 @@ async function saveMemoryEditor() {
     }
 }
 
-async function deleteSceneMemory(filename: string) {
-    if (deletingScene.value) return;
-    deletingScene.value = filename;
-    try {
-        if (!await ctx.ui.confirm({
-            title: tr("删除场景记忆？", "Delete scene memory?"),
-            message: filename,
-            confirmText: tr("删除", "Delete"),
-            danger: true,
-        })) return;
-        await ctx.api.ext(`/memory/scene/${encodeURIComponent(filename)}`, { method: "DELETE" });
-        await store.refreshMemory(ctx);
-        ctx.ui.toast.success(tr("已删除场景记忆", "Scene memory deleted"));
-    } catch (err) {
-        ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-        deletingScene.value = "";
-    }
-}
-
-// ─── 自定义操作 ───────────────────────────────────────────────────────────
-
+// Independent file ledger and avatar.
 async function removePublishedFile(path: string) {
     if (removingFile.value) return;
     removingFile.value = true;
@@ -589,9 +522,9 @@ async function onCustomAvatarSelected(ev: Event) {
     uploadingAvatar.value = true;
     try {
         const dataUrl = await compressAvatarFile(file);
-        customForm.customAvatar = dataUrl;
-        customForm.avatarId = "custom";
-        showAvatarChoices.value = false;
+        if (memoryEditorDisposed || customSection.value !== "avatar") return;
+        avatarDraft.customAvatar = dataUrl;
+        avatarDraft.avatarId = "custom";
     } catch (err) {
         ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -599,31 +532,22 @@ async function onCustomAvatarSelected(ev: Event) {
     }
 }
 
-async function saveCustomProfile() {
-    if (savingProfile.value || uploadingAvatar.value || !profileDirty.value) return;
-    savingProfile.value = true;
+async function saveAvatar() {
+    if (savingAvatar.value || uploadingAvatar.value || !avatarDirty.value || customSection.value !== "avatar") return;
+    savingAvatar.value = true;
     try {
         const result = await ctx.api.ext<{ state?: unknown }>("/profile", {
             method: "PATCH",
-            body: {
-                name: customForm.name.trim() || "Dot",
-                avatarId: customForm.avatarId,
-                customAvatar: customForm.customAvatar,
-                instructions: customForm.instructions,
-            },
+            body: { avatarId: avatarDraft.avatarId, customAvatar: avatarDraft.customAvatar },
         });
-        if (result?.state) {
-            store.applyIncomingState(result.state);
-            syncCustomFormFromConfig(true);
-        } else if (await store.refreshState(ctx, { silent: true })) {
-            syncCustomFormFromConfig(true);
-        }
-        ctx.ui.toast.success(tr("陪伴精灵设置已更新", "Familiar profile saved"));
+        if (memoryEditorDisposed || customSection.value !== "avatar") return;
+        if (result?.state) store.applyIncomingState(result.state);
+        else await store.refreshState(ctx, { silent: true });
+        if (!memoryEditorDisposed && customSection.value === "avatar") finishCustomDialog();
+        ctx.ui.toast.success(tr("形象已保存", "Avatar saved"));
     } catch (err) {
-        ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-        savingProfile.value = false;
-    }
+        if (!memoryEditorDisposed) ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
+    } finally { savingAvatar.value = false; }
 }
 
 async function clearConversationRecords() {
@@ -667,7 +591,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
     filePanelDisposed = true;
     memoryEditorDisposed = true;
-    if (memoryDialog.value?.open) memoryDialog.value.close();
+    if (customDialog.value?.open) customDialog.value.close();
+    customSection.value = null;
     editingMem.value = null;
     unsub?.();
     unsub = null;
@@ -1039,63 +964,24 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- 自定义：设置式整行导航；编辑、保存、危险操作均有独立反馈 -->
-        <div v-else class="flex-1 min-h-0 overflow-y-auto px-4 py-4 flex flex-col gap-6">
-            <fieldset class="min-w-0 flex flex-col gap-4" :disabled="savingProfile">
-                <h3 class="text-base font-semibold">{{ tr("形象与行为", "Profile & behavior") }}</h3>
-                <button type="button" class="w-full min-h-11 flex items-center gap-3 text-left cursor-pointer rounded-lg hover:bg-base-200/50"
-                    :aria-expanded="showAvatarChoices" @click="showAvatarChoices = !showAvatarChoices">
-                    <FamiliarAvatar :avatar-id="customForm.avatarId" :custom-avatar="customForm.customAvatar" size="md" />
+        <div v-else class="flex-1 min-h-0 overflow-y-auto px-4 py-4">
+            <div class="divide-y divide-base-300/60">
+                <button type="button" class="select-none w-full min-h-14 py-3 flex items-center gap-3 text-left cursor-pointer"
+                    :disabled="!config" @click="openCustomDialog('avatar')">
+                    <FamiliarAvatar :avatar-id="config?.avatarId ?? 'owl'" :custom-avatar="config?.customAvatar" size="sm" />
+                    <span class="min-w-0 flex-1 text-sm font-medium">{{ tr("角色形象", "Avatar") }}</span>
+                    <ChevronRightIcon class="w-4 h-4 shrink-0 text-base-content/50" />
+                </button>
+                <button v-for="entry in documentEntries" :key="entry.id" type="button" class="select-none w-full min-h-11 py-3 flex items-center gap-3 text-left cursor-pointer"
+                    :disabled="!config" @click="openCustomDialog('document', entry.id)">
+                    <DocumentTextIcon class="w-5 h-5 shrink-0 text-base-content/55" />
                     <span class="min-w-0 flex-1">
-                        <span class="block text-sm font-medium">{{ tr("角色形象", "Avatar") }}</span>
-                        <span class="block text-xs text-base-content/55">{{ tr("选择或上传", "Choose or upload") }}</span>
+                        <span class="block text-sm font-medium">{{ entry.filename }}</span>
+                        <span class="block text-xs text-base-content/60">{{ entry.description }}</span>
                     </span>
-                    <ChevronRightIcon class="w-4 h-4 text-base-content/50 shrink-0" :class="showAvatarChoices && 'rotate-90'" />
+                    <ChevronRightIcon class="w-4 h-4 shrink-0 text-base-content/50" />
                 </button>
-                <div v-if="showAvatarChoices" class="flex flex-col gap-2">
-                    <div class="grid grid-cols-4 gap-2">
-                        <button v-for="preset in FAMILIAR_AVATAR_PRESETS" :key="preset.id" type="button"
-                            class="min-w-0 min-h-14 flex flex-col items-center justify-center gap-1 rounded-xl cursor-pointer"
-                            :class="customForm.avatarId === preset.id ? 'ring-1 ring-primary bg-primary/10' : 'bg-base-200/50 hover:bg-base-200'"
-                            :aria-pressed="customForm.avatarId === preset.id"
-                            @click="customForm.avatarId = preset.id; showAvatarChoices = false">
-                            <FamiliarAvatar :avatar-id="preset.id" size="sm" :rounded="false" />
-                            <span class="text-xs truncate max-w-full">{{ pickLocaleText(ctx.locale, preset.label) }}</span>
-                        </button>
-                    </div>
-                    <input ref="avatarFileInputRef" type="file" accept="image/*" class="hidden" @change="onCustomAvatarSelected" />
-                    <button type="button" class="btn btn-ghost btn-sm gap-2 self-start" :disabled="uploadingAvatar" @click="avatarFileInputRef?.click()">
-                        <span v-if="uploadingAvatar" class="loading loading-spinner loading-xs" />
-                        <PhotoIcon v-else class="w-4 h-4" />{{ uploadingAvatar ? tr("处理中…", "Processing…") : tr("上传图片", "Upload image") }}
-                    </button>
-                    <div v-if="customForm.customAvatar" class="flex items-center gap-2">
-                        <button type="button" class="min-h-11 flex-1 flex items-center gap-2 text-left cursor-pointer"
-                            @click="customForm.avatarId = 'custom'; showAvatarChoices = false">
-                            <FamiliarAvatar avatar-id="custom" :custom-avatar="customForm.customAvatar" size="sm" />
-                            <span class="text-sm">{{ tr("已上传的形象", "Uploaded avatar") }}</span>
-                        </button>
-                        <button type="button" class="btn btn-ghost btn-sm text-error"
-                            @click="customForm.customAvatar = ''; if (customForm.avatarId === 'custom') customForm.avatarId = 'owl'">{{ tr("移除", "Remove") }}</button>
-                    </div>
-                </div>
-                <label class="flex flex-col gap-2">
-                    <span class="text-sm font-medium">{{ tr("名称", "Name") }}</span>
-                    <input v-model="customForm.name" type="text" maxlength="32" class="input input-bordered min-h-11 text-sm w-full" />
-                </label>
-                <label class="flex flex-col gap-2">
-                    <span class="text-sm font-medium">{{ tr("行为说明", "Instructions") }}</span>
-                    <textarea v-model="customForm.instructions" rows="4" class="textarea textarea-bordered text-sm leading-relaxed w-full"
-                        :placeholder="tr('只在陪伴精灵会话生效', 'Applies only to Familiar chats')" />
-                </label>
-                <button type="button" class="btn btn-sm btn-primary self-end"
-                    :disabled="savingProfile || uploadingAvatar || !profileDirty" @click="saveCustomProfile">
-                    <span v-if="savingProfile" class="loading loading-spinner loading-xs" />
-                    {{ savingProfile ? tr("保存中…", "Saving…") : profileDirty ? tr("保存修改", "Save changes") : tr("已保存", "Saved") }}
-                </button>
-            </fieldset>
-
-            <section class="flex flex-col gap-3 pt-5 border-t border-base-300/60">
-                <h3 class="text-base font-semibold">{{ tr("独立长期记忆", "Independent memory") }}</h3>
-                <label class="min-h-11 flex items-center gap-3 cursor-pointer">
+                <label class="select-none min-h-11 py-3 flex items-center gap-3 cursor-pointer">
                     <span class="min-w-0 flex-1">
                         <span class="block text-sm font-medium">{{ tr("自动记忆", "Auto-memory") }}</span>
                         <span class="block text-xs text-base-content/60">{{ tr("自动整理对话；开关即时生效。", "Automatically organize chats. Changes save immediately.") }}</span>
@@ -1104,157 +990,153 @@ onBeforeUnmount(() => {
                     <input type="checkbox" class="toggle toggle-primary shrink-0" :checked="memorySyncEnabled"
                         :disabled="pendingMemorySync !== null || !config" @change="changeMemorySync" />
                 </label>
-
-                <div class="flex flex-col gap-3">
-                    <form class="flex gap-2" @submit.prevent="runMemorySearch">
-                        <input v-model="memSearchQuery" type="search" :disabled="searchingMem" class="input input-bordered min-h-11 text-sm flex-1 min-w-0"
-                            :placeholder="tr('搜索记忆', 'Search memory')" :aria-label="tr('搜索记忆', 'Search memory')" />
-                        <button class="btn btn-sm btn-ghost border border-base-300 shrink-0" :disabled="searchingMem || !memSearchQuery.trim()"
-                            :aria-label="tr('搜索', 'Search')">
-                            <span v-if="searchingMem" class="loading loading-spinner loading-xs" />
-                            <MagnifyingGlassIcon v-else class="w-5 h-5" />
-                        </button>
-                    </form>
-                    <div v-if="memSearchHits !== null" class="divide-y divide-base-300/60 border-y border-base-300/60">
-                        <div class="min-h-11 flex items-center justify-between gap-2">
-                            <span class="text-sm font-medium">{{ tr(`搜索结果 (${memSearchHits.length})`, `Results (${memSearchHits.length})`) }}</span>
-                            <button type="button" class="btn btn-ghost btn-sm text-base-content/65" @click="clearMemorySearch">{{ tr("清除", "Clear") }}</button>
-                        </div>
-                        <p v-if="!memSearchHits.length" class="py-4 text-sm text-base-content/55">{{ tr("没有找到匹配的记忆", "No matching memories") }}</p>
-                        <div v-for="(hit, idx) in memSearchHits" :key="idx" class="w-full">
-                            <button v-if="hit.source !== 'episode'" type="button" class="w-full min-h-11 py-3 flex items-center gap-2 text-left cursor-pointer"
-                                @click="openMemorySearchHit(hit)">
-                                <span class="min-w-0 flex-1">
-                                    <span class="block font-medium text-sm break-words">{{ hit.label }}</span>
-                                    <span class="block text-xs text-base-content/60 whitespace-pre-wrap break-words">{{ hit.snippet }}</span>
-                                </span>
-                                <ChevronRightIcon class="w-4 h-4 text-base-content/45 shrink-0" />
-                            </button>
-                            <div v-else class="py-3 text-sm">
-                                <div class="text-xs text-base-content/60">{{ hit.label }}</div>
-                                <div class="whitespace-pre-wrap break-words">{{ hit.snippet }}</div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="divide-y divide-base-300/60 border-y border-base-300/60">
-                        <button type="button" class="w-full min-h-11 py-2 flex items-center gap-2 text-left cursor-pointer" :aria-expanded="showQuickMemory" @click="showQuickMemory = !showQuickMemory">
-                            <span class="flex-1 text-sm font-medium">{{ tr("记住一件事", "Quick note") }}</span>
-                            <PlusIcon v-if="!showQuickMemory" class="w-5 h-5 text-base-content/50" />
-                            <ChevronDownIcon v-else class="w-4 h-4 text-base-content/50" />
-                        </button>
-                        <form v-if="showQuickMemory" class="py-3 flex flex-col gap-3" @submit.prevent="addQuickMemory">
-                            <label class="flex flex-col gap-1.5">
-                                <span class="text-sm">{{ tr("主题", "Topic") }}</span>
-                                <input v-model="quickMemTopic" :disabled="savingQuickMem" class="input input-bordered min-h-11 text-sm w-full" />
-                            </label>
-                            <textarea v-model="quickMemContent" :disabled="savingQuickMem" rows="3" class="textarea textarea-bordered text-sm w-full"
-                                :placeholder="tr('需要长期记住的内容', 'What should Familiar remember?')" :aria-label="tr('记忆内容', 'Memory content')" />
-                            <button class="btn btn-sm btn-primary self-end" :disabled="!quickMemContent.trim() || savingQuickMem">
-                                <span v-if="savingQuickMem" class="loading loading-spinner loading-xs" />
-                                {{ savingQuickMem ? tr("保存中…", "Saving…") : tr("写入记忆", "Remember") }}
-                            </button>
-                        </form>
-
-                        <FamiliarMemoryRecords ref="recordPanel" :records="memoryOverview?.records ?? []" />
-
-                        <button type="button" class="w-full min-h-11 py-2 flex items-center gap-2 text-left cursor-pointer" @click="openMemoryEditor('persona', 'persona.md')">
-                            <span class="flex-1 min-w-0 text-sm font-medium">{{ tr("用户画像", "User persona") }}</span>
-                            <span class="text-xs text-base-content/55 shrink-0">{{ memoryOverview?.hasPersona ? tr("已有", "Available") : tr("未填写", "Empty") }}</span>
-                            <ChevronRightIcon class="w-4 h-4 text-base-content/50 shrink-0" />
-                        </button>
-
-                        <details class="group">
-                            <summary class="list-none w-full min-h-11 py-2 flex items-center gap-2 text-sm cursor-pointer select-none">
-                                <span class="flex-1 font-medium">{{ tr("场景记忆", "Scene memories") }}</span>
-                                <span class="text-xs text-base-content/55">{{ memoryOverview?.sceneCount ?? 0 }}</span>
-                                <ChevronRightIcon class="w-4 h-4 text-base-content/50 group-open:rotate-90" />
-                            </summary>
-                            <div class="divide-y divide-base-300/60 pb-2">
-                                <p v-if="!memoryOverview?.scenes?.length" class="text-sm text-base-content/55 py-3">{{ tr("暂无场景记忆", "No scene memories") }}</p>
-                                <div v-for="sc in memoryOverview?.scenes ?? []" :key="sc.filename" class="flex gap-2 items-center">
-                                    <button type="button" class="flex-1 min-w-0 min-h-11 py-3 text-left cursor-pointer" @click="openMemoryEditor('scene', sc.filename)">
-                                        <span class="block text-sm font-medium truncate">{{ sc.title }}</span>
-                                        <span class="block text-xs text-base-content/60 line-clamp-2">{{ sc.excerpt }}</span>
-                                    </button>
-                                    <button type="button" class="btn btn-ghost btn-sm btn-square shrink-0 text-base-content/50 hover:text-error"
-                                        :disabled="!!deletingScene" :aria-label="tr('删除场景记忆', 'Delete scene memory')" @click="deleteSceneMemory(sc.filename)">
-                                        <span v-if="deletingScene === sc.filename" class="loading loading-spinner loading-xs" />
-                                        <TrashIcon v-else class="w-4 h-4" />
-                                    </button>
-                                </div>
-                            </div>
-                        </details>
-
-                        <details class="group">
-                            <summary class="list-none w-full min-h-11 py-2 flex items-center gap-2 text-sm cursor-pointer select-none">
-                                <span class="flex-1 font-medium">{{ tr("原始对话记录", "Captured turns") }}</span>
-                                <span class="text-xs text-base-content/55">{{ memoryOverview?.episodeCount ?? 0 }}</span>
-                                <ChevronRightIcon class="w-4 h-4 text-base-content/50 group-open:rotate-90" />
-                            </summary>
-                            <div class="divide-y divide-base-300/60 pb-2">
-                                <p v-if="!memoryOverview?.recentEpisodes?.length" class="text-sm text-base-content/55 py-3">{{ tr("暂无记录", "No captured turns") }}</p>
-                                <div v-for="ep in (memoryOverview?.recentEpisodes ?? []).slice(0, 5)" :key="ep.id" class="py-3 flex flex-col gap-1">
-                                    <div class="flex items-center justify-between gap-2 text-xs text-base-content/50">
-                                        <span class="min-w-0 truncate">{{ ep.agentId }}</span><span class="shrink-0">{{ formatTime(ep.ts) }}</span>
-                                    </div>
-                                    <div class="text-sm line-clamp-2">{{ ep.user }}</div>
-                                    <div class="text-xs text-base-content/60 line-clamp-2">{{ ep.assistant }}</div>
-                                </div>
-                            </div>
-                        </details>
-                    </div>
-                    <p class="text-xs leading-relaxed text-base-content/55">{{ tr("记忆独立保存，清空聊天和更换智能体都不会丢失。", "Memory persists across chat resets and agent changes.") }}</p>
-                </div>
-            </section>
-
+                <button type="button" class="select-none w-full min-h-11 py-3 flex items-center gap-2 text-left cursor-pointer"
+                    :disabled="!config" @click="openCustomDialog('automatic')">
+                    <span class="min-w-0 flex-1">
+                        <span class="block text-sm font-medium">{{ tr("自动记忆", "Automatic memories") }}</span>
+                        <span class="block text-xs text-base-content/60">{{ tr("结构化、原始对话和场景记忆（只读）", "Organized, captured and scene memories (read-only)") }}</span>
+                    </span>
+                    <ChevronRightIcon class="w-4 h-4 shrink-0 text-base-content/50" />
+                </button>
+            </div>
+            <p class="py-3 text-xs leading-relaxed text-base-content/55">{{ tr("记忆独立保存，清空聊天和更换智能体都不会丢失。", "Memory persists across chat resets and agent changes.") }}</p>
             <button type="button" class="w-full min-h-11 flex items-center gap-2 border-t border-base-300/60 pt-3 text-left text-sm text-error cursor-pointer"
-                :disabled="clearingHistory || savingProfile || !!editingMem" @click="clearConversationRecords">
+                :disabled="clearingHistory || savingAvatar || !!editingMem" @click="clearConversationRecords">
                 <span class="flex-1">{{ clearingHistory ? tr("清空中…", "Clearing…") : tr("清空聊天记录", "Clear chat history") }}</span>
                 <ChevronRightIcon class="w-4 h-4 shrink-0" />
             </button>
         </div>
 
-        <dialog ref="memoryDialog" class="modal" :aria-label="editingMem?.target === 'scene' ? tr('场景记忆', 'Scene memory') : tr('用户画像', 'User persona')"
-            @cancel.prevent="closeMemoryEditor" @click.self="closeMemoryEditor" @close="onMemoryDialogClose">
-            <div v-if="editingMem" class="modal-box w-[calc(100vw-1rem)] max-w-3xl h-[calc(100dvh-1rem)] max-h-[calc(100dvh-1rem)] sm:h-[min(680px,85dvh)] sm:max-h-[85dvh] flex flex-col p-0 overflow-hidden bg-base-100 text-base-content">
-                <header class="shrink-0 flex items-center justify-between gap-3 px-4 py-3 border-b border-base-300/70">
-                    <div class="min-w-0">
-                        <h3 class="text-base font-semibold truncate">{{ editingMem.target === "persona" ? tr("用户画像", "User persona") : tr("场景记忆", "Scene memory") }}</h3>
-                        <p class="text-xs text-base-content/55 truncate" :title="editingMem.filename">{{ editingMem.filename }}</p>
+        <dialog ref="customDialog" class="modal" :aria-label="customTitle"
+            @cancel.prevent="closeCustomDialog" @click.self="closeCustomDialog">
+            <div v-if="customSection" class="modal-box w-[calc(100vw-1rem)] max-w-lg max-h-[calc(100dvh-1rem)] flex flex-col p-0 overflow-hidden bg-base-100 text-base-content"
+                :class="{ 'sm:max-w-2xl': customSection !== 'avatar', 'h-[min(680px,85dvh)]': !!editingMem }">
+                <header class="shrink-0 flex items-start gap-2 px-4 py-3 border-b border-base-300/70">
+                    <button v-if="customSection === 'automatic' && editingMem" type="button" class="btn btn-ghost btn-sm btn-circle shrink-0"
+                        :disabled="customBusy" :aria-label="tr('返回', 'Back')" @click="closeSceneDocument"><ArrowLeftIcon class="w-5 h-5" /></button>
+                    <div class="min-w-0 flex-1">
+                        <h3 class="text-base font-semibold break-all">{{ editingMem?.filename ?? customTitle }}</h3>
+                        <p v-if="editingMem" class="text-xs text-base-content/60 mt-1">{{ editingMem.description }}</p>
+                        <p v-if="editingMem?.id" class="text-xs text-base-content/55 mt-1">
+                            {{ tr("前 8,000 字符会自动进入对话上下文，其余内容可按需读取。请勿填写密码或密钥。",
+                                "The first 8,000 characters enter chat context automatically; the rest can be read on demand. Do not include passwords or API keys.") }}
+                        </p>
                     </div>
-                    <button type="button" class="btn btn-ghost btn-sm btn-circle shrink-0" :aria-label="tr('关闭', 'Close')" :disabled="editingMem.saving || confirmingEditorClose" @click="closeMemoryEditor">
-                        <XMarkIcon class="w-5 h-5" />
-                    </button>
+                    <button type="button" class="btn btn-ghost btn-sm btn-circle shrink-0" :aria-label="tr('关闭', 'Close')"
+                        :disabled="customBusy" @click="closeCustomDialog"><XMarkIcon class="w-5 h-5" /></button>
                 </header>
-                <div class="flex-1 min-h-0 min-w-0 flex flex-col px-4 py-3 overflow-y-auto">
-                    <div v-if="editingMem.loading" class="flex flex-1 items-center justify-center gap-2 text-sm text-base-content/60" role="status">
-                        <span class="loading loading-spinner loading-sm" />{{ tr("正在读取记忆…", "Loading memory…") }}
-                    </div>
-                    <div v-else-if="editingMem.error" class="flex flex-col gap-3 py-6 text-sm">
-                        <p class="text-error break-words">{{ editingMem.error }}</p>
-                        <button type="button" class="btn btn-outline btn-sm self-start" @click="loadMemoryDocument">{{ tr("重试", "Retry") }}</button>
-                    </div>
-                    <textarea v-else-if="editingMem.mode === 'edit'" ref="memoryTextarea" v-model="editingMem.content" :disabled="editingMem.saving"
-                        :aria-label="tr('Markdown 记忆文本', 'Markdown memory text')"
-                        class="textarea textarea-bordered text-sm font-mono leading-relaxed resize-none w-full flex-1 min-h-0" />
-                    <div v-else-if="editingMem.content.trim()" class="min-w-0 text-sm leading-relaxed break-words">
-                        <MarkdownRenderer :content="editingMem.content" />
-                    </div>
-                    <p v-else class="text-sm text-base-content/55 py-6">{{ tr("尚无记忆内容。点击编辑即可填写。", "No memory yet. Choose Edit to add content.") }}</p>
-                </div>
-                <p v-if="editingMem.mode === 'edit' && editingMem.saveError" role="alert" class="shrink-0 max-h-24 overflow-y-auto px-4 pb-2 text-sm text-error whitespace-pre-wrap break-words">
-                    {{ editingMem.saveError }}
-                </p>
-                <footer class="shrink-0 flex items-center justify-end gap-2 px-4 py-3 border-t border-base-300/70">
-                    <template v-if="editingMem.mode === 'edit'">
-                        <button type="button" class="btn btn-ghost btn-sm" :disabled="editingMem.saving || confirmingEditorClose" @click="cancelMemoryEditing">{{ tr("取消", "Cancel") }}</button>
-                        <button type="button" class="btn btn-primary btn-sm" :disabled="editingMem.saving || editingMem.content === editingMem.originalContent" @click="saveMemoryEditor">
-                            <span v-if="editingMem.saving" class="loading loading-spinner loading-xs" />{{ editingMem.saving ? tr("保存中…", "Saving…") : tr("保存", "Save") }}
+
+                <template v-if="customSection === 'avatar'">
+                    <div class="min-h-0 overflow-y-auto px-4 py-4 flex flex-col gap-3">
+                        <div class="flex justify-center"><FamiliarAvatar :avatar-id="avatarDraft.avatarId" :custom-avatar="avatarDraft.customAvatar" size="xl" /></div>
+                        <fieldset class="grid grid-cols-4 gap-2" :disabled="customBusy">
+                            <button v-for="preset in FAMILIAR_AVATAR_PRESETS" :key="preset.id" type="button"
+                                class="select-none min-w-0 min-h-14 flex flex-col items-center justify-center gap-1 rounded-lg cursor-pointer"
+                                :class="avatarDraft.avatarId === preset.id ? 'ring-1 ring-primary bg-primary/10' : 'bg-base-200/50 hover:bg-base-200'"
+                                :aria-pressed="avatarDraft.avatarId === preset.id" @click="avatarDraft.avatarId = preset.id">
+                                <FamiliarAvatar :avatar-id="preset.id" size="sm" :rounded="false" />
+                                <span class="text-xs truncate max-w-full">{{ pickLocaleText(ctx.locale, preset.label) }}</span>
+                            </button>
+                        </fieldset>
+                        <input ref="avatarFileInputRef" type="file" accept="image/*" class="hidden" @change="onCustomAvatarSelected" />
+                        <button type="button" class="btn btn-ghost btn-sm gap-2 self-start select-none" :disabled="customBusy" @click="avatarFileInputRef?.click()">
+                            <span v-if="uploadingAvatar" class="loading loading-spinner loading-xs" />
+                            <PhotoIcon v-else class="w-4 h-4" />{{ uploadingAvatar ? tr("处理中…", "Processing…") : tr("上传图片", "Upload image") }}
                         </button>
-                    </template>
-                    <button v-else type="button" class="btn btn-primary btn-sm" :disabled="editingMem.loading || editingMem.saving || !!editingMem.error" @click="editMemoryDocument">{{ tr("编辑", "Edit") }}</button>
-                </footer>
+                        <div v-if="avatarDraft.customAvatar" class="flex items-center gap-2">
+                            <button type="button" class="select-none min-h-11 flex-1 flex items-center gap-2 text-left cursor-pointer" :disabled="customBusy"
+                                @click="avatarDraft.avatarId = 'custom'">
+                                <FamiliarAvatar avatar-id="custom" :custom-avatar="avatarDraft.customAvatar" size="sm" />
+                                <span class="text-sm">{{ tr("已上传的形象", "Uploaded avatar") }}</span>
+                            </button>
+                            <button type="button" class="btn btn-ghost btn-sm text-error select-none" :disabled="customBusy"
+                                @click="avatarDraft.customAvatar = ''; if (avatarDraft.avatarId === 'custom') avatarDraft.avatarId = 'owl'">{{ tr("移除", "Remove") }}</button>
+                        </div>
+                    </div>
+                    <footer class="shrink-0 flex justify-end gap-2 px-4 py-3 border-t border-base-300/70 select-none">
+                        <button class="btn btn-ghost btn-sm" type="button" :disabled="customBusy" @click="closeCustomDialog">{{ tr("取消", "Cancel") }}</button>
+                        <button class="btn btn-primary btn-sm" type="button" :disabled="customBusy || !avatarDirty" @click="saveAvatar">
+                            <span v-if="savingAvatar" class="loading loading-spinner loading-xs" />{{ savingAvatar ? tr("保存中…", "Saving…") : tr("保存", "Save") }}
+                        </button>
+                    </footer>
+                </template>
+
+                <div v-if="customSection === 'automatic'" v-show="!editingMem"
+                    class="flex-1 min-h-0 overflow-y-auto px-4 py-2 divide-y divide-base-300/60">
+                    <FamiliarMemoryRecords :records="memoryOverview?.records ?? []" />
+                    <details class="group">
+                        <summary class="list-none w-full min-h-11 py-2 flex items-center gap-2 text-sm cursor-pointer select-none">
+                            <span class="flex-1 font-medium">{{ tr("原始对话记录", "Captured turns") }}</span>
+                            <span class="text-xs text-base-content/55">{{ memoryOverview?.episodeCount ?? 0 }}</span>
+                            <ChevronRightIcon class="w-4 h-4 text-base-content/50 group-open:rotate-90" />
+                        </summary>
+                        <div class="divide-y divide-base-300/60 pb-2">
+                            <p v-if="!memoryOverview?.recentEpisodes?.length" class="text-sm text-base-content/55 py-3">{{ tr("暂无记录", "No captured turns") }}</p>
+                            <p v-else-if="memoryOverview.episodeCount > memoryOverview.recentEpisodes.length" class="text-xs text-base-content/55 py-2">
+                                {{ tr("最近保存的对话", "Most recent captured turns") }}
+                            </p>
+                            <details v-for="ep in memoryOverview?.recentEpisodes ?? []" :key="ep.id" class="py-2">
+                                <summary class="cursor-pointer select-none text-sm min-h-11 flex flex-col justify-center gap-1">
+                                    <span class="flex justify-between gap-2 text-xs text-base-content/50"><span class="truncate">{{ ep.agentId }}</span><span class="shrink-0">{{ formatTime(ep.ts) }}</span></span>
+                                    <span class="line-clamp-2 break-words">{{ ep.user }}</span>
+                                </summary>
+                                <div class="py-2 space-y-3 text-sm break-words">
+                                    <div><p class="text-xs text-base-content/55">{{ tr("用户", "User") }}</p><p class="whitespace-pre-wrap">{{ ep.user }}</p></div>
+                                    <div><p class="text-xs text-base-content/55">{{ tr("陪伴精灵", "Familiar") }}</p><p class="whitespace-pre-wrap">{{ ep.assistant }}</p></div>
+                                </div>
+                            </details>
+                        </div>
+                    </details>
+                    <details class="group">
+                        <summary class="list-none w-full min-h-11 py-2 flex items-center gap-2 text-sm cursor-pointer select-none">
+                            <span class="flex-1 font-medium">{{ tr("场景记忆", "Scene memories") }}</span>
+                            <span class="text-xs text-base-content/55">{{ memoryOverview?.sceneCount ?? 0 }}</span>
+                            <ChevronRightIcon class="w-4 h-4 text-base-content/50 group-open:rotate-90" />
+                        </summary>
+                        <div class="divide-y divide-base-300/60 pb-2">
+                            <p v-if="!memoryOverview?.scenes?.length" class="text-sm text-base-content/55 py-3">{{ tr("暂无场景记忆", "No scene memories") }}</p>
+                            <button v-for="sc in memoryOverview?.scenes ?? []" :key="sc.filename" type="button"
+                                class="select-none w-full min-h-11 py-3 flex items-center gap-2 text-left cursor-pointer" @click="openSceneDocument(sc.filename)">
+                                <span class="min-w-0 flex-1">
+                                    <span class="block text-sm font-medium truncate">{{ sc.title }}</span>
+                                    <span class="block text-xs text-base-content/60 line-clamp-2 break-words">{{ sc.excerpt }}</span>
+                                </span>
+                                <ChevronRightIcon class="w-4 h-4 text-base-content/50 shrink-0" />
+                            </button>
+                        </div>
+                    </details>
+                </div>
+
+                <template v-if="editingMem">
+                    <div class="flex-1 min-h-0 min-w-0 flex flex-col px-4 py-3 overflow-y-auto">
+                        <div v-if="editingMem.loading" class="flex flex-1 items-center justify-center gap-2 text-sm text-base-content/60" role="status">
+                            <span class="loading loading-spinner loading-sm" />{{ tr("正在读取文档…", "Loading document…") }}
+                        </div>
+                        <div v-else-if="editingMem.error" class="flex flex-col gap-3 py-6 text-sm">
+                            <p class="text-error break-words" role="alert">{{ editingMem.error }}</p>
+                            <button type="button" class="btn btn-outline btn-sm self-start" @click="loadMemoryDocument">{{ tr("重试", "Retry") }}</button>
+                        </div>
+                        <textarea v-else-if="editingMem.mode === 'edit'" ref="memoryTextarea" v-model="editingMem.content" :disabled="editingMem.saving"
+                            maxlength="100000" :aria-label="tr('Markdown 文档', 'Markdown document')"
+                            class="textarea textarea-bordered text-sm font-mono leading-relaxed resize-none w-full flex-1 min-h-0" />
+                        <div v-else-if="editingMem.content.trim()" class="min-w-0 text-sm leading-relaxed break-words">
+                            <MarkdownRenderer :content="editingMem.content" />
+                        </div>
+                        <p v-else class="text-sm text-base-content/55 py-6">{{ editingMem.id ? tr("尚无内容，点击编辑填写。", "No content yet. Choose Edit to add content.") : tr("尚无内容", "No content yet") }}</p>
+                    </div>
+                    <p v-if="editingMem.mode === 'edit' && editingMem.saveError" role="alert"
+                        class="shrink-0 max-h-24 overflow-y-auto px-4 pb-2 text-sm text-error whitespace-pre-wrap break-words">{{ editingMem.saveError }}</p>
+                    <footer v-if="editingMem.id" class="shrink-0 flex items-center justify-end gap-2 px-4 py-3 border-t border-base-300/70 select-none">
+                        <template v-if="editingMem.mode === 'edit'">
+                            <button v-if="editingMem.saveError" type="button" class="btn btn-ghost btn-sm mr-auto" :disabled="customBusy" @click="reloadDocument">{{ tr("重新读取", "Reload") }}</button>
+                            <button type="button" class="btn btn-ghost btn-sm" :disabled="customBusy" @click="cancelMemoryEditing">{{ tr("取消", "Cancel") }}</button>
+                            <button type="button" class="btn btn-primary btn-sm" :disabled="customBusy || editingMem.loading || !!editingMem.error || editingMem.content === editingMem.originalContent" @click="saveMemoryEditor">
+                                <span v-if="editingMem.saving" class="loading loading-spinner loading-xs" />{{ editingMem.saving ? tr("保存中…", "Saving…") : tr("保存", "Save") }}
+                            </button>
+                        </template>
+                        <button v-else type="button" class="btn btn-primary btn-sm" :disabled="editingMem.loading || editingMem.saving || !!editingMem.error" @click="editMemoryDocument">{{ tr("编辑", "Edit") }}</button>
+                    </footer>
+                </template>
             </div>
         </dialog>
     </div>

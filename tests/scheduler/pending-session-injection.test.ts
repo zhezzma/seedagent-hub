@@ -1,6 +1,7 @@
+import { scheduledInputFixture } from "./scheduled-input-fixture.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionContext, PromptReceipt } from "@seedagent/sdk";
-import { setSchedulerContext } from "@/extensions/scheduler/ctx.js";
+import { getSchedulerContext, setSchedulerContext } from "@/extensions/scheduler/ctx.js";
 
 vi.mock("@/extensions/scheduler/delivery-dispatcher.js", () => ({
     deliveryDispatcher: {
@@ -54,8 +55,13 @@ beforeEach(() => {
         sessions: {
             info: mockGetSessionInfo,
             ensure: mockEnsure,
-            reset: mockResetSession,
-            prompt: mockPrompt,
+            reset: vi.fn(async () => { throw Error("Unsafe ordinary reset invoked"); }),
+            resetScheduledInput: async (sid: string, identity: import("@seedagent/sdk").ScheduledInputIdentity, guard?: () => boolean) => {
+                if (guard && !guard()) throw Error("Authorization withdrawn");
+                await mockResetSession(sid);
+                return { ...identity, expectedHeadMarkerId: 22, expectedTailEntryId: 22 };
+            },
+            ...scheduledInputFixture(mockPrompt),
             messages: mockGetMessages,
             withDockedBranchDocs: async (_sid: string, fn: (h: unknown, bid: number) => Promise<unknown>) => fn({}, 1),
             branchEntries: async () => (await mockEnsure()).getBranchEntries(),
@@ -258,6 +264,57 @@ describe("TaskScheduler runJob existingSession 挂起拒绝", () => {
             expect.objectContaining({executionStatus: "FAIL", resultSnippet: "(empty)", error: "aborted"}));
         expect(taskLogger.log).toHaveBeenLastCalledWith(RUN_JOB_PARAMS.sourceId, expect.objectContaining({error: "aborted"}));
         expect(mockGetMessages).not.toHaveBeenCalled();
+    });
+
+
+    it.each([true, false])("pins transcript before interactive scan; a newer same-branch tail cannot be reset or submitted (reset=%s)", async newBranchEachRun => {
+        mockGetSessionInfo.mockResolvedValue({ id: "session-1", agentId: "coder" });
+        const session = createIdleSessionMock([]);
+        mockEnsure.mockResolvedValue(session);
+        const ctx = getSchedulerContext();
+        let tail = 5;
+        const order: string[] = [];
+        ctx.sessions.getScheduledInputIdentity = async (_sid, requestId) => {
+            order.push("identity");
+            return { requestId, expectedBranchId: 1 as ConversationId, expectedAgentCreatedAt: "fixture",
+                expectedSessionCreatedAt: 1, expectedHeadMarkerId: null, expectedTailEntryId: tail };
+        };
+        ctx.sessions.branchEntries = async () => {
+            order.push("inspect");
+            // The inspected response is older; a question finishes on the same
+            // branch after the snapshot, leaving the run idle and marker unchanged.
+            tail = 6;
+            return [];
+        };
+        const assertTail = (identity: import("@seedagent/sdk").ScheduledInputIdentity) => {
+            expect(identity.expectedTailEntryId).toBe(5);
+            if (identity.expectedTailEntryId !== tail) throw new Error("Scheduled input transcript changed");
+        };
+        const reset = vi.fn(async (_sid, identity: import("@seedagent/sdk").ScheduledInputIdentity) => {
+            assertTail(identity);
+            return identity;
+        });
+        const submit = vi.fn(async (_sid, input: import("@seedagent/sdk").ScheduledInput) => {
+            assertTail(input);
+            throw new Error("Unsafe admission");
+        });
+        ctx.sessions.resetScheduledInput = reset;
+        ctx.sessions.submitScheduledInput = submit;
+        const scheduler = new TaskScheduler();
+        await expect((scheduler as any).runJob({ ...RUN_JOB_PARAMS, newBranchEachRun })).rejects.toThrow("Scheduled input transcript changed");
+        expect(order).toEqual(["identity", "inspect"]);
+        expect(reset).toHaveBeenCalledTimes(newBranchEachRun ? 1 : 0);
+        expect(submit).toHaveBeenCalledTimes(newBranchEachRun ? 0 : 1);
+        expect(mockPrompt).not.toHaveBeenCalled();
+    });
+
+    it("does not reset or submit when the interactive transcript could not be inspected", async () => {
+        mockGetSessionInfo.mockResolvedValue({ id: "session-1", agentId: "coder" });
+        mockEnsure.mockResolvedValue(createIdleSessionMock([]));
+        getSchedulerContext().sessions.branchEntries = async () => undefined;
+        await expect((new TaskScheduler() as any).runJob({ ...RUN_JOB_PARAMS, newBranchEachRun: true })).rejects.toThrow("Scheduled input transcript unavailable");
+        expect(mockResetSession).not.toHaveBeenCalled();
+        expect(mockPrompt).not.toHaveBeenCalled();
     });
 
 });

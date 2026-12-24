@@ -10,6 +10,7 @@ import { basename, join } from "node:path";
 import type { ExtensionContext } from "@seedagent/sdk";
 import { writeFileAtomicSync } from "../../shared/atomic-write.js";
 import { getFamiliarContext } from "./ctx.js";
+import { DEFAULT_IDENTITY, identityName, initializeFamiliarDocuments, readFamiliarDocument, replaceIdentityName, writeFamiliarDocument } from "./document-store.js";
 import {
     AVATAR_PRESET_IDS,
     FAMILIAR_CUSTOM_AVATAR_MAX_CHARS,
@@ -38,14 +39,15 @@ interface StoredProfileFile {
     boundAgentId: string;
     sessionId: string;
     pendingRetirement?: FamiliarConfig["pendingRetirement"];
-    name: string;
+    documentsVersion?: 1;
+    name?: string;
     avatarId: FamiliarAvatarId;
     /** 若上传了自定义头像，实际图片文件存放在 extension-data/familiar/avatar.<ext> */
     customAvatarFile?: string;
     customAvatarMime?: string;
     /** 兼容非 base64 dataURL 的兜底字段 */
     customAvatar?: string;
-    instructions: string;
+    instructions?: string;
     memorySyncEnabled: boolean;
     updatedAt: number;
 }
@@ -227,9 +229,8 @@ function writeProfileToDisk(cfg: FamiliarConfig, ctx: ExtensionContext): void {
         boundAgentId: cfg.boundAgentId,
         sessionId: cfg.sessionId,
         ...(cfg.pendingRetirement ? { pendingRetirement: cfg.pendingRetirement } : {}),
-        name: cfg.name,
+        documentsVersion: 1,
         avatarId: cfg.avatarId,
-        instructions: cfg.instructions,
         memorySyncEnabled: cfg.memorySyncEnabled,
         updatedAt: cfg.updatedAt,
     };
@@ -280,6 +281,7 @@ export function migrateLegacyFamiliarConfigIfNeeded(ctx: ExtensionContext = getF
     }
     if (!hasLegacyConfigData(legacy)) return undefined;
     const normalized = normalizeFamiliarConfig(legacy);
+    initializeFamiliarDocuments(normalized, ctx);
     writeProfileToDisk(normalized, ctx);
     try {
         ctx.config.update(() => ({}));
@@ -293,20 +295,31 @@ export function readFamiliarConfig(ctx: ExtensionContext = getFamiliarContext())
     const p = familiarProfilePath(ctx);
     if (!existsSync(p)) {
         const migrated = migrateLegacyFamiliarConfigIfNeeded(ctx);
-        if (migrated) return migrated;
-        return { ...DEFAULT_FAMILIAR_CONFIG };
+        if (migrated) return readFamiliarConfig(ctx);
+        initializeFamiliarDocuments(DEFAULT_FAMILIAR_CONFIG, ctx);
+        return { ...DEFAULT_FAMILIAR_CONFIG, name: identityName(readFamiliarDocument("identity",ctx).content), instructions: readFamiliarDocument("soul",ctx).content };
     }
     const raw = JSON.parse(readFileSync(p, "utf-8")) as Partial<StoredProfileFile>;
     if (!raw || typeof raw !== "object" || Array.isArray(raw) ||
         typeof raw.boundAgentId !== "string" || typeof raw.sessionId !== "string" ||
-        typeof raw.name !== "string" || typeof raw.avatarId !== "string" ||
-        typeof raw.instructions !== "string" || typeof raw.memorySyncEnabled !== "boolean" ||
+        typeof raw.avatarId !== "string" ||
+        (raw.documentsVersion !== undefined && raw.documentsVersion !== 1) ||
+        (raw.documentsVersion !== 1 && (typeof raw.name !== "string" || typeof raw.instructions !== "string")) ||
+        typeof raw.memorySyncEnabled !== "boolean" ||
         !Number.isFinite(raw.updatedAt)) {
         throw new Error("Invalid familiar profile storage; existing data was not overwritten");
+    }
+    if (raw.documentsVersion !== 1) {
+        initializeFamiliarDocuments({ name: raw.name!, instructions: raw.instructions! }, ctx);
+        // The four durable documents are complete before removing legacy fields. Keep all other profile fields intact.
+        const { name: _name, instructions: _instructions, ...rest } = raw;
+        writeFileAtomicSync(p, JSON.stringify({ ...rest, documentsVersion: 1 }, null, 2) + "\n", { windowsRetry: {} });
     }
     const customAvatar = readCustomAvatarFromDisk(raw, ctx);
     return normalizeFamiliarConfig({
         ...raw,
+        name: identityName(readFamiliarDocument("identity",ctx).content),
+        instructions: readFamiliarDocument("soul",ctx).content,
         ...(customAvatar ? { customAvatar } : { customAvatar: undefined }),
     });
 }
@@ -316,6 +329,11 @@ export function writeFamiliarConfig(
     ctx: ExtensionContext = getFamiliarContext(),
 ): FamiliarConfig {
     const current = readFamiliarConfig(ctx);
+    if (patch.name !== undefined && patch.name !== current.name) replaceIdentityName(normalizeFamiliarName(patch.name),ctx);
+    if (patch.instructions !== undefined && patch.instructions !== current.instructions) {
+        const document = readFamiliarDocument("soul",ctx);
+        writeFamiliarDocument("soul",normalizeFamiliarInstructions(patch.instructions),document.revision,ctx);
+    }
     const merged: Record<string, unknown> = {
         ...current,
         ...patch,
@@ -327,4 +345,9 @@ export function writeFamiliarConfig(
     const next = normalizeFamiliarConfig(merged);
     writeProfileToDisk(next, ctx);
     return next;
+}
+
+export function canSetInitialFamiliarName(ctx: ExtensionContext = getFamiliarContext()): boolean {
+    const config = readFamiliarConfig(ctx);
+    return !existsSync(familiarProfilePath(ctx)) && !config.boundAgentId && readFamiliarDocument("identity",ctx).content === DEFAULT_IDENTITY;
 }

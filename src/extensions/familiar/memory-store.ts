@@ -2,19 +2,20 @@
  * memory-store.ts — 陪伴精灵独立长期记忆存储。
  *
  * 全部资产独立落盘于 <DATA_DIR>/extension-data/familiar/memory/，不跟随任何 Agent 或会话：
- * - persona.md           ：陪伴精灵独立维护的用户画像与合作默契
+ * - USER.md           ：陪伴精灵独立维护的用户画像与合作默契
  * - scene_blocks/*.md    ：主题/项目/偏好/验收红线等结构化白盒知识块
  * - episodes.jsonl       ：由 sessionObserver 自动捕获的陪伴精灵对话轮次流水（带密钥守卫、支持多词检索）
  */
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { UserEntry, type EntryRecord } from "@earendil-works/pi-durable";
 import type { ExtensionContext } from "@seedagent/sdk";
-import { writeFileAtomicAsync, writeFileAtomicSync } from "../../shared/atomic-write.js";
+import { writeFileAtomicSync } from "../../shared/atomic-write.js";
 import { getFamiliarContext } from "./ctx.js";
 import { readFamiliarConfig } from "./config.js";
+import { readFamiliarDocument } from "./document-store.js";
 import { readActivitiesStateSync } from "./activity-store.js";
 import {
     isCurrentMemorySession, isUnsafeMemoryText, listFamiliarMemoryRecords, memoryQueryTokens, rankMemoryRecords,
@@ -30,8 +31,7 @@ import {
     type FamiliarMemorySearchHit,
 } from "./types.js";
 
-const MAX_WHITEBOX_FILE_CHARS = 100_000;
-const PROMPT_PERSONA_CHARS = 3200;
+const PROMPT_CURATED_CHARS = 8000;
 const PROMPT_SCENES_LIMIT = 8;
 const PROMPT_TOTAL_CHARS = 5500;
 const MAX_CAPTURE_CHARS = 3000;
@@ -66,7 +66,7 @@ export function familiarMemoryDir(ctx: ExtensionContext = getFamiliarContext()):
 }
 
 export function familiarPersonaPath(ctx: ExtensionContext = getFamiliarContext()): string {
-    return join(familiarMemoryDir(ctx), "persona.md");
+    return join(ctx.paths.dataDir, "USER.md");
 }
 
 export function familiarSceneBlocksDir(ctx: ExtensionContext = getFamiliarContext()): string {
@@ -75,15 +75,6 @@ export function familiarSceneBlocksDir(ctx: ExtensionContext = getFamiliarContex
 
 export function familiarEpisodesPath(ctx: ExtensionContext = getFamiliarContext()): string {
     return join(familiarMemoryDir(ctx), "episodes.jsonl");
-}
-
-export function normalizeSceneFilename(topic: string): string {
-    const cleaned = topic
-        .trim()
-        .replace(/\.md$/i, "")
-        .replace(/[\\/:*?"<>|\s]+/g, "_")
-        .replace(/^_+|_+$/g, "");
-    return `${cleaned || "notes"}.md`;
 }
 
 export function resolveSafeScenePath(
@@ -159,6 +150,7 @@ function readRecordsForContext(ctx: ExtensionContext) {
 }
 
 export function readMemoryOverview(ctx: ExtensionContext = getFamiliarContext(), modelSafe = false): FamiliarMemoryOverview {
+    readFamiliarConfig(ctx);
     const personaFile = familiarPersonaPath(ctx);
     let hasPersona = false;
     let personaExcerpt = "";
@@ -223,20 +215,10 @@ export function readMemoryOverview(ctx: ExtensionContext = getFamiliarContext(),
 }
 
 export async function readMemoryDoc(
-    target: "persona" | "scene",
+    target: "scene",
     filename?: string,
     ctx: ExtensionContext = getFamiliarContext(),
 ): Promise<{ ok: true; content: string; filename: string; exists: boolean } | { ok: false; error: string }> {
-    if (target === "persona") {
-        const p = familiarPersonaPath(ctx);
-        if (!ordinaryFile(p)) return { ok: false, error: "Invalid persona file" };
-        if (!existsSync(p)) {
-            return { ok: true, content: "", filename: "persona.md", exists: false };
-        }
-        const content = await readFile(p, "utf-8");
-        return { ok: true, content, filename: "persona.md", exists: true };
-    }
-
     const safe = resolveSafeScenePath(filename ?? "", ctx);
     if (!safe) {
         return { ok: false, error: `非法的场景记忆文件名：${filename ?? ""}` };
@@ -250,87 +232,6 @@ export async function readMemoryDoc(
     const content = await readFile(safe, "utf-8");
     return { ok: true, content, filename: normalizedName, exists: true };
 }
-
-export async function writeMemoryDoc(
-    target: "persona" | "scene",
-    content: string,
-    filename?: string,
-    ctx: ExtensionContext = getFamiliarContext(),
-    sessionId?: string,
-): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
-    if (content.length > MAX_WHITEBOX_FILE_CHARS) {
-        return { ok: false, error: `记忆内容超出上限（最大 ${MAX_WHITEBOX_FILE_CHARS} 字符）` };
-    }
-    if (target === "persona") {
-        const p = familiarPersonaPath(ctx);
-        await withPathLock(p, async () => {
-            if (!ordinaryFile(p)) throw new Error("Invalid persona file");
-            if (sessionId !== undefined) {
-                if (!isCurrentMemorySession(sessionId, ctx)) throw new Error("Familiar memory session changed or is disabled");
-                if (isUnsafeMemoryText(content)) throw new Error("Secrets and internal instructions must not be stored");
-                writeFileAtomicSync(p, content, { windowsRetry: {} });
-            } else await writeFileAtomicAsync(p, content, { windowsRetry: {} });
-        });
-        return { ok: true, path: "persona.md" };
-    }
-    const safeName = normalizeSceneFilename(filename ?? "notes");
-    const safePath = resolveSafeScenePath(safeName, ctx);
-    if (!safePath) {
-        return { ok: false, error: `非法的场景记忆文件名：${filename ?? ""}` };
-    }
-    await withPathLock(safePath, async () => {
-        if (!ordinaryFile(safePath)) throw new Error("Invalid scene file");
-        if (sessionId !== undefined) {
-            if (!isCurrentMemorySession(sessionId, ctx)) throw new Error("Familiar memory session changed or is disabled");
-            if (isUnsafeMemoryText(content)) throw new Error("Secrets and internal instructions must not be stored");
-            writeFileAtomicSync(safePath, content, { windowsRetry: {} });
-        } else await writeFileAtomicAsync(safePath, content, { windowsRetry: {} });
-    });
-    return { ok: true, path: `scene_blocks/${safeName}` };
-}
-
-export async function deleteSceneDoc(
-    filename: string,
-    ctx: ExtensionContext = getFamiliarContext(),
-): Promise<{ ok: true } | { ok: false; error: string }> {
-    const safePath = resolveSafeScenePath(filename, ctx);
-    if (!safePath) {
-        return { ok: false, error: `非法的场景记忆文件名：${filename}` };
-    }
-    await withPathLock(safePath, async () => {
-        await rm(safePath, { force: true });
-    });
-    return { ok: true };
-}
-
-export async function appendMemoryFact(
-    content: string,
-    topic = "notes",
-    ctx: ExtensionContext = getFamiliarContext(),
-): Promise<{ filePath: string; filename: string }> {
-    if (isUnsafeMemoryText(content) || isUnsafeMemoryText(topic)) throw new Error("Secrets and internal instructions must not be stored");
-    const filename = normalizeSceneFilename(topic);
-    const dir = familiarSceneBlocksDir(ctx);
-    const absPath = resolveSafeScenePath(filename, ctx);
-    if (!absPath) throw new Error("Invalid scene file");
-    const stamp = new Date().toISOString().slice(0, 10);
-    const cleaned = content.trim();
-    const line = `- [${stamp}] ${cleaned}\n`;
-    const title = filename.replace(/\.md$/i, "");
-
-    await withPathLock(absPath, async () => {
-        if (!ordinaryFile(absPath)) throw new Error("Invalid scene file");
-        await mkdir(dir, { recursive: true });
-        if (!existsSync(absPath)) {
-            await writeFileAtomicAsync(absPath, `# ${title}\n\n${line}`, { windowsRetry: {} });
-        } else {
-            await appendFile(absPath, line, "utf-8");
-        }
-    });
-    return { filePath: `scene_blocks/${filename}`, filename };
-}
-
-// ─── 对话轮次自动捕获（独立 episodes.jsonl）─────────────────────────────────
 
 function extractTextContent(content: unknown): string {
     if (typeof content === "string") return content.trim();
@@ -448,6 +349,7 @@ export async function searchFamiliarMemory(
     limit = 8,
     ctx: ExtensionContext = getFamiliarContext(),
 ): Promise<FamiliarMemorySearchHit[]> {
+    readFamiliarConfig(ctx);
     const tokens = memoryQueryTokens(query);
     if (tokens.length === 0) return [];
     const maxHits = Math.max(1, Math.min(30, Math.floor(limit)));
@@ -477,23 +379,15 @@ export async function searchFamiliarMemory(
         return { score: (matched / tokens.length) * weight + matched * 0.25, firstIdx };
     };
 
-    // 1. persona.md（权重最高）
-    const pPath = familiarPersonaPath(ctx);
-    if (ordinaryFile(pPath) && existsSync(pPath)) {
-        try {
-            const raw = await readFile(pPath, "utf-8");
-            const s = scoreText(raw, 3.0);
-            if (s.score > 0) {
-                hits.push({
-                    source: "persona",
-                    label: "persona.md",
-                    snippet: buildSnippet(raw, s.firstIdx),
-                    score: s.score,
-                });
-            }
-        } catch {
-            // ignore
-        }
+    for (const id of ["user","memory"] as const) {
+        const raw = readFamiliarDocument(id,ctx).content;
+        const score = scoreText(raw,3.0);
+        if (score.score > 0) hits.push({
+            source: id === "user" ? "persona" : "document",
+            label: id === "user" ? "USER.md" : "MEMORY.md",
+            snippet: buildSnippet(raw,score.firstIdx),
+            score: score.score,
+        });
     }
 
     // 2. scene_blocks/*.md
@@ -585,9 +479,7 @@ export function buildFamiliarMemoryPromptBlock(ctx: ExtensionContext = getFamili
         }
     }
 
-    try {
-        if (ordinaryFile(familiarPersonaPath(ctx))) add("[用户画像 persona.md]", readFileSync(familiarPersonaPath(ctx), "utf-8").trim(), PROMPT_PERSONA_CHARS);
-    } catch { /* optional document */ }
+
 
     for (const { record } of rankMemoryRecords(query, readRecordsForContext(ctx)).slice(0, 8)) {
         const date = new Date(record.updatedAt).toISOString().slice(0, 10);
@@ -613,4 +505,16 @@ export function buildFamiliarMemoryPromptBlock(ctx: ExtensionContext = getFamili
         add("[可查询场景文件索引]", scenes.slice(0, PROMPT_SCENES_LIMIT).map((s) => s.filename).join("、"), 300);
     }
     return parts.join("\n");
+}
+
+/** User-maintained documents are independent of the automatic memory toggle. */
+export function buildFamiliarCuratedPromptBlock(ctx: ExtensionContext = getFamiliarContext()): string {
+    const curated: string[] = [];
+    for (const id of ["user","memory"] as const) {
+        const content = readFamiliarDocument(id,ctx).content;
+        if (!content.trim() || isUnsafeMemoryText(content)) continue;
+        const chars = Array.from(content);
+        curated.push(`[${id === "user" ? "USER" : "MEMORY"}.md]\n${chars.slice(0,PROMPT_CURATED_CHARS).join("")}${chars.length > PROMPT_CURATED_CHARS ? "\n[截断；使用 familiar_memory read_document 继续读取 offset=8000]" : ""}`);
+    }
+    return curated.join("\n");
 }

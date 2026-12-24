@@ -1,3 +1,5 @@
+import type { ScheduledInputIdentity } from "@seedagent/sdk";
+
 // scheduler 扩展词汇表，自 @/types.js 迁入（spec 2026-10-01）
 
 export type DeliveryTarget =
@@ -40,6 +42,8 @@ export interface ScheduledTask {
     /** 复用会话时每次执行前是否清空上下文（同会话 id，从新分支开始）。默认 true；仅 executionTarget 为 existingSession 时生效 */
     newBranchEachRun?: boolean;
     lastRun?: string;
+    /** Persisted before admission; consumed before non-idempotent external delivery. */
+    occurrence?: { id: string; state: "claimed" | "consumed"; preparing?: true; sessionId?: string; identity?: ScheduledInputIdentity };
     createdAt: string;
 }
 

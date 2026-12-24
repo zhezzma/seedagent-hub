@@ -1,35 +1,32 @@
 /**
- * 异步媒体生成任务共享基座（audio-gen / video-gen 共用；D-01）。
- *
- * 承载两类 durable 后台轮询任务（seed.audio.music-gen / seed.video.video-gen）
- * 完全同构的非领域基础设施，零 callback 地狱、不改变各自 task kind / version /
- * checkpoint 持久化结构 / 事件契约：
- *   - 状态面双线推送（快线 SSE emitExtensionEvent + 慢线核心广播契约 broadcastExtensionEvent）；
- *   - tasks 表只读扫描、状态映射与工作置顶排序快照（collectStatusFromTx / readFinalStatus）；
- *   - 回执注入（followUp + requestId 幂等 + WS ext.*_report 广播）；
- *   - deliver 相投递确认与重投状态机（2 分钟非排队窗口 / 16 次上限 / 撤回 :re<N> 升位）；
- *   - 停止控制面（stopTask；HTTP 路由工厂位于 server/extension-routes/media-stop-routes.ts）；
- *   - attach 快照线注册（sharedExtensionEvents().register）。
+ * Shared durable reporting for audio/video provider tasks. Provider polling
+ * and generation are separate from native typed report admission and receipt.
+ * Once a provider result is checkpointed for delivery it is never regenerated
+ * because reporting fails. Only definite withdrawal before placement permits
+ * a new delivery request; queued input waits on Pi's settlement signal.
  */
-import type {
-    ConversationId,
-    SubmissionRecord,
-    TaskRecord,
-    TaskRuntime,
-    Tx,
+import {
+    InboxDoc,
+    SubmissionSettled,
+    type ConversationId,
+    type SubmissionRecord,
+    type TaskRecord,
+    type TaskRuntime,
+    type Tx,
 } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
+import { isDeepStrictEqual } from "node:util";
 import type { ExtensionContext, ExtensionEventSource } from "@seedagent/sdk";
 
-/** deliver 相投递确认的短睡间隔（主会话 busy 期回执在队，下一边界自会放置）。 */
+/** Retry a not-yet-admitted report when the conversation handle is unavailable. */
 export const MEDIA_DELIVER_INTERVAL_MS = 5_000;
-/** 投递窗口上限（自最近一次锚点起算）：只兑底连续无法推进——queued 排队重锚不烧窗口。 */
+/** Bounds unavailable-conversation retries, not healthy durable queue latency. */
 export const MEDIA_DELIVER_WINDOW_MS = 2 * 60_000;
-/** 投递尝试上限（含重投）：防反复撤回+保忙模式下无限重投与无限 submissions 记录。 */
+/** Maximum distinct native requests after confirmed pre-placement withdrawal. */
 export const MEDIA_DELIVER_MAX_ATTEMPTS = 16;
 
-/** 状态快照限量：working 置顶 + 活动时间倒序，寻址 stop 不受限量影响。 */
+/** Limit status snapshots; live tasks are prioritized. */
 const MEDIA_SNAPSHOT_LIMIT = 50;
 /** 单次任务表扫描页大小。 */
 const MEDIA_SCAN_PAGE = 1000;
@@ -43,8 +40,25 @@ export interface MediaTaskBaseInput {
 }
 
 /** 任务终态回执（outcome.result）：durable outcome.status 恒 completed，成功/失败落 disposition。 */
+export type MediaDeliveryReceipt = {
+    status: "delivered";
+    requestId: string;
+    conversationId: number;
+    submissionId: number;
+    entryId: number;
+    answerStatus: "placed" | "done" | "unanswered";
+    answerEntryId?: number;
+} | {
+    status: "undelivered" | "unverified";
+    requestId: string;
+    reason: "conversation-unavailable" | "attempts-exhausted" | "delivery-window-expired" | "not-placed" | "receipt-unverified";
+};
+
+/** Generation and report delivery have independent outcomes. A media result is
+ * never regenerated because its transcript report failed. */
 export interface MediaTaskResult {
     disposition: "completed" | "error";
+    delivery: MediaDeliveryReceipt;
 }
 
 export type MediaTaskStatusKind = "working" | "completed" | "error" | "aborted";
@@ -55,6 +69,7 @@ export interface MediaTaskBaseStatus {
     caption: string;
     status: MediaTaskStatusKind;
     lastActivityAt?: number;
+    delivery?: MediaDeliveryReceipt;
 }
 
 /** deliver 相持久化 checkpoint（audio-gen / video-gen 逐字段同构）。 */
@@ -66,6 +81,8 @@ export interface MediaDeliverCheckpoint<TReportData> {
     requestId: string;
     attempt: number;
     lastAttemptAt: number;
+    /** The atomic admission transaction attached a native settlement signal. */
+    awaitingSettlement?: true;
 }
 
 export interface AsyncMediaTaskSpec<
@@ -145,52 +162,26 @@ export function createAsyncMediaTaskSupport<
         } catch { /* best effort：慢线失败由 attach 快照线兑底 */ }
     }
 
-    /** 注入回执到主会话（followUp + requestId 幂等）并广播 ext.*_report。 */
-    async function injectReport(
-        runtime: MediaRuntime,
-        ctx: Context,
-        input: TInput,
-        text: string,
-        status: "completed" | "error",
-        requestId: string,
-        reportData: TReportData,
-    ): Promise<SubmissionRecord | undefined> {
-        const main = await runtime.conversation(runtime.conversationId, ctx);
-        if (!main) {
-            (spec.ctx?.log.warn ?? console.warn)(
-                `[${spec.extensionId}] ${spec.label}回执注入失败：主会话 ${runtime.conversationId} 句柄不可达（task_id：${input.taskId}）`,
-            );
-            return undefined;
-        }
-        // 唤醒主会话回报轮前确保其在宿主 sessions 缓存中就绪（含 sessionObserver 挂接）：
-        // >30 分钟的后台任务完成时主会话可能已被空闲驱逐，避免绕过 sessionObserver 导致
-        // notify/memory/deliverables/image-gen 漏收 run_end。
-        if (input.sessionId) {
-            try {
-                await spec.ctx?.sessions?.ensure?.(input.sessionId);
-            } catch { /* best effort */ }
-        }
-        const submission = await main.submit(
-            {
-                type: "input",
-                content: text,
-                entry: { kind: spec.reportKind, data: reportData as unknown as JsonValue },
-                whenBusy: "followUp",
-                requestId,
-            },
-            ctx,
-        );
+    function emitReport(input: TInput, status: "completed" | "error"): void {
         try {
             spec.ctx?.events.broadcast({ sessionId: input.sessionId, event: spec.reportEvent, data: { taskId: input.taskId, status }, refreshMessages: "when-idle" });
-        } catch { /* best effort：刷新页面 attach 快照线兑底 */ }
-        return submission.status(ctx);
+        } catch { /* Best effort; native receipt remains the authority. */ }
+    }
+
+    function reportSignalKey(attempt: number): string {
+        return `media-report-settled:${attempt}`;
     }
 
     function collectStatus(records: readonly TaskRecord<JsonValue, JsonValue, JsonValue>[]): TStatus[] {
         const out: TStatus[] = [];
         for (const record of records) {
             const item = spec.toStatus(record, mapTaskRecordStatus(record), record.endedAt ?? record.startedAt);
-            if (item) out.push(item);
+            if (item) {
+                const state = record.state;
+                const delivery = state.status === "terminal" && state.outcome.status === "completed"
+                    ? (state.outcome.result as unknown as MediaTaskResult | undefined)?.delivery : undefined;
+                out.push(delivery ? { ...item, delivery } : item);
+            }
         }
         return out
             .sort((a, b) => {
@@ -229,8 +220,62 @@ export function createAsyncMediaTaskSupport<
     /** 显式中止收尾：读取终态清单 → terminal aborted → 双线推送。 */
     async function abortToTerminal(runtime: MediaRuntime, ctx: Context, input: TInput): Promise<void> {
         const items = await readFinalStatus(runtime, ctx, input.taskId, "aborted");
-        await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx);
-        emitState(input.sessionId, items);
+        let retained: MediaTaskResult | undefined;
+        await runtime.commit(async (tx, current) => {
+            const checkpoint = current.state.checkpoint;
+            if (checkpoint.phase === "deliver") {
+                const receipt = await tx.submissionByRequest(runtime.conversationId, checkpoint.requestId);
+                const retain = (delivery:MediaDeliveryReceipt) => {
+                    retained = { disposition: checkpoint.status, delivery };
+                    return { status:"terminal", outcome:{status:"completed",result:retained} } as const;
+                };
+                const unverified = () => retain({
+                    status:"unverified",requestId:checkpoint.requestId,reason:"receipt-unverified",
+                });
+                if (receipt) {
+                    if (receipt.type !== "input" || receipt.conversationId !== runtime.conversationId ||
+                        receipt.requestId !== checkpoint.requestId ||
+                        (checkpoint.awaitingSettlement && (receipt.notify?.taskId !== runtime.taskId ||
+                            receipt.notify?.key !== reportSignalKey(checkpoint.attempt)))) return unverified();
+                    if (receipt.entry !== undefined) {
+                        // Placement won the race; a stop may not undo the report
+                        // or abort its receiving run.
+                        const entry = await tx.entry(receipt.entry);
+                        if (entry?.conversationId !== runtime.conversationId || entry.kind !== spec.reportKind ||
+                            !isDeepStrictEqual(entry.data,checkpoint.reportData)) return unverified();
+                        return retain({
+                            status:"delivered",requestId:checkpoint.requestId,conversationId:runtime.conversationId,
+                            submissionId:receipt.id,entryId:receipt.entry,answerStatus:receipt.status,
+                            ...(receipt.status==="done"?{answerEntryId:receipt.answer}:{}),
+                        });
+                    }
+                    if(receipt.status === "queued") {
+                        // An old unnotified admission does not identify its
+                        // owning task. Refuse rather than withdraw a different
+                        // task's report with the same upstream media id.
+                        if(receipt.notify?.taskId!==runtime.taskId||
+                            receipt.notify?.key!==reportSignalKey(checkpoint.attempt))return unverified();
+                        // Equivalent to pinned Pi's Submission.abort(): remove
+                        // just this inbox item and settle its exact submission.
+                        // Doing it inside the abort task commit also prevents
+                        // the withdrawal signal from re-admitting the report.
+                        const inbox=await tx.doc(InboxDoc,runtime.conversationId);
+                        const index=inbox.items.findIndex(item=>item.id===receipt.id);
+                        const item=inbox.items[index];
+                        if(!item||item.mode==="write"||item.entry?.kind!==spec.reportKind||item.entry.data===undefined||
+                            !isDeepStrictEqual(JSON.parse(JSON.stringify(item.entry.data)),checkpoint.reportData))return unverified();
+                        inbox.items.splice(index,1);
+                        tx.settleSubmission(receipt.id,{status:"unanswered",reason:"aborted"});
+                    } else if(receipt.status !== "unanswered")return unverified();
+                } else if(checkpoint.awaitingSettlement)return unverified();
+            }
+            return { status:"terminal", outcome:{status:"aborted"} };
+        },ctx);
+        if(retained){
+            const result=retained as MediaTaskResult;
+            emitState(input.sessionId,items.map(item=>item.taskId===input.taskId?{...item,status:result.disposition,delivery:result.delivery}:item));
+            if(result.delivery.status==="delivered")emitReport(input,result.disposition);
+        }else emitState(input.sessionId, items);
     }
 
     /** poll 相终态分支共用：把回执落盘转入 deliver 相（running 立即驱动投递）。 */
@@ -261,24 +306,83 @@ export function createAsyncMediaTaskSupport<
         );
     }
 
-    /** deliver 相收尾：terminal completed(disposition) + 状态面双线推送。 */
     async function finishDeliver(
-        runtime: MediaRuntime,
-        ctx: Context,
-        input: TInput,
-        disposition: MediaTaskResult["disposition"],
+        runtime: MediaRuntime, ctx: Context, input: TInput,
+        checkpoint: MediaDeliverCheckpoint<TReportData>, delivery: MediaDeliveryReceipt,
     ): Promise<void> {
-        const items = await readFinalStatus(runtime, ctx, input.taskId, disposition);
+        const result: MediaTaskResult = { disposition: checkpoint.status, delivery };
+        const items = (await readFinalStatus(runtime, ctx, input.taskId, checkpoint.status))
+            .map(item => item.taskId === input.taskId ? { ...item, delivery } : item);
         await runtime.commit(
-            () => ({ status: "terminal", outcome: { status: "completed", result: { disposition } } }),
+            () => ({ status: "terminal", outcome: { status: "completed", result } }),
             ctx,
         );
+        if (delivery.status !== "delivered") (spec.ctx?.log.warn ?? console.warn)(
+            `[${spec.extensionId}] Media report ${delivery.status} (${delivery.reason}); generation result retained`,
+        );
         emitState(input.sessionId, items);
+        if (delivery.status === "delivered") emitReport(input, checkpoint.status);
     }
 
-    /**
-     * deliver 相完整执行逻辑（投递确认 + 撤回 :re<N> 升位重投 + 2 分钟非排队窗口 + 16 次上限）。
-     */
+    async function failDelivery(runtime: MediaRuntime, ctx: Context, input: TInput,
+        checkpoint: MediaDeliverCheckpoint<TReportData>, status: "undelivered" | "unverified",
+        reason: Extract<MediaDeliveryReceipt, {status:"undelivered"|"unverified"}>["reason"],
+    ): Promise<void> {
+        await finishDeliver(runtime, ctx, input, checkpoint, { status, reason, requestId: checkpoint.requestId });
+    }
+
+    /** Native placement proves delivery even if the receiving model subsequently
+     * aborts/fails. Never retry a placed input or an uncertain receipt. */
+    async function finishReceipt(runtime: MediaRuntime, ctx: Context, input: TInput,
+        checkpoint: MediaDeliverCheckpoint<TReportData>, receipt: SubmissionRecord | undefined,
+    ): Promise<void> {
+        if (!receipt || receipt.type !== "input" || receipt.conversationId !== runtime.conversationId ||
+            receipt.requestId !== checkpoint.requestId ||
+            (checkpoint.awaitingSettlement && (receipt.notify?.taskId !== runtime.taskId ||
+                receipt.notify?.key !== reportSignalKey(checkpoint.attempt)))) {
+            await failDelivery(runtime, ctx, input, checkpoint, "unverified", "receipt-unverified");
+            return;
+        }
+        if (receipt.entry !== undefined) {
+            let verified = false;
+            await runtime.commit(async tx => {
+                const entry = await tx.entry(receipt.entry!);
+                verified = entry?.conversationId === runtime.conversationId && entry.kind === spec.reportKind &&
+                    isDeepStrictEqual(entry.data, checkpoint.reportData);
+                return undefined;
+            }, ctx);
+            if (!verified) {
+                await failDelivery(runtime, ctx, input, checkpoint, "unverified", "receipt-unverified");
+                return;
+            }
+            await finishDeliver(runtime, ctx, input, checkpoint, {
+                status: "delivered", requestId: checkpoint.requestId,
+                conversationId: runtime.conversationId, submissionId: receipt.id, entryId: receipt.entry,
+                answerStatus: receipt.status,
+                ...(receipt.status === "done" ? { answerEntryId: receipt.answer } : {}),
+            });
+            return;
+        }
+        // Only a definite native withdrawal before placement permits a new
+        // attempt with a different request id. A healthy queued input consumes
+        // neither attempts nor the unavailable-conversation time budget.
+        if (receipt.status === "unanswered" && receipt.reason === "aborted" &&
+            checkpoint.attempt + 1 < MEDIA_DELIVER_MAX_ATTEMPTS) {
+            const attempt = checkpoint.attempt + 1;
+            const { awaitingSettlement: _awaiting, ...previous } = checkpoint;
+            await runtime.commit(() => ({
+                status: "running",
+                checkpoint: { ...previous, requestId: `${reportRequestId(input)}:re${attempt}`, attempt, lastAttemptAt: runtime.now() },
+            }), ctx);
+            return;
+        }
+        await failDelivery(runtime, ctx, input, checkpoint,
+            receipt.status === "unanswered" ? "undelivered" : "unverified",
+            receipt.status === "unanswered"
+                ? receipt.reason === "aborted" ? "attempts-exhausted" : "not-placed"
+                : "receipt-unverified");
+    }
+
     async function runDeliverPhase(
         task: {
             input: TInput;
@@ -296,114 +400,96 @@ export function createAsyncMediaTaskSupport<
             return;
         }
 
-        // lastAttemptAt === 0 为未尝试哨兵：以当前恢复时刻作为窗口锚点，确保停机 ≥ 2 分钟恢复时至少尝试首次投递；
-        // 非有限坏值（NaN/Infinity）保持原值，交由下方超窗分支立即收尾，不死循环空转。
+        if (checkpoint.awaitingSettlement) {
+            const signal = await runtime.readSignal(SubmissionSettled, reportSignalKey(checkpoint.attempt), ctx);
+            await finishReceipt(runtime, ctx, input, checkpoint, signal?.kind === "value" ? signal.value : undefined);
+            return;
+        }
+
         const windowAnchor = !Number.isFinite(checkpoint.lastAttemptAt)
             ? checkpoint.lastAttemptAt
-            : checkpoint.lastAttemptAt > 0
-                ? checkpoint.lastAttemptAt
-                : runtime.now();
+            : checkpoint.lastAttemptAt > 0 ? checkpoint.lastAttemptAt : runtime.now();
 
-        let record: SubmissionRecord | undefined;
-        await runtime.commit(async (tx) => {
-            record = await tx.submissionByRequest(runtime.conversationId, checkpoint.requestId);
+        let existing: SubmissionRecord | undefined;
+        await runtime.commit(async tx => {
+            existing = await tx.submissionByRequest(runtime.conversationId, checkpoint.requestId);
             return undefined;
         }, ctx);
-
-        // 已送达：entry 已进 transcript → 收尾
-        if (record !== undefined && record.entry !== undefined) {
-            await finishDeliver(runtime, ctx, input, checkpoint.status);
+        if (existing && (existing.entry !== undefined || existing.status === "unanswered")) {
+            await finishReceipt(runtime, ctx, input, checkpoint, existing);
             return;
         }
-
-        // 主会话忙：回执仍在队列，短睡再查；排队是健康等待——重锚投递窗口
-        if (record !== undefined && record.status === "queued") {
-            await runtime.commit(
-                () => ({
+        // Previously admitted requests may be queued without a signal across
+        // an upgrade. Reobtain exactly that native handle, never a new request.
+        if (existing && (existing.type !== "input" || existing.conversationId !== runtime.conversationId ||
+            existing.requestId !== checkpoint.requestId || existing.status !== "queued")) {
+            await failDelivery(runtime, ctx, input, checkpoint, "unverified", "receipt-unverified");
+            return;
+        }
+        if (!existing && checkpoint.attempt >= MEDIA_DELIVER_MAX_ATTEMPTS) {
+            await failDelivery(runtime, ctx, input, checkpoint, "undelivered", "attempts-exhausted");
+            return;
+        }
+        if (!existing && (!Number.isFinite(windowAnchor) || runtime.now() - windowAnchor >= MEDIA_DELIVER_WINDOW_MS)) {
+            await failDelivery(runtime, ctx, input, checkpoint, "undelivered", "delivery-window-expired");
+            return;
+        }
+        const main = await runtime.conversation(runtime.conversationId, ctx).catch(() => undefined);
+        if (!main) {
+            if (existing) {
+                await failDelivery(runtime, ctx, input, checkpoint, "unverified", "conversation-unavailable");
+                return;
+            }
+            // No admission yet. Retry only the same request, bounded by the
+            // first unavailable-conversation observation.
+            await runtime.commit(() => ({
+                status: "sleeping", until: runtime.now() + MEDIA_DELIVER_INTERVAL_MS,
+                checkpoint: { ...checkpoint, lastAttemptAt: windowAnchor },
+            }), ctx);
+            return;
+        }
+        // Reestablish the host session observer before the durable submission,
+        // so notification/memory/deliverable hooks receive the native run end.
+        if (input.sessionId) {
+            try { await spec.ctx?.sessions?.ensure?.(input.sessionId); } catch { /* best effort */ }
+        }
+        const draft = {
+            type: "input" as const, content: checkpoint.report,
+            entry: { kind: spec.reportKind, data: checkpoint.reportData as unknown as JsonValue },
+            whenBusy: "followUp" as const, requestId: checkpoint.requestId,
+            notify: { taskId: runtime.taskId, key: reportSignalKey(checkpoint.attempt) },
+        };
+        if (existing?.status === "queued") {
+            let receipt: SubmissionRecord | undefined;
+            try {
+                const submission = await main.submit(draft, ctx);
+                receipt = await submission.wait(ctx);
+            } catch {
+                // Native acceptance was already recorded; an interrupted wait
+                // is uncertain, not proof that another request may be admitted.
+            }
+            await finishReceipt(runtime, ctx, input, checkpoint, receipt);
+            return;
+        }
+        // Pi admits the typed report and registers its settlement notification
+        // in the same durable transaction as the task checkpoint. No crash
+        // gap can cause duplicate admission or lose the report's receipt.
+        try {
+            await runtime.commit(async tx => {
+                await main.admit(tx, draft);
+                return {
                     status: "sleeping",
-                    until: runtime.now() + MEDIA_DELIVER_INTERVAL_MS,
-                    checkpoint: { ...checkpoint, lastAttemptAt: runtime.now() },
-                }),
-                ctx,
-            );
-            return;
+                    signals: [SubmissionSettled.key(reportSignalKey(checkpoint.attempt))],
+                    checkpoint: { ...checkpoint, awaitingSettlement: true, lastAttemptAt: windowAnchor },
+                };
+            }, ctx);
+        } catch (error) {
+            if (runtime.signal.aborted) throw error;
+            // Never invent a fresh request id or fall back to generation after
+            // an uncertain commit. Retain the generation result and report the
+            // delivery as unverified if the task still owns a writable lease.
+            await failDelivery(runtime, ctx, input, checkpoint, "unverified", "receipt-unverified");
         }
-
-        // 触顶放弃：attempt 上限兜底
-        if (checkpoint.attempt >= MEDIA_DELIVER_MAX_ATTEMPTS) {
-            (spec.ctx?.log.warn ?? console.warn)(
-                `[${spec.extensionId}] ${spec.label}回执投递重试触顶放弃（taskId: ${input.taskId}；requestId: ${checkpoint.requestId}；attempt: ${checkpoint.attempt}）`,
-            );
-            await finishDeliver(runtime, ctx, input, checkpoint.status);
-            return;
-        }
-
-        // 超窗放弃：连续无法推进超窗口才放弃
-        if (!Number.isFinite(windowAnchor) || runtime.now() - windowAnchor >= MEDIA_DELIVER_WINDOW_MS) {
-            (spec.ctx?.log.warn ?? console.warn)(
-                `[${spec.extensionId}] ${spec.label}回执投递超窗放弃（taskId: ${input.taskId}；requestId: ${checkpoint.requestId}；attempt: ${checkpoint.attempt}）`,
-            );
-            await finishDeliver(runtime, ctx, input, checkpoint.status);
-            return;
-        }
-
-        // 首次投递前将 windowAnchor 落盘，确保句柄不可达或异常重入时窗口从首投起算而非无限重锚
-        const anchoredCheckpoint = checkpoint.lastAttemptAt === windowAnchor
-            ? checkpoint
-            : { ...checkpoint, lastAttemptAt: windowAnchor };
-        if (anchoredCheckpoint !== checkpoint) {
-            await runtime.commit(
-                () => ({
-                    status: "running",
-                    checkpoint: anchoredCheckpoint,
-                }),
-                ctx,
-            );
-        }
-
-        // 无记录 → 按当前 requestId 投；unanswered 且无 entry（被撤回）→ 升位重投
-        const isResubmit = record !== undefined;
-        const nextRequest = isResubmit
-            ? `${reportRequestId(input)}:re${checkpoint.attempt + 1}`
-            : checkpoint.requestId;
-        const submitted = await injectReport(
-            runtime,
-            ctx,
-            input,
-            checkpoint.report,
-            checkpoint.status,
-            nextRequest,
-            checkpoint.reportData,
-        );
-        // 句柄不可达：短睡重试——不升位、不重锚
-        if (submitted === undefined) {
-            await runtime.commit(
-                () => ({
-                    status: "sleeping",
-                    until: runtime.now() + MEDIA_DELIVER_INTERVAL_MS,
-                    checkpoint: anchoredCheckpoint,
-                }),
-                ctx,
-            );
-            return;
-        }
-        // 投出即查：idle 落位当场终态
-        if (submitted.entry !== undefined) {
-            await finishDeliver(runtime, ctx, input, checkpoint.status);
-            return;
-        }
-        // queued（主会话忙）：升位随 checkpoint 落盘，投出即新锚
-        const nextCheckpoint = isResubmit
-            ? { ...anchoredCheckpoint, requestId: nextRequest, attempt: checkpoint.attempt + 1, lastAttemptAt: runtime.now() }
-            : { ...anchoredCheckpoint, lastAttemptAt: runtime.now() };
-        await runtime.commit(
-            () => ({
-                status: "sleeping",
-                until: runtime.now() + MEDIA_DELIVER_INTERVAL_MS,
-                checkpoint: nextCheckpoint,
-            }),
-            ctx,
-        );
     }
 
     /** HTTP 停止入口：扫 tasks 表按上游 taskId 寻址 abortTask，覆写 aborted 并推送新清单。 */
@@ -430,6 +516,11 @@ export function createAsyncMediaTaskSupport<
                     };
                 }
                 await harness.abortTask(target.id, BACKGROUND_CONTEXT);
+                const settled = await harness.waitForTask(target.id,BACKGROUND_CONTEXT);
+                if(settled.state.outcome.status!=="aborted")return {
+                    ok:false as const,
+                    message:"媒体回执已进入会话或无法安全撤回，不能停止。",
+                };
                 const items = (await harness.commit(
                     async (tx) => await collectStatusFromTx(tx, conversationId),
                     BACKGROUND_CONTEXT,

@@ -10,6 +10,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionContext } from "@seedagent/sdk";
 import { setSubagentContext } from "@/extensions/subagents/ctx.js";
 
+const renderRuntimeMock = vi.hoisted(() => vi.fn((sessionId: string) => `## 运行时\n会话: ${sessionId}\n数据目录: /data`));
 const getSkillsMock = vi.hoisted(() => vi.fn());
 const getExtensionCatalogGlobalMock = vi.hoisted(() => vi.fn(async () => []));
 
@@ -19,6 +20,7 @@ beforeEach(() => {
         log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
         paths: { rootDir: "/data", dataDir: "/data/subagents", agentDir: (id: string) => `/agents/${id}`, agentWorkspaceDir: (id: string) => `/workspace/${id}` },
         agents: {
+            renderRuntime: renderRuntimeMock,
             getSkills: getSkillsMock,
             getExtensionCatalogGlobal: getExtensionCatalogGlobalMock,
             has: () => true,
@@ -60,6 +62,13 @@ function mkSkill(name: string, overrides: Partial<Skill> = {}): Skill {
 }
 
 describe("buildSubagentInstructions", () => {
+    it("uses the host runtime renderer without dropping additional directory context", () => {
+        const shared = "## 运行时\n会话: seedagent-42\n工作区: /main\n附加目录: Project /other";
+        renderRuntimeMock.mockReturnValueOnce(shared);
+        const result = buildSubagentInstructions({ systemPrompt: "", skills: [], sessionId: "seedagent-42" });
+        expect(result.trimEnd()).toBe(shared);
+        expect(renderRuntimeMock).toHaveBeenCalledWith("seedagent-42");
+    });
     it("三段齐全：SYSTEM 原文 + 技能索引块 + 运行时段（含编码会话 id）", () => {
         const text = buildSubagentInstructions({
             systemPrompt: "你是严谨的研究员。",

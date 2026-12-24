@@ -45,7 +45,7 @@ import {
     recoverFamiliarRetirement,
 } from "./session-manager.js";
 import { buildFamiliarWakeTool } from "./wake-tool.js";
-import { FamiliarWakeTask, FAMILIAR_WAKE_PREFIX, pauseFamiliarWakesForAgent, readFamiliarWakePlans, startFamiliarWakes, stopFamiliarWakes } from "./wake.js";
+import { FamiliarWakeTask, pauseFamiliarWakesForAgent, readFamiliarWakePlans, startFamiliarWakes, stopFamiliarWakes } from "./wake.js";
 import { refreshActivityTaskObservations } from "./activity-integration.js";
 import { FAMILIAR_EVENT_INBOX_CHANGED, pauseEventSourcesForAgent, recordFamiliarHostEvent } from "./event-inbox.js";
 import { readActivitiesStateSync } from "./activity-store.js";
@@ -82,8 +82,6 @@ export async function captureFamiliarRunEnd(end: RunEnd, api: RunEndApi, context
                 for (const user of entry.model ?? []) {
                     if (user.role !== "user") continue;
                     if (!UserEntry.is(entry)) return;
-                    const text = typeof user.content === "string" ? user.content : user.content.filter(c => c.type === "text").map(c => c.text).join("\n");
-                    if (text.trimStart().startsWith(FAMILIAR_WAKE_PREFIX)) return;
                 }
             }
             const current = readFamiliarConfig(ctx);
@@ -120,7 +118,9 @@ const familiarPromptHook = hook(GenerationTask, {
                     ? typeof latest.content === "string" ? latest.content : latest.content.filter(c => c.type === "text").map(c => c.text).join("\n")
                     : "";
                 const instruction = await buildFamiliarRuntimeInstruction(sessionId, ctx, query);
-                if (!instruction) return undefined;
+                if (!instruction || peekFamiliarContext() !== ctx) return undefined;
+                const current = readFamiliarConfig(ctx);
+                if (current.sessionId !== sessionId || current.boundAgentId !== cfg.boundAgentId || current.updatedAt !== cfg.updatedAt) return undefined;
                 const nextMessages = injectFamiliarContextIntoMessages(request.messages, instruction);
                 return nextMessages ? { messages: nextMessages } : undefined;
             } catch (err) {

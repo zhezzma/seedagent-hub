@@ -25,6 +25,7 @@ beforeEach(() => {
                 cfg?.workspaceDir || `/workspace/${agentId}`,
         },
         agents: {
+            renderRuntime: (sessionId: string) => `## 运行时\n会话: ${sessionId}\n数据目录: /data`,
             load: (id: string) => mockAgentLoad(id),
             has: () => true,
         },

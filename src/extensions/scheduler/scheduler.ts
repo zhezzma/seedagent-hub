@@ -1,4 +1,4 @@
-import { decodeSessionId, type ConversationId } from "@seedagent/sdk";
+import { decodeSessionId, type ConversationId, type ScheduledInputIdentity } from "@seedagent/sdk";
 import { getSchedulerContext } from "./ctx.js";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -52,6 +52,8 @@ export class TaskScheduler {
     private tasks = new Map<string, ScheduledTask>();
     private cronJobs = new Map<string, CronScheduledTask>();
     private readonly deferredAtTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    private readonly recoveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    private disposed = false;
     private readonly claimingAt = new Map<string, { cancelled: boolean }>();
     /** 心跳定时器，以 agentId 为键 */
     private heartbeatTimers = new Map<string, ReturnType<typeof setInterval>>();
@@ -111,6 +113,7 @@ export class TaskScheduler {
             }
         }
         this.loadedOnce = true;
+        for (const task of this.tasks.values()) this.recoverClaim(task);
         getSchedulerContext().log.info(`Scheduler initialized with ${this.tasks.size} task(s)`);
     }
 
@@ -127,6 +130,9 @@ export class TaskScheduler {
             cron: finalCron,
             createdAt: formatTimestamp(),
         }) as ScheduledTask;
+
+        // Only runtime-generated occurrence records can authorize admission.
+        delete task.occurrence;
 
         // cronTz 写入路径校验：无效时区名直接拒绝（不静默回退 local）。
         resolveCronTimezone(task.cronTz);
@@ -152,6 +158,7 @@ export class TaskScheduler {
         if (!task) return false;
 
         this.stopCronJob(taskId);
+        this.clearRecovery(taskId);
         this.tasks.delete(taskId);
         // 原分片标脏：该 agent 可能再无任务，persistNow 不会经 byAgent 触达它。
         this.markShardDirty(this.shardOf(task));
@@ -200,6 +207,8 @@ export class TaskScheduler {
         const claim = this.claimingAt.get(taskId);
         if (claim) claim.cancelled = true;
         task.enabled = true;
+        delete task.occurrence;
+        this.clearRecovery(taskId);
         this.markShardDirty(this.shardOf(task));
         this.persist();
 
@@ -217,6 +226,8 @@ export class TaskScheduler {
         const claim = this.claimingAt.get(taskId);
         if (claim) claim.cancelled = true;
         task.enabled = false;
+        delete task.occurrence;
+        this.clearRecovery(taskId);
         this.stopCronJob(taskId);
         this.markShardDirty(this.shardOf(task));
         this.persist();
@@ -269,6 +280,8 @@ export class TaskScheduler {
             this.stopCronJob(taskId);
         }
 
+        delete updatedTask.occurrence;
+        this.clearRecovery(taskId);
         this.tasks.set(taskId, updatedTask);
         this.markShardDirty(previousShard);
         if (nextShard !== previousShard) {
@@ -292,7 +305,9 @@ export class TaskScheduler {
      * 已处于调度中的作业不重复重建，避免启动期 ready() 已排程后再被 onStart 二次重建 cron。
      */
     restartCronJobs(): void {
+        this.disposed = false;
         for (const task of this.tasks.values()) {
+            this.recoverClaim(task);
             if (!task.enabled || this.cronJobs.has(task.id)) continue;
             // 单任务重排失败（如 tasks.json 手改出非法 cron）只跳过该任务：
             // 中断整轮会让坏任务之后的作业不复活，违背「尽量全恢复」语义。
@@ -309,6 +324,8 @@ export class TaskScheduler {
      * 释放所有 cron 作业。
      */
     dispose(): void {
+        this.disposed = true;
+        for (const id of this.recoveryTimers.keys()) this.clearRecovery(id);
         for (const [id] of this.cronJobs) {
             this.stopCronJob(id);
         }
@@ -367,7 +384,7 @@ export class TaskScheduler {
         getSchedulerContext().log.info(`Heartbeat started: every ${hbConfig.every} (${intervalMs}ms), sessionMode=${sessionMode}, deliveryTargets=${deliveryTargetSummary}`, agentId);
 
         const timer = setInterval(() => {
-            this.executeHeartbeat(agentId, hbConfig).catch(err => {
+            this.executeHeartbeat(agentId, hbConfig, () => this.heartbeatTimers.get(agentId) === timer).catch(err => {
                 getSchedulerContext().log.error(`Heartbeat failed: ${err}`, agentId);
             });
         }, intervalMs);
@@ -393,15 +410,16 @@ export class TaskScheduler {
     /**
      * 执行单个 agent 的心跳 tick。
      */
-    private async executeHeartbeat(agentId: string, hbConfig: HeartbeatConfig): Promise<void> {
+    private async executeHeartbeat(agentId: string, hbConfig: HeartbeatConfig, stillAuthorized = () => true): Promise<void> {
         try {
-            await getSchedulerContext().host.runMaintenanceWork(() => this.executeAdmittedHeartbeat(agentId, hbConfig));
+            await getSchedulerContext().host.runMaintenanceWork(() => this.executeAdmittedHeartbeat(agentId, hbConfig, stillAuthorized));
         } catch (error) {
             if ((error as {code?: string})?.code !== "credential_maintenance") throw error;
         }
     }
 
-    private async executeAdmittedHeartbeat(agentId: string, hbConfig: HeartbeatConfig): Promise<void> {
+    private async executeAdmittedHeartbeat(agentId: string, hbConfig: HeartbeatConfig, stillAuthorized: () => boolean): Promise<void> {
+        if (!stillAuthorized()) return;
         const heartbeatMdPath = join(getSchedulerContext().paths.agentDir(agentId), "HEARTBEAT.md");
 
         let content: string;
@@ -441,6 +459,7 @@ export class TaskScheduler {
         const sourceId = safeAgentId === agentId
             ? `heartbeat-${safeAgentId}`
             : `heartbeat-${safeAgentId}-${createHash("sha256").update(agentId).digest("hex").slice(0, 8)}`;
+        if (!stillAuthorized()) return;
         const result = await this.runJob({
             source: "heartbeat",
             sourceId,
@@ -451,9 +470,10 @@ export class TaskScheduler {
             scheduleKind: "heartbeat",
             newBranchEachRun: hbConfig.newBranchEachRun,
             deliveryTargets: canonicalizeDeliveryTargets(hbConfig.deliveryTargets),
+            heartbeatAuthorized: stillAuthorized,
         });
 
-        if (hbConfig.sessionMode === "singleSession" && result.sessionId) {
+        if (stillAuthorized() && hbConfig.sessionMode === "singleSession" && result.sessionId) {
             this.heartbeatSessionIds.set(agentId, result.sessionId);
         }
     }
@@ -463,80 +483,99 @@ export class TaskScheduler {
     /**
      * 手动/定时触发立即执行任务。
      */
-    async executeTask(taskId: string): Promise<void> {
+    async executeTask(taskId: string, occurrenceId?: string): Promise<void> {
         const task = this.tasks.get(taskId);
         if (!task) throw new Error(`Task ${taskId} not found`);
         try {
             await getSchedulerContext().host.runMaintenanceWork(async () => {
-                try { await this.executeAdmittedTask(task); }
+                try { await this.executeAdmittedTask(task, occurrenceId); }
                 finally { await this.persistChain; }
             });
         } catch (error) {
             if ((error as {code?: string})?.code !== "credential_maintenance") throw error;
-            this.retryOverdueAt(task, 60_000);
+            if (task.occurrence?.state === "claimed") this.recoverClaim(task, 60_000);
+            else this.retryOverdueAt(task, 60_000);
         }
     }
 
-    private async executeAdmittedTask(task: ScheduledTask): Promise<void> {
-        const executionTarget = normalizePersistedTask(task).executionTarget;
-        const deliveryTargets = canonicalizeDeliveryTargets(task.deliveryTargets);
-        const logAgentId = executionTarget.type === "newSession"
-            ? executionTarget.agentId
-            : decodeSessionId(executionTarget.sessionId)?.agentId;
+    private recoverClaim(task: ScheduledTask, delay = 0): void {
+        if (this.disposed || task.occurrence?.state !== "claimed" || this.claimingAt.has(task.id) ||
+            this.recoveryTimers.has(task.id) || getSchedulerContext().agents.isExtensionDisabled("scheduler") ||
+            getSchedulerContext().agents.isExtensionDisabled("scheduler", this.shardOf(task))) return;
+        // Independent of cron timers: replacing a cron job must not erase claim recovery.
+        const timer = setTimeout(() => {
+            this.recoveryTimers.delete(task.id);
+            if (!this.disposed && this.tasks.get(task.id) === task && task.occurrence?.state === "claimed")
+                void this.executeTask(task.id, task.occurrence.id).catch(error =>
+                    getSchedulerContext().log.warn(`Scheduler occurrence recovery: ${String(error)}`));
+        }, delay);
+        timer.unref?.();
+        this.recoveryTimers.set(task.id, timer);
+    }
 
-        getSchedulerContext().log.info(`Task triggered manually/scheduled: ${task.id}`, logAgentId);
-        if (task.scheduleKind === 'at') {
-            // An overdue one-shot will be recovered on startup. Commit its consumed
-            // state before any prompt or external delivery so an uncertain run cannot replay.
-            if (this.claimingAt.has(task.id)) return;
-            const claim = { cancelled: false };
-            this.claimingAt.set(task.id, claim);
-            const previousRun = task.lastRun;
-            const previousEnabled = task.enabled;
-            const shard = this.shardOf(task);
-            task.lastRun = formatTimestamp();
-            task.enabled = false;
-            this.stopCronJob(task.id);
+    private clearRecovery(taskId: string): void {
+        const timer = this.recoveryTimers.get(taskId);
+        if (timer) clearTimeout(timer);
+        this.recoveryTimers.delete(taskId);
+    }
+
+    private async executeAdmittedTask(task: ScheduledTask, occurrenceId?: string): Promise<void> {
+        if (this.disposed || this.claimingAt.has(task.id) || this.tasks.get(task.id) !== task) return;
+        const ctx = getSchedulerContext();
+        const shard = this.shardOf(task);
+        if (ctx.agents.isExtensionDisabled("scheduler") || ctx.agents.isExtensionDisabled("scheduler", shard)) return;
+        const previous = task.occurrence;
+        const recovering = previous?.state === "claimed" && occurrenceId === previous.id;
+        if (previous?.state === "claimed" && !recovering) { this.recoverClaim(task); return; }
+        const id = occurrenceId ?? randomUUID();
+        if (previous?.state === "consumed" && previous.id === id) return;
+        const claim = { cancelled: false };
+        this.claimingAt.set(task.id, claim);
+        const priorRun = task.lastRun, priorEnabled = task.enabled;
+        const occurrence = recovering ? previous! : { id, state: "claimed" as const };
+        const authorized = () => !this.disposed && !claim.cancelled && this.tasks.get(task.id) === task &&
+            task.occurrence === occurrence && !ctx.agents.isExtensionDisabled("scheduler") &&
+            !ctx.agents.isExtensionDisabled("scheduler", shard);
+        const persistOccurrence = async () => {
             this.markShardDirty(shard);
-            try {
-                await this.persist(shard);
-            } catch (error) {
-                // No work has been admitted yet. Restore and retry the still-authorized
-                // occurrence, without undoing an explicit concurrent edit/disable/remove.
-                if (!claim.cancelled && this.tasks.get(task.id) === task) {
-                    task.enabled = previousEnabled;
-                    if (previousRun === undefined) delete task.lastRun;
-                    else task.lastRun = previousRun;
-                    this.markShardDirty(shard);
-                    this.persist();
-                    if (previousEnabled) {
-                        this.startCronJob(task);
-                        this.retryOverdueAt(task, 60_000);
+            await this.persist(shard);
+        };
+        try {
+            if (!recovering) {
+                task.occurrence = occurrence;
+                task.lastRun = formatTimestamp();
+                if (task.scheduleKind === "at") { task.enabled = false; this.stopCronJob(task.id); }
+                try { await persistOccurrence(); }
+                catch (error) {
+                    // Admission has not started. Restore only the unmodified claim.
+                    if (authorized()) {
+                        task.occurrence = previous;
+                        task.enabled = priorEnabled;
+                        if (priorRun === undefined) delete task.lastRun;
+                        else task.lastRun = priorRun;
+                        this.markShardDirty(shard);
+                        this.persist();
+                        if (priorEnabled && task.scheduleKind === "at") {
+                            this.startCronJob(task); this.retryOverdueAt(task, 60_000);
+                        }
                     }
+                    throw error;
                 }
-                throw error;
-            } finally {
-                this.claimingAt.delete(task.id);
             }
-            if (claim.cancelled || this.tasks.get(task.id) !== task) return;
-        } else {
-            task.lastRun = formatTimestamp();
-            this.markShardDirty(this.shardOf(task));
-            this.persist();
+            if (recovering) await persistOccurrence();
+            if (!authorized()) return;
+            await this.runJob({
+                source: "task", sourceId: task.id, sourceName: task.name,
+                executionTarget: normalizePersistedTask(task).executionTarget,
+                prompt: task.payloadText,
+                sessionName: task.name || (task.payloadText.length > 50 ? task.payloadText.slice(0, 50) + "..." : task.payloadText),
+                scheduleKind: task.scheduleKind, newBranchEachRun: task.newBranchEachRun,
+                cron: task.cron, deliveryTargets: canonicalizeDeliveryTargets(task.deliveryTargets),
+                occurrence: { record: occurrence, authorized, persist: persistOccurrence, recovering },
+            });
+        } finally {
+            this.claimingAt.delete(task.id);
         }
-
-        await this.runJob({
-            source: "task",
-            sourceId: task.id,
-            sourceName: task.name,
-            executionTarget,
-            prompt: task.payloadText,
-            sessionName: task.name || (task.payloadText.length > 50 ? task.payloadText.slice(0, 50) + "..." : task.payloadText),
-            scheduleKind: task.scheduleKind,
-            newBranchEachRun: task.newBranchEachRun,
-            cron: task.cron,
-            deliveryTargets,
-        });
     }
 
     // ─── 通用作业执行器 ────────────────────────────────────────
@@ -574,7 +613,7 @@ export class TaskScheduler {
         return { type: "newSession", agentId };
     }
 
-    private markSessionOrigin(sessionId: string, origin: {
+    private async markSessionOrigin(sessionId: string, origin: {
         source: "task" | "heartbeat";
         sourceId: string;
         sourceName: string;
@@ -592,7 +631,7 @@ export class TaskScheduler {
             executedAt: origin.executedAt ?? "",
         };
         const ctx = getSchedulerContext();
-        void ctx.sessions.setOrigin(sessionId, "scheduler", { ...taskInfo }).catch((error) => {
+        await ctx.sessions.setOrigin(sessionId, "scheduler", { ...taskInfo }).catch((error) => {
             // 落盘失败不阻断任务执行
             ctx.log.warn(`Failed to persist scheduler origin mark for ${sessionId}: ${error}`);
         });
@@ -613,6 +652,8 @@ export class TaskScheduler {
         deliveryTargets: ScheduledTask["deliveryTargets"];
         /** 复用会话时是否先清空上下文（同会话 id，从新分支开始）；仅 existingSession 路径生效，缺省视为 true */
         newBranchEachRun?: boolean;
+        occurrence?: { record: NonNullable<ScheduledTask["occurrence"]>; authorized: () => boolean; persist: () => Promise<void>; recovering: boolean };
+        heartbeatAuthorized?: () => boolean;
     }): Promise<{ sessionId?: string }> {
         const { source, sourceId, sourceName, prompt, sessionName, scheduleKind, cron, deliveryTargets } = params;
 
@@ -623,25 +664,62 @@ export class TaskScheduler {
         let resultSnippet = "";
         let errorMsg = "";
         let resolvedAgentId = "";
+        const occurrence = params.occurrence;
+        // For heartbeat each tick is independent, never replay missed intervals.
+        const requestId = `scheduler:${sourceId}:${occurrence?.record.id ?? randomUUID()}`;
+        let identity: ScheduledInputIdentity | undefined;
+        let occupied = false;
+        let claimPrepared = true;
+        const authorized = () => occurrence ? occurrence.authorized() : !this.disposed &&
+            !ctx.agents.isExtensionDisabled("scheduler", resolvedAgentId || undefined) &&
+            (source !== "heartbeat" || ((params.heartbeatAuthorized?.() ?? true) &&
+                !ctx.agents.isExtensionDisabled("scheduler") &&
+                (!resolvedAgentId || ctx.agents.has(resolvedAgentId))));
+        async function beginPreparation() {
+            if (!authorized()) return false;
+            if (occurrence) {
+                occurrence.record.preparing = true;
+                claimPrepared = false;
+                await occurrence.persist();
+                claimPrepared = true;
+            }
+            return authorized();
+        }
 
         try {
+            if (occurrence?.recovering && occurrence.record.preparing && !occurrence.record.identity) {
+                throw new Error("Session preparation was interrupted; not repeated without exact identity.");
+            }
+            if (!authorized()) return {};
             const resolved = await this.resolveExecutionTarget(params.executionTarget);
             resolvedAgentId = resolved.agentId;
+            if (!authorized()) return {};
 
-            if (resolved.mode === "newSession") {
+            if (occurrence?.record.identity && occurrence.record.sessionId) {
+                // The persisted exact branch is the only recovery destination; never create/reset again.
+                sessionId = occurrence.record.sessionId;
+                identity = occurrence.record.identity;
+                if (this.occupiedSessionIds.has(sessionId)) throw new Error("Session is currently busy");
+                this.occupiedSessionIds.add(sessionId);
+                occupied = true;
+            } else if (resolved.mode === "newSession") {
+                if (!await beginPreparation()) return {};
                 sessionId = await ctx.sessions.new(resolved.agentId);
+                if (!authorized()) return {};
 
                 if (source === "heartbeat") {
                     this.heartbeatSessionIds.set(resolved.agentId, sessionId);
                 }
 
                 await ctx.sessions.updateMeta(sessionId, { title: sessionName, titleSet: true });
+                if (!authorized()) return {};
             } else {
                 sessionId = resolved.sessionId!;
                 if (this.occupiedSessionIds.has(sessionId)) {
                     throw new Error("Session is currently busy");
                 }
                 this.occupiedSessionIds.add(sessionId);
+                occupied = true;
                 try {
                     const sessionObj = await ctx.sessions.ensure(sessionId);
                     const info = (await ctx.sessions.info(sessionId)) as Record<string, unknown> | undefined;
@@ -652,15 +730,28 @@ export class TaskScheduler {
                     const interactiveMap = await ctx.host.contracts.getInteractiveTools(resolved.agentId);
                     const interactiveNames = new Set(Object.keys(interactiveMap));
                     const branch = await ctx.sessions.withDockedBranchDocs(sessionId, async (_harness, branchConvId) => branchConvId);
-                    const entries = branch === undefined ? undefined : await ctx.sessions.branchEntries(resolved.agentId, branch as ConversationId);
-                    if (entries && ctx.sessions.isInteractiveHang(entries, interactiveNames)) {
+                    // Capture exact transcript identity BEFORE inspecting interactive
+                    // entries. A user question committed after that snapshot must
+                    // invalidate native reset/submission, even if the run is idle.
+                    identity = await ctx.sessions.getScheduledInputIdentity(sessionId, requestId);
+                    if (!identity || identity.expectedBranchId !== branch) throw new Error("Scheduled input target changed during preflight");
+                    if (!authorized()) return {};
+                    const entries = await ctx.sessions.branchEntries(resolved.agentId, branch as ConversationId);
+                    if (!entries) throw new Error("Scheduled input transcript unavailable");
+                    if (ctx.sessions.isInteractiveHang(entries, interactiveNames)) {
                         throw new Error("Session 正在等待用户输入，已拒绝注入定时任务");
                     }
+                    if (!authorized()) return {};
                     if (params.newBranchEachRun !== false) {
-                        await ctx.sessions.reset(sessionId);
+                        if (!await beginPreparation()) return {};
+                        // The host rechecks idle + branch/head and writes native reset atomically.
+                        // Never abort a human turn that started during persistence.
+                        identity = await ctx.sessions.resetScheduledInput(sessionId, identity, authorized);
+                        if (!authorized()) return {};
                     }
                 } catch (err) {
                     this.occupiedSessionIds.delete(sessionId);
+                    occupied = false;
                     throw err;
                 }
             }
@@ -678,57 +769,93 @@ export class TaskScheduler {
                 throw new Error("Session initialization failed");
             }
 
-            if (resolved.mode === "newSession" || source === "heartbeat") {
-                this.markSessionOrigin(sessionId, originInfo);
+            if (!authorized()) return {};
+            if (!occurrence?.record.identity && (resolved.mode === "newSession" || source === "heartbeat")) {
+                // Scope verification must see the origin before admission.
+                await this.markSessionOrigin(sessionId, originInfo);
             }
-            const receipt = await ctx.sessions.prompt(sessionId, prompt);
-            if (receipt.submission.status === "unanswered") throw new Error(receipt.submission.reason);
-            resultSnippet = (receipt.answerText ?? "").slice(0, 500);
+            if (!authorized()) return {};
+            // For existing sessions identity came from the inspected branch (or native reset);
+            // do not recapture a different branch here.
+            if (!identity) identity = await ctx.sessions.getScheduledInputIdentity(sessionId, requestId);
+            if (!identity) throw new Error("Scheduled input target no longer exists");
+            if (occurrence && !occurrence.record.identity) {
+                if (!authorized()) return {};
+                occurrence.record.sessionId = sessionId;
+                occurrence.record.identity = identity;
+                claimPrepared = false;
+                await occurrence.persist();
+                claimPrepared = true;
+            }
+            if (occurrence && !occurrence.authorized()) return {};
+            const prior = await ctx.sessions.readScheduledInput(sessionId, identity);
+            if (prior.state === "unknown") throw new Error("Scheduled input admission could not be verified; not replayed");
+            if (prior.state === "absent") {
+                if (occurrence && !occurrence.authorized()) return {};
+                await ctx.sessions.submitScheduledInput(sessionId, {
+                    ...identity, content: prompt, source: { kind: "schedule", id: sourceId, title: (sourceName || sourceId).slice(0, 512) },
+                }, authorized);
+            }
+            const settled = await ctx.sessions.waitScheduledInput(sessionId, identity);
+            if (settled.state !== "present") throw new Error("Scheduled input settlement could not be verified");
+            const receipt = settled.receipt.submission;
+            if (receipt.status !== "done") throw new Error(receipt.status === "unanswered" ? receipt.reason : "Scheduled input not settled");
+            resultSnippet = (settled.answerText ?? "").slice(0, 500);
         } catch (err) {
             status = "FAIL";
             errorMsg = err instanceof Error ? err.message : String(err);
             ctx.log.error(`Job execution failed: ${err}`, resolvedAgentId);
             throw err;
         } finally {
-            if (params.executionTarget?.type === "existingSession" && sessionId) {
+            if (occupied && sessionId) {
                 this.occupiedSessionIds.delete(sessionId);
             }
-            const duration = Date.now() - startTime;
-            const startStr = formatTimestamp(new Date(startTime));
-            const deliverySource = source === "heartbeat" ? "heartbeat" : "job";
-            const deliveryResults = await deliveryDispatcher.dispatch(deliveryTargets, {
-                source: deliverySource,
-                sourceId,
-                sourceName,
-                agentId: resolvedAgentId,
-                sessionId: sessionId || undefined,
-                executionStatus: status,
-                resultSnippet: resultSnippet.slice(0, 500) || "(empty)",
-                error: errorMsg || undefined,
-            });
+            // Record consumption durably before any independent notification/email. A crash
+            // beyond this boundary may lose a notification, never replay an uncertain one.
+            // Heartbeats have no durable claim, but a stopped/replaced timer or
+            // revoked extension must not emit a false success (or notification).
+            if (!occurrence ? (source !== "heartbeat" || authorized()) : (claimPrepared && occurrence.authorized())) {
+                if (occurrence) {
+                    occurrence.record.state = "consumed";
+                    await occurrence.persist();
+                }
+                const duration = Date.now() - startTime;
+                const startStr = formatTimestamp(new Date(startTime));
+                const deliverySource = source === "heartbeat" ? "heartbeat" : "job";
+                const deliveryResults = await deliveryDispatcher.dispatch(deliveryTargets, {
+                    source: deliverySource,
+                    sourceId,
+                    sourceName,
+                    agentId: resolvedAgentId,
+                    sessionId: sessionId || undefined,
+                    executionStatus: status,
+                    resultSnippet: resultSnippet.slice(0, 500) || "(empty)",
+                    error: errorMsg || undefined,
+                });
 
-            const logData: any = {
-                source: deliverySource,
-                sourceId,
-                sourceName,
-                agentId: resolvedAgentId,
-                executionTarget: params.executionTarget,
-                status,
-                executionStatus: status,
-                deliveryTargets,
-                deliveryResults,
-                start: startStr,
-                durationMs: duration,
-                kind: scheduleKind,
-                cron: cron || "",
-                prompt,
-            };
+                const logData: any = {
+                    source: deliverySource,
+                    sourceId,
+                    sourceName,
+                    agentId: resolvedAgentId,
+                    executionTarget: params.executionTarget,
+                    status,
+                    executionStatus: status,
+                    deliveryTargets,
+                    deliveryResults,
+                    start: startStr,
+                    durationMs: duration,
+                    kind: scheduleKind,
+                    cron: cron || "",
+                    prompt,
+                };
 
-            if (sessionId) logData.sessionId = sessionId;
-            if (status === "OK") logData.result = resultSnippet.slice(0, 500) || "(empty)";
-            if (status === "FAIL") logData.error = errorMsg;
+                if (sessionId) logData.sessionId = sessionId;
+                if (status === "OK") logData.result = resultSnippet.slice(0, 500) || "(empty)";
+                if (status === "FAIL") logData.error = errorMsg;
 
-            taskLogger.log(sourceId, logData);
+                taskLogger.log(sourceId, logData);
+            }
         }
 
         return sessionId ? { sessionId } : {};
@@ -757,9 +884,9 @@ export class TaskScheduler {
         const timezone = task.scheduleKind === "cron" ? resolveCronTimezone(task.cronTz) : undefined;
         const job = cron.schedule(
             task.cron,
-            () => {
+            (context) => {
                 if (!task.enabled || this.tasks.get(task.id) !== task) return;
-                this.executeTask(task.id).catch(err => {
+                this.executeTask(task.id, `due:${task.scheduleKind === "at" ? Math.floor(Date.parse(task.scheduleAt) / 60_000) * 60_000 : context.date.getTime()}`).catch(err => {
                     // 已在 executeTask 中记录日志
                 });
             },
@@ -778,7 +905,7 @@ export class TaskScheduler {
             !Number.isFinite(due) || due > Date.now() || !(previous < due) || this.deferredAtTimers.has(task.id)) return;
         const timer = setTimeout(() => {
             this.deferredAtTimers.delete(task.id);
-            if (task.enabled && this.tasks.get(task.id) === task) void this.executeTask(task.id).catch(() => {});
+            if (task.enabled && this.tasks.get(task.id) === task) void this.executeTask(task.id, `due:${due}`).catch(() => {});
         }, delayMs);
         timer.unref?.();
         this.deferredAtTimers.set(task.id, timer);

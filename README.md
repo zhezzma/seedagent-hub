@@ -1,6 +1,6 @@
 # SeedAgent Extension Hub
 
-SeedAgent 官方与社区扩展中心，采用**单分支 `main` 纯源码仓库**（零编译产物提交，零 `packages/sdk` 重复副本）。全部 **41 个官方扩展**均托管于此，并通过 GitHub Actions 自动构建发布到 GitHub Releases：
+SeedAgent 官方与社区扩展中心，采用**单分支 `main` 纯源码仓库**（零编译产物提交，零 `packages/sdk` 重复副本）。全部 **43 个官方扩展**均托管于此，并通过 GitHub Actions 自动构建发布到 GitHub Releases：
 
 - **开发/测试滚动预发布标签 `hub-build-latest`**：每次推送 `main` 或由 `seedagent` 主仓触发 `seedagent-updated` 后自动覆盖更新；
 - **正式版本标签 `v*`**：推送 `v*` tag 或手动触发 `release.yml` 发布正式 Release；
@@ -16,7 +16,7 @@ SeedAgent 官方与社区扩展中心，采用**单分支 `main` 纯源码仓库
 ```text
 seedagent-hub/
 ├── src/
-│   ├── extensions/<id>/           # 41 个官方扩展源码（0 条宿主 @/ 引用）
+│   ├── extensions/<id>/           # 43 个官方扩展源码（0 条宿主 @/ 引用）
 │   └── shared/                    # 17 个扩展侧共享助手（构建时由 esbuild 按需内联，
 │                                  #   含 model-selection.ts、vendor-status-routes.ts、
 │                                  #   npm-closure-install.ts）及 src/shared/ui/（4 个共享
@@ -24,7 +24,7 @@ seedagent-hub/
 │                                  #   SessionModelOverrideField、VendorOnlySettingsView）
 ├── scripts/
 │   ├── sync-sdk.mjs               # 从 ../seedagent/packages/sdk（或 SEEDAGENT_DIR）同步 @seedagent/sdk
-│   ├── build-official.mjs         # 进程内并发构建 41 个扩展并打确定性 dist/<id>.tgz 包
+│   ├── build-official.mjs         # 进程内并发构建 43 个扩展并打确定性 dist/<id>.tgz 包
 │   └── gen-index.mjs              # 无状态生成 format: 1 多版本 dist/index.json（仅认 GitHub Releases）
 ├── tests/
 │   ├── extensions/<id>/           # 扩展独立单测（零依赖 seedagent 源码）
@@ -43,7 +43,7 @@ seedagent-hub/
 
 ---
 
-## 官方扩展清单（41 个 / 8 大分类）
+## 官方扩展清单（43 个 / 8 大分类）
 
 | 分类 | 数量 | 扩展 ID |
 |---|---:|---|
@@ -54,7 +54,9 @@ seedagent-hub/
 | `integrations` | 3 | `acp-agents`, `mcp-server`, `rea` |
 | `memory` | 2 | `context-compressor`, `memory` |
 | `security` | 3 | `permission-gate`, `secret-vault`, `shell-gate` |
-| `utilities` | 9 | `agent-desktop`, `external-links`, `hooks`, `judge`, `key-rotator`, `notify`, `status`, `tunnel`, `vercel-labs-skills` |
+| `utilities` | 11 | `agent-desktop`, `external-links`, `hooks`, `judge`, `key-rotator`, `notify`, `status`, `tunnel`, `vercel-labs-skills`, `web-fetch`, `web-search` |
+
+网页搜索和网页读取已从宿主内置工具移至 [`web-search`](src/extensions/web-search/readme.md) 与 [`web-fetch`](src/extensions/web-fetch/readme.md) 官方扩展。更新宿主后安装扩展，分别在设置中配置 Tavily、Keenable 或混合搜索，以及网页读取专用 HTTP/HTTPS 代理；旧配置不自动迁移。
 
 ---
 
@@ -75,7 +77,7 @@ npm run typecheck
 # 4. 运行全量单元测试
 npm test
 
-# 5. 并发构建全部 41 个官方扩展并生成确定性 dist/<id>.tgz
+# 5. 并发构建全部 43 个官方扩展并生成确定性 dist/<id>.tgz
 npm run build
 
 # 增量构建指定扩展（保留其余 official-manifest.json 条目）
@@ -174,7 +176,7 @@ npx seedagent-build-ext --ext ./src/extensions/my-plugin --out ./dist/extensions
 
 - **滚动预发布（开发/测试）`ci.yml`**：
   - 触发源：推送 `main`、手动 `workflow_dispatch`，或 `zhezzma/seedagent` 推送 `main` 后经 `trigger-seedagent-hub.yml`（`SEEDAGENTHUB_TOKEN`）发出的 `repository_dispatch: seedagent-updated`。
-  - 自动创建/原地移动 `hub-build-latest` tag 至当前 commit，调用 `_build-and-publish.yml` 覆盖上传全量 41 个 `dist/<id>.tgz` 与 `dist/index.json`（零下载空窗，同版本 `integrity` 变更即可触发客户端热更新）。
+  - 自动创建/原地移动 `hub-build-latest` tag 至当前 commit，调用 `_build-and-publish.yml` 覆盖上传全量 43 个 `dist/<id>.tgz` 与 `dist/index.json`（零下载空窗，同版本 `integrity` 变更即可触发客户端热更新）。
 - **正式发版 `release.yml`**：
   - 触发源：推送 `v*` tag 或手动 `workflow_dispatch`（指定 `tag_name`）。
   - 创建对应 GitHub Release 并调用 `_build-and-publish.yml` 上传资产。
@@ -185,6 +187,6 @@ npx seedagent-build-ext --ext ./src/extensions/my-plugin --out ./dist/extensions
   1. 检出 `seedagent-hub` 与 `zhezzma/seedagent@main`（至 `.seedagent`）
   2. `node scripts/sync-sdk.mjs` 并删除 `.seedagent`
   3. `npm ci` → `npm run build:sdk` → `npm run typecheck` → `npm test`
-  4. `node scripts/build-official.mjs`（产出 41 个确定性 `dist/<id>.tgz`）
+  4. `node scripts/build-official.mjs`（产出 43 个确定性 `dist/<id>.tgz`）
   5. `node scripts/gen-index.mjs`（生成 `./<id>.tgz` 相对路径 + `sha256` SRI 的 `dist/index.json`）
   6. `softprops/action-gh-release@v3` 覆盖上传 `dist/*.tgz` 与 `dist/index.json` 到目标 Release。

@@ -7,6 +7,8 @@ import { changeEventSourceEnabled, handleExternalFamiliarEvent } from "./event-i
 import { applyUpsertActivityTask, applyDeleteActivityTask } from "./activity-tasks.js";
 import { readFamiliarWakePlans, type FamiliarWakeInput } from "./wake.js";
 import { Hono, type Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { FamiliarDocumentConflict,isFamiliarDocumentId,readFamiliarDocument,writeFamiliarDocument } from "./document-store.js";
 import { fail, reply } from "@seedagent/sdk";
 import {
     applyAppendStep,
@@ -18,7 +20,6 @@ import {
 } from "./activity-store.js";
 import {
     normalizeAvatarId,
-    normalizeFamiliarInstructions,
     normalizeFamiliarName,
     readFamiliarConfig,
     sanitizeCustomAvatar,
@@ -27,15 +28,10 @@ import {
 import { getFamiliarContext } from "./ctx.js";
 import { removeFileFromLedger, resolveRegisteredFamiliarFile } from "./file-store.js";
 import {
-    appendMemoryFact,
     listFamiliarMemoryRecords,
-    upsertFamiliarMemoryRecord,
-    deleteFamiliarMemoryRecord,
-    deleteSceneDoc,
     readMemoryDoc,
     readMemoryOverview,
     searchFamiliarMemory,
-    writeMemoryDoc,
 } from "./memory-store.js";
 import {
     broadcastFamiliarState,
@@ -46,8 +42,9 @@ import {
     isFamiliarSessionAlive,
     listUserFacingAgents,
     rebindFamiliarAgent,
+    refreshFamiliarIdentity,
 } from "./session-manager.js";
-import type { ActivityStatus, ActivityStepKind, ActivityTaskStatus, ActivityTaskSource, FamiliarActivity, FamiliarConfig, FamiliarMemoryKind } from "./types.js";
+import type { ActivityStatus, ActivityStepKind, ActivityTaskStatus, ActivityTaskSource, FamiliarActivity, FamiliarConfig } from "./types.js";
 
 async function readJsonBody(c: Context): Promise<Record<string, unknown>> {
     try {
@@ -62,9 +59,6 @@ async function readJsonBody(c: Context): Promise<Record<string, unknown>> {
 
 function buildProfilePatch(body: Record<string, unknown>): Partial<FamiliarConfig> {
     const patch: Partial<FamiliarConfig> = {};
-    if (typeof body.name === "string") {
-        patch.name = normalizeFamiliarName(body.name);
-    }
     if (typeof body.avatarId === "string") {
         patch.avatarId = normalizeAvatarId(body.avatarId);
     }
@@ -79,9 +73,6 @@ function buildProfilePatch(body: Record<string, unknown>): Partial<FamiliarConfi
             }
             patch.customAvatar = cleaned;
         }
-    }
-    if (typeof body.instructions === "string") {
-        patch.instructions = normalizeFamiliarInstructions(body.instructions);
     }
     if (typeof body.memorySyncEnabled === "boolean") {
         patch.memorySyncEnabled = body.memorySyncEnabled;
@@ -115,10 +106,9 @@ export function createFamiliarRoutes(): Hono {
             const agentId = typeof body.agentId === "string" ? body.agentId.trim() : undefined;
             const ensured = await ensureFamiliarSession({
                 ...(agentId ? { agentId } : {}),
-                ...(patch.name !== undefined ? { name: patch.name } : {}),
+                ...(typeof body.name === "string" ? { name: normalizeFamiliarName(body.name) } : {}),
                 ...(patch.avatarId !== undefined ? { avatarId: patch.avatarId } : {}),
                 ...(patch.customAvatar !== undefined ? { customAvatar: patch.customAvatar } : {}),
-                ...(patch.instructions !== undefined ? { instructions: patch.instructions } : {}),
             });
             const state = await buildFamiliarStatePayload({
                 includeMemory: true,
@@ -142,16 +132,6 @@ export function createFamiliarRoutes(): Hono {
             const body = await readJsonBody(c);
             const patch = buildProfilePatch(body);
             const next = writeFamiliarConfig(patch, ctx);
-            if (next.sessionId && next.boundAgentId && (await isFamiliarSessionAlive(next.sessionId, next.boundAgentId, ctx))) {
-                try {
-                    await ctx.sessions.updateMeta(next.sessionId, {
-                        title: next.name,
-                        titleSet: true,
-                    });
-                } catch {
-                    // best effort
-                }
-            }
             const state = await broadcastFamiliarState(ctx);
             return reply(c, { config: next, state });
         } catch (err) {
@@ -266,10 +246,8 @@ export function createFamiliarRoutes(): Hono {
                 const ensured = await ensureFamiliarSession(
                     {
                         agentId: requestedAgentId,
-                        ...(patch.name !== undefined ? { name: patch.name } : {}),
                         ...(patch.avatarId !== undefined ? { avatarId: patch.avatarId } : {}),
                         ...(patch.customAvatar !== undefined ? { customAvatar: patch.customAvatar } : {}),
-                        ...(patch.instructions !== undefined ? { instructions: patch.instructions } : {}),
                     },
                     ctx,
                 );
@@ -289,16 +267,6 @@ export function createFamiliarRoutes(): Hono {
             }
 
             const updated = writeFamiliarConfig(patch, ctx);
-            if (updated.sessionId && updated.boundAgentId && (await isFamiliarSessionAlive(updated.sessionId, updated.boundAgentId, ctx))) {
-                try {
-                    await ctx.sessions.updateMeta(updated.sessionId, {
-                        title: updated.name,
-                        titleSet: true,
-                    });
-                } catch {
-                    // ignore
-                }
-            }
             await broadcastFamiliarState(ctx);
             const full = await buildFamiliarStatePayload({ includeMemory: true, includeCapabilities: true }, ctx);
             return reply(c, {
@@ -544,24 +512,38 @@ export function createFamiliarRoutes(): Hono {
         }
     });
 
+    app.get("/documents/:id", (c) => {
+        try {
+            const id = c.req.param("id");
+            if (!isFamiliarDocumentId(id)) return fail(c,"Unknown familiar document",404);
+            readFamiliarConfig();
+            return reply(c,readFamiliarDocument(id));
+        } catch (err) { return fail(c,err instanceof Error ? err.message : String(err),500); }
+    });
+    app.put("/documents/:id", bodyLimit({maxSize: 1024 * 1024}), async (c) => {
+        try {
+            const id = c.req.param("id");
+            if (!isFamiliarDocumentId(id)) return fail(c,"Unknown familiar document",404);
+            const body = await readJsonBody(c);
+            if (typeof body.content !== "string" || typeof body.revision !== "string") return fail(c,"Content and revision are required",400);
+            const ctx = getFamiliarContext();
+            readFamiliarConfig(ctx);
+            const saved = writeFamiliarDocument(id,body.content,body.revision,ctx);
+            if (id === "identity") {
+                // Document commit is authoritative. A best-effort projection cannot roll back a durable edit.
+                try { await refreshFamiliarIdentity(ctx);
+                } catch { ctx.log.warn("[familiar] identity saved; state refresh required"); }
+            }
+            return reply(c,saved);
+        } catch (err) {
+            return fail(c,err instanceof Error ? err.message : String(err),err instanceof FamiliarDocumentConflict ? 409 : 400);
+        }
+    });
+
     app.get("/memory/records", (c) => {
         try { return reply(c, { records: listFamiliarMemoryRecords() }); }
         catch (err) { return fail(c, String(err), 500); }
     });
-    app.post("/memory/records", async (c) => {
-        try {
-            const body = await readJsonBody(c);
-            const record = await upsertFamiliarMemoryRecord({ kind: body.kind as FamiliarMemoryKind, topic: String(body.topic ?? ""), key: String(body.key ?? ""), content: String(body.content ?? "") });
-            return reply(c, { record, overview: readMemoryOverview() });
-        } catch (err) { return fail(c, String(err), 400); }
-    });
-    app.delete("/memory/records/:id", async (c) => {
-        try {
-            if (!await deleteFamiliarMemoryRecord(c.req.param("id"))) return fail(c, "记录不存在", 404);
-            return reply(c, { deleted: true, overview: readMemoryOverview() });
-        } catch (err) { return fail(c, String(err), 400); }
-    });
-
     app.get("/memory/search", async (c) => {
         try {
             const q = (c.req.query("q") ?? "").trim();
@@ -576,61 +558,11 @@ export function createFamiliarRoutes(): Hono {
 
     app.get("/memory/doc", async (c) => {
         try {
-            const target = c.req.query("target") === "scene" ? "scene" : "persona";
+            if (c.req.query("target") !== "scene") return fail(c, "Only historical scenes are available here", 400);
             const filename = c.req.query("filename");
-            const doc = await readMemoryDoc(target, filename);
+            const doc = await readMemoryDoc("scene", filename);
             if (!doc.ok) return fail(c, doc.error, 400);
             return reply(c, doc);
-        } catch (err) {
-            return fail(c, err instanceof Error ? err.message : String(err), 500);
-        }
-    });
-
-    app.put("/memory/doc", async (c) => {
-        try {
-            const body = await readJsonBody(c);
-            const target = body.target === "scene" ? "scene" : "persona";
-            const filename = typeof body.filename === "string" ? body.filename : undefined;
-            const content = typeof body.content === "string" ? body.content : "";
-            const saved = await writeMemoryDoc(target, content, filename);
-            if (!saved.ok) return fail(c, saved.error, 400);
-            return reply(c, {
-                ok: true,
-                path: saved.path,
-                overview: readMemoryOverview(),
-            });
-        } catch (err) {
-            return fail(c, err instanceof Error ? err.message : String(err), 500);
-        }
-    });
-
-    app.post("/memory/remember", async (c) => {
-        try {
-            const body = await readJsonBody(c);
-            const content = typeof body.content === "string" ? body.content.trim() : "";
-            if (!content) return fail(c, "记忆内容不能为空。", 400);
-            const topic = typeof body.topic === "string" && body.topic.trim() ? body.topic.trim() : "notes";
-            const saved = await appendMemoryFact(content, topic);
-            return reply(c, {
-                ok: true,
-                filePath: saved.filePath,
-                filename: saved.filename,
-                overview: readMemoryOverview(),
-            });
-        } catch (err) {
-            return fail(c, err instanceof Error ? err.message : String(err), 500);
-        }
-    });
-
-    app.delete("/memory/scene/:filename", async (c) => {
-        try {
-            const filename = c.req.param("filename");
-            const res = await deleteSceneDoc(filename);
-            if (!res.ok) return fail(c, res.error, 400);
-            return reply(c, {
-                ok: true,
-                overview: readMemoryOverview(),
-            });
         } catch (err) {
             return fail(c, err instanceof Error ? err.message : String(err), 500);
         }

@@ -1,3 +1,4 @@
+import { scheduledInputFixture } from "../../scheduler/scheduled-input-fixture.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import cron from "node-cron";
 
@@ -141,7 +142,7 @@ describe("scheduler cronTz：TaskScheduler 本体", () => {
         ctx.host.isShuttingDown = () => maintenance;
         ctx.host.runMaintenanceWork = async job => { if (maintenance) throw Object.assign(Error("maintenance"),{code:"credential_maintenance"}); return job(); };
         const prompt = vi.fn(async () => ({sessionId:"agent-1-1",submission:{status:"done"},answerText:"synthetic"}));
-        Object.assign(ctx.sessions,{new:vi.fn(async()=>"agent-1-1"),updateMeta:vi.fn(async()=>{}),setOrigin:vi.fn(async()=>{}),prompt});
+        Object.assign(ctx.sessions,{new:vi.fn(async()=>"agent-1-1"),updateMeta:vi.fn(async()=>{}),setOrigin:vi.fn(async()=>{}),...scheduledInputFixture(prompt as any)});
         const log = vi.spyOn(taskLogger,"log").mockImplementation(()=>{});
         const dueMinute = Math.floor(Date.now()/60_000)*60_000;
         const due = {...taskInput({scheduleKind:"at",scheduleAt:new Date(dueMinute+59_000).toISOString()}),id:"due",cron:"0 0 1 1 *",lastRun:new Date(dueMinute-120_000).toISOString()} as ScheduledTask;
@@ -182,7 +183,7 @@ describe("scheduler cronTz：TaskScheduler 本体", () => {
             expect(persisted[0]?.lastRun).toBeDefined();
             return {sessionId:"agent-1-1",submission:{status:"done"},answerText:"fixture"};
         });
-        Object.assign(context.sessions,{new:vi.fn(async()=>"agent-1-1"),updateMeta:vi.fn(async()=>{}),setOrigin:vi.fn(async()=>{}),prompt});
+        Object.assign(context.sessions,{new:vi.fn(async()=>"agent-1-1"),updateMeta:vi.fn(async()=>{}),setOrigin:vi.fn(async()=>{}),...scheduledInputFixture(prompt as any)});
         const log=vi.spyOn(taskLogger,"log").mockImplementation(()=>{});
         const schedulers:TaskScheduler[]=[];
         const restart=async()=>{
@@ -217,7 +218,11 @@ describe("scheduler cronTz：TaskScheduler 本体", () => {
         const prompt = vi.fn(async () => ({sessionId:"agent-1-1",submission:{status:"done"},answerText:"synthetic"}));
         const reset = vi.fn(() => new Promise<void>(resolve=>{release=resolve;}));
         Object.assign(ctx.host,{contracts:{getInteractiveTools:async()=>({})}});
-        Object.assign(ctx.sessions,{info:vi.fn(async()=>({id:"agent-1-1",agentId:"agent-1"})),ensure:vi.fn(async()=>({snapshot:()=>({busy:false})})),withDockedBranchDocs:async(_id:string,cb:Function)=>cb({},1),branchEntries:async()=>[],isInteractiveHang:()=>false,reset,prompt});
+        Object.assign(ctx.sessions,{info:vi.fn(async()=>({id:"agent-1-1",agentId:"agent-1"})),ensure:vi.fn(async()=>({snapshot:()=>({busy:false})})),withDockedBranchDocs:async(_id:string,cb:Function)=>cb({},1),branchEntries:async()=>[],isInteractiveHang:()=>false,reset:vi.fn(async()=>{throw Error("Unsafe reset");}),
+            resetScheduledInput:async(_sid:string,identity:import("@seedagent/sdk").ScheduledInputIdentity,guard?:()=>boolean)=>{
+                if(guard&&!guard())throw Error("Authorization withdrawn");
+                await reset();return {...identity,expectedHeadMarkerId:2,expectedTailEntryId:2};
+            },...scheduledInputFixture(prompt as any)});
         const log = vi.spyOn(taskLogger,"log").mockImplementation(()=>{});
         const scheduler = new TaskScheduler();
         try {
@@ -234,6 +239,146 @@ describe("scheduler cronTz：TaskScheduler 本体", () => {
             expect(prompt).toHaveBeenCalledTimes(1);
             expect(t.enabled).toBe(false);
         } finally { await scheduler.flushAndDispose(); log.mockRestore(); }
+    });
+
+    it.each(["before-target", "preparing", "absent", "done", "unknown", "cancelled"] as const)(
+        "reconciles persisted occurrence %s across two restarts without replay", async (boundary) => {
+            vi.useFakeTimers();
+            const ctx = getSchedulerContext();
+            const record = { ...taskInput({scheduleKind:"at",scheduleAt:new Date(Date.now()-120_000).toISOString()}),
+                id:"crash-due",enabled:false,lastRun:new Date().toISOString(),cron:"0 0 1 1 *",
+                occurrence:{id:"due:1",state:"claimed" as const,
+                    ...(boundary==="before-target"?{}:boundary==="preparing"?{preparing:true as const}:{sessionId:"agent-1-1",identity:{requestId:"scheduler:crash-due:due:1",expectedBranchId:1,expectedSessionCreatedAt:1,expectedAgentCreatedAt:"fixture",expectedHeadMarkerId:null,expectedTailEntryId:null}})},
+            } as ScheduledTask;
+            let stored = [structuredClone(record)];
+            writeAgentTasks.mockImplementation(async (_agentId,tasks)=>{ stored=structuredClone(tasks); });
+            const prompt=vi.fn(async()=>({sessionId:"agent-1-1",submission:{status:"done",conversationId:1},answerText:"synthetic"}));
+            const make=vi.fn(async()=>"agent-1-1");
+            const fixture=scheduledInputFixture(prompt as any);
+            const terminal = {state:"present",receipt:{sessionId:"agent-1-1",conversationId:1,submission:{status:"done"}},answerText:"native answer"} as any;
+            if(boundary==="done") {fixture.readScheduledInput=async()=>terminal;fixture.waitScheduledInput=async()=>terminal;}
+            if(boundary==="unknown") fixture.readScheduledInput=async()=>({state:"unknown"});
+            Object.assign(ctx.sessions,{new:make,updateMeta:vi.fn(async()=>{}),setOrigin:vi.fn(async()=>{}),...fixture});
+            const log=vi.spyOn(taskLogger,"log").mockImplementation(()=>{});
+            const instances:TaskScheduler[]=[];
+            const restart=async()=>{
+                readAllTasks.mockResolvedValue(structuredClone(stored));
+                const scheduler=new TaskScheduler(); instances.push(scheduler);
+                await scheduler.ready();
+                if(boundary==="cancelled") scheduler.disable(record.id);
+                await vi.advanceTimersByTimeAsync(0);
+                await scheduler.flushAndDispose();
+            };
+            try {
+                await restart();
+                const expected=boundary==="before-target"||boundary==="absent"?1:0;
+                expect(prompt).toHaveBeenCalledTimes(expected);
+                expect(make).toHaveBeenCalledTimes(boundary==="before-target"?1:0);
+                if(boundary!=="cancelled") expect(stored[0]?.occurrence?.state).toBe("consumed");
+                else expect(stored[0]?.occurrence).toBeUndefined();
+                await restart();
+                expect(prompt).toHaveBeenCalledTimes(expected);
+            } finally {
+                for(const scheduler of instances)await scheduler.flushAndDispose();
+                writeAgentTasks.mockImplementation(async()=>{});
+                log.mockRestore();vi.useRealTimers();
+            }
+        },
+    );
+
+    it("rechecks occurrence authorization when a disable wins the native admission lease", async () => {
+        const ctx=getSchedulerContext();
+        const prompt=vi.fn(async()=>({sessionId:"agent-1-1",submission:{status:"done",conversationId:1},answerText:"fixture"}));
+        const fixture=scheduledInputFixture(prompt as any);
+        const scheduler=new TaskScheduler();
+        const log=vi.spyOn(taskLogger,"log").mockImplementation(()=>{});
+        try {
+            readAllTasks.mockResolvedValue([]);
+            await scheduler.ready();
+            const task=scheduler.add(taskInput() as CreateCronJobRequest);
+            Object.assign(ctx.sessions,{new:vi.fn(async()=>"agent-1-1"),updateMeta:vi.fn(async()=>{}),setOrigin:vi.fn(async()=>{}),...fixture});
+            ctx.sessions.submitScheduledInput=async(sid,input,guard)=>{
+                scheduler.disable(task.id);
+                return fixture.submitScheduledInput(sid,input,guard);
+            };
+            await expect(scheduler.executeTask(task.id)).rejects.toThrow("Authorization withdrawn");
+            expect(prompt).not.toHaveBeenCalled();
+            expect(task.occurrence).toBeUndefined();
+        } finally { await scheduler.flushAndDispose();log.mockRestore(); }
+    });
+
+    it("does not reset a session when disable wins the asynchronous preflight", async () => {
+        const ctx=getSchedulerContext();
+        const scheduler=new TaskScheduler();
+        const reset=vi.fn(async()=>{});
+        const log=vi.spyOn(taskLogger,"log").mockImplementation(()=>{});
+        try {
+            readAllTasks.mockResolvedValue([]);
+            await scheduler.ready();
+            const task=scheduler.add(taskInput({executionTarget:{type:"existingSession",sessionId:"agent-1-1"}}) as CreateCronJobRequest);
+            Object.assign(ctx.host,{contracts:{getInteractiveTools:async()=>({})}});
+            Object.assign(ctx.sessions,{
+                info:vi.fn(async()=>({id:"agent-1-1",agentId:"agent-1"})),ensure:vi.fn(async()=>({snapshot:()=>({busy:false})})),
+                withDockedBranchDocs:async(_id:string,cb:Function)=>cb({},1),
+                getScheduledInputIdentity:scheduledInputFixture(async()=>{throw Error("Unexpected prompt");}).getScheduledInputIdentity,
+                branchEntries:async()=>{scheduler.disable(task.id);return [];},isInteractiveHang:()=>false,reset,resetScheduledInput:reset,
+            });
+            await scheduler.executeTask(task.id);
+            expect(reset).not.toHaveBeenCalled();
+            expect(task.occurrence).toBeUndefined();
+        } finally { await scheduler.flushAndDispose(); log.mockRestore(); }
+    });
+
+    it("recovers a recurring claim after cron restart and fences disposed recovery timers", async () => {
+        vi.useFakeTimers();
+        const ctx=getSchedulerContext();
+        const task={...taskInput(),id:"recurring-recovery",occurrence:{id:"due:1",state:"claimed"}} as ScheduledTask;
+        const prompt=vi.fn(async()=>({sessionId:"agent-1-1",submission:{status:"done",conversationId:1},answerText:"fixture"}));
+        Object.assign(ctx.sessions,{new:vi.fn(async()=>"agent-1-1"),updateMeta:vi.fn(async()=>{}),setOrigin:vi.fn(async()=>{}),...scheduledInputFixture(prompt as any)});
+        const log=vi.spyOn(taskLogger,"log").mockImplementation(()=>{});
+        const a=new TaskScheduler(),b=new TaskScheduler();
+        try{
+            readAllTasks.mockResolvedValue([structuredClone(task)]);
+            await a.ready();a.dispose();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(prompt).not.toHaveBeenCalled();
+            readAllTasks.mockResolvedValue([structuredClone(task)]);
+            await b.ready();
+            b.dispose();b.restartCronJobs();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(prompt).toHaveBeenCalledTimes(1);
+            expect(b.list()[0]?.occurrence?.state).toBe("consumed");
+        }finally{await a.flushAndDispose();await b.flushAndDispose();log.mockRestore();vi.useRealTimers();}
+    });
+
+    it("never uses ordinary reset when a human wins the exact native reset transaction", async () => {
+        const ctx=getSchedulerContext();
+        const scheduler=new TaskScheduler();
+        const ordinaryReset=vi.fn(async()=>{});
+        const prompt=vi.fn(async()=>({sessionId:"agent-1-1",submission:{status:"done",conversationId:1},answerText:"fixture"}));
+        const resetScheduledInput=vi.fn(async(_sid:string,identity:import("@seedagent/sdk").ScheduledInputIdentity,guard?:()=>boolean)=>{
+            expect(identity.expectedBranchId).toBe(1);
+            expect(guard?.()).toBe(true);
+            expect(scheduler.list()[0]?.occurrence?.preparing).toBe(true);
+            throw Error("Session is currently busy");
+        });
+        const log=vi.spyOn(taskLogger,"log").mockImplementation(()=>{});
+        try{
+            readAllTasks.mockResolvedValue([]);
+            await scheduler.ready();
+            const task=scheduler.add(taskInput({executionTarget:{type:"existingSession",sessionId:"agent-1-1"}}) as CreateCronJobRequest);
+            Object.assign(ctx.host,{contracts:{getInteractiveTools:async()=>({})}});
+            Object.assign(ctx.sessions,{
+                info:vi.fn(async()=>({id:"agent-1-1",agentId:"agent-1"})),ensure:vi.fn(async()=>({snapshot:()=>({busy:false})})),
+                withDockedBranchDocs:async(_id:string,cb:Function)=>cb({},1),branchEntries:async()=>[],isInteractiveHang:()=>false,
+                reset:ordinaryReset,resetScheduledInput,...scheduledInputFixture(prompt as any),
+            });
+            await expect(scheduler.executeTask(task.id)).rejects.toThrow("Session is currently busy");
+            expect(resetScheduledInput).toHaveBeenCalledTimes(1);
+            expect(ordinaryReset).not.toHaveBeenCalled();
+            expect(prompt).not.toHaveBeenCalled();
+            expect(task.occurrence?.state).toBe("consumed");
+        }finally{await scheduler.flushAndDispose();log.mockRestore();}
     });
 
     beforeEach(() => {

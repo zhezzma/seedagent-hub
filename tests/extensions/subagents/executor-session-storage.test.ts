@@ -38,7 +38,7 @@ beforeEach(() => {
             agentWorkspaceDir: (agentId: string) => `/workspace/${agentId}`,
             agentDir: (agentId: string) => `${state.dataRoot}/agents/${agentId}`,
         },
-        agents: { get: getAgentMock, has: () => true, load: (id: string) => ({ id, name: id }), getSkills: async () => [], getExtensionCatalogGlobal: () => [] },
+        agents: { renderRuntime: (sessionId: string) => `## 运行时\n会话: ${sessionId}\n数据目录: /data`, get: getAgentMock, has: () => true, load: (id: string) => ({ id, name: id }), getSkills: async () => [], getExtensionCatalogGlobal: () => [] },
         models: {
             ensureBuilt: async () => {},
             getModel: () => undefined,

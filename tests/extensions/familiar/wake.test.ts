@@ -70,11 +70,36 @@ describe("familiar native durable wake", () => {
         origin = vi.fn(async () => ({ familiar: { mode: "companion", agentId: "agent" } }));
         hang = vi.fn(() => false);
         changed = vi.fn();
+        const testReceipts = new Map<string, any>();
+        const query = async (sessionId: string, identity: import("@seedagent/sdk").ScheduledInputIdentity) => {
+            const submission = testReceipts.get(identity.requestId) ??
+                await harness.commit(tx => tx.submissionByRequest(identity.expectedBranchId, identity.requestId), CTX);
+            if (submission) return { state: "present", receipt: { sessionId, conversationId: identity.expectedBranchId, submission } };
+            const tail = (await harness.commit(tx=>tx.latestEntryId(identity.expectedBranchId),CTX)) ?? null;
+            return {state:tail===identity.expectedTailEntryId?"absent":"unknown"};
+        };
         ctx = {
+            id: "familiar",
+            agents: { isExtensionDisabled: () => false },
             paths: { dataDir: dir },
             config: { get: () => ({}), update: () => {} },
             sessions: {
-                prompt, info, getOrigin: origin, ensure: async () => ({ snapshot: () => ({ busy: false }) }),
+                getScheduledInputIdentity: async (sessionId: string, requestId: string) => {
+                    const branch = decodeSessionId(sessionId)!.conversationId;
+                    const tail = (await harness.commit(tx => tx.latestEntryId(branch),CTX)) ?? null;
+                    return {requestId,expectedBranchId:branch,expectedSessionCreatedAt:1,expectedAgentCreatedAt:"fixture",expectedHeadMarkerId:null,expectedTailEntryId:tail};
+                },
+                readScheduledInput: query,
+                waitScheduledInput: query,
+                submitScheduledInput: async (sessionId: string, input: import("@seedagent/sdk").ScheduledInput, stillAuthorized?: () => boolean) => {
+                    if (stillAuthorized && !stillAuthorized()) throw Error("Authorization withdrawn");
+                    const tail = (await harness.commit(tx => tx.latestEntryId(input.expectedBranchId),CTX)) ?? null;
+                    if (tail !== input.expectedTailEntryId) throw Error("Admission identity changed");
+                    const result = await prompt(sessionId, input.content, { requestId: input.requestId });
+                    testReceipts.set(input.requestId, result.submission);
+                    return { sessionId, conversationId: input.expectedBranchId, submission: result.submission };
+                },
+                info, getOrigin: origin, ensure: async () => ({ snapshot: () => ({ busy: false }) }),
                 withSessionDocs: async (sessionId: string, cb: Function) => cb(harness, decodeSessionId(sessionId)!.conversationId),
                 withDockedBranchDocs: async (sessionId: string, cb: Function) => cb(harness, decodeSessionId(sessionId)!.conversationId),
                 branchEntries: async () => [], isInteractiveHang: hang, SessionBusyError,
@@ -298,6 +323,27 @@ describe("familiar native durable wake", () => {
         await waitUntil(() => readFamiliarWakePlans(ctx)[0]?.lastRun?.status === "triggered");
         expect(prompt).toHaveBeenCalledTimes(1);
     });
+    it("captures exact tail before interactive inspection and never admits after a human run changed it", async () => {
+        const plan = await add();
+        const order:string[]=[];
+        const identity=ctx.sessions.getScheduledInputIdentity;
+        ctx.sessions.getScheduledInputIdentity=async (...args)=>{
+            order.push("identity");
+            return identity(...args);
+        };
+        ctx.sessions.branchEntries=async ()=>{
+            order.push("entries");
+            const conversation=(await harness.conversation(rootId,CTX))!;
+            const human=await conversation.submit({type:"input",content:"human input after snapshot",whenBusy:"reject"},CTX);
+            expect((await human.wait(CTX)).status).toBe("done");
+            return [];
+        };
+        now=plan.nextRunAt;
+        await waitUntil(()=>readFamiliarWakePlans(ctx)[0]?.lastRun?.status==="failed");
+        expect(order.slice(0,2)).toEqual(["identity","entries"]);
+        expect(prompt).not.toHaveBeenCalled();
+        expect(readFamiliarWakePlans(ctx)[0]?.claim).toBeUndefined();
+    });
     it("does not replay a claimed occurrence and pauses on rebind", async () => {
         const plan = await add(10);
         const plans = readFamiliarWakePlans(ctx);
@@ -315,6 +361,55 @@ describe("familiar native durable wake", () => {
         expect(prompt).not.toHaveBeenCalled();
         expect(readFamiliarWakePlans(ctx)[0]!.status).toBe("paused");
     });
+    it.each(["absent", "done", "unknown", "cancelled"] as const)(
+        "reconciles an exact persisted wake claim (%s) and never replays a native receipt", async boundary => {
+            const plan = await add();
+            await waitUntil(async () => (await tasks()).some(t => t.state.status === "sleeping"));
+            await harness.abortTask((await tasks())[0]!.id, CTX);
+            const requestId = `familiar:${plan.id}:${plan.scheduleId}:${plan.nextRunAt}`;
+            const identity = (await ctx.sessions.getScheduledInputIdentity(sid, requestId))!;
+            const claims = readFamiliarWakePlans(ctx);
+            Object.assign(claims[0]!, {
+                status: boundary === "cancelled" ? "cancelled" : "completed",
+                lastRun: { at: now, status: "running" },
+                claim: { sessionId: sid, scheduleId: plan.scheduleId!, originalRunAt: plan.nextRunAt, identity },
+            });
+            writeFileSync(join(dir, "wake-plans.json"), JSON.stringify(claims));
+            if (boundary === "done") {
+                // Simulate host admission and settlement having committed before the separate
+                // wake asset could record completion. Reopen actual SQLite afterwards.
+                const conversation = (await harness.conversation(rootId, CTX))!;
+                const handle = await conversation.submit({ type: "input", content: "pre-admitted fixture", requestId, whenBusy: "reject" }, CTX);
+                expect((await handle.wait(CTX)).status).toBe("done");
+            }
+            if (boundary === "unknown") ctx.sessions.readScheduledInput = async () => ({ state: "unknown" });
+            stopFamiliarWakes(ctx);
+            await harness.close(CTX); harnessClosed = true;
+            await open();
+            await startFamiliarWakes(ctx);
+            const expected = boundary === "absent" || boundary === "done" ? "triggered" : "failed";
+            await waitUntil(() => readFamiliarWakePlans(ctx)[0]?.lastRun?.status === expected);
+            expect(prompt).toHaveBeenCalledTimes(boundary === "absent" ? 1 : 0);
+            expect(readFamiliarWakePlans(ctx)[0]!.claim).toBeUndefined();
+            await startFamiliarWakes(ctx);
+            expect(prompt).toHaveBeenCalledTimes(boundary === "absent" ? 1 : 0);
+        },
+    );
+
+    it("rechecks exact wake authorization when cancellation wins native dispatch", async () => {
+        const plan = await add(10);
+        const submit = ctx.sessions.submitScheduledInput;
+        ctx.sessions.submitScheduledInput = async (sid,input,guard) => {
+            await manageFamiliarWake({ action:"cancel", id:plan.id },ctx);
+            return submit(sid,input,guard);
+        };
+        await waitUntil(async () => (await tasks()).some(t => t.state.status === "sleeping"));
+        now = plan.nextRunAt;
+        await waitUntil(() => readFamiliarWakePlans(ctx)[0]?.lastRun?.status === "failed");
+        expect(readFamiliarWakePlans(ctx)[0]?.status).toBe("cancelled");
+        expect(prompt).not.toHaveBeenCalled();
+    });
+
     it("validates future time, timezone and interval", () => {
         expect(() => applyFamiliarWakeAction({ action: "create", title: "x", prompt: "y", everyMinutes: 1 }, ctx)).toThrow();
         expect(() => applyFamiliarWakeAction({ action: "create", title: "x", prompt: "y", runAt: "2029-01-01T08:00:00" }, ctx)).toThrow();

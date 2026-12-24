@@ -7,11 +7,12 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { buildFamiliarMemoryTool } from "@/extensions/familiar/tools.js";
 import { setFamiliarContext } from "@/extensions/familiar/ctx.js";
 import { applyCreateActivity, mutateActivitiesState } from "@/extensions/familiar/activity-store.js";
-import { writeFamiliarConfig } from "@/extensions/familiar/config.js";
+import { readFamiliarConfig,writeFamiliarConfig } from "@/extensions/familiar/config.js";
+import { readFamiliarDocument,writeFamiliarDocument } from "@/extensions/familiar/document-store.js";
 import {
-    buildFamiliarMemoryPromptBlock, deleteFamiliarMemoryRecord, familiarMemoryRecordsPath,
+    buildFamiliarCuratedPromptBlock, buildFamiliarMemoryPromptBlock, deleteFamiliarMemoryRecord, familiarMemoryRecordsPath,
     listFamiliarMemoryRecords, readMemoryOverview, recordFamiliarEpisode,
-    searchFamiliarMemory, upsertFamiliarMemoryRecord, extractLatestFamiliarEpisode, familiarEpisodesPath, readEpisodesSync, resolveSafeScenePath, stopFamiliarMemoryStorage, writeMemoryDoc,
+    searchFamiliarMemory, upsertFamiliarMemoryRecord, extractLatestFamiliarEpisode, familiarEpisodesPath, readEpisodesSync, resolveSafeScenePath, stopFamiliarMemoryStorage,
 } from "@/extensions/familiar/memory-store.js";
 
 const roots: string[] = [];
@@ -142,12 +143,10 @@ describe("memory cross-session and provenance regression", () => {
         expect(await deleting).toBe(false);
         expect(listFamiliarMemoryRecords(ctx)).toHaveLength(1);
         writeFamiliarConfig({ memorySyncEnabled: true }, ctx);
-        const updating = writeMemoryDoc("persona", "old session write", undefined, ctx, "s");
         stopFamiliarMemoryStorage(ctx);
-        await expect(updating).rejects.toThrow("session");
         expect(await recordFamiliarEpisode(ep, ctx)).toBeUndefined();
         // UI edits remain independent of automatic-memory state.
-        expect(await writeMemoryDoc("persona", "manual UI write", undefined, ctx)).toMatchObject({ ok: true });
+        expect(writeFamiliarDocument("user","manual UI write",readFamiliarDocument("user",ctx).revision,ctx).content).toBe("manual UI write");
     });
     it("does not revive a deleted semantic identity via session automation", async () => {
         const ctx = context();
@@ -201,10 +200,11 @@ describe("memory cross-session and provenance regression", () => {
     it("filters entire sensitive documents before excerpts or prompt injection and rejects Windows ADS paths", async () => {
         const ctx = context();
         const content = "ordinary text " + "x".repeat(400) + "\napi_key: a123456789";
-        await writeMemoryDoc("persona", content, undefined, ctx); // manual storage is allowed
+        readFamiliarConfig(ctx);
+        writeFamiliarDocument("user",content,readFamiliarDocument("user",ctx).revision,ctx); // manual storage is allowed
         expect(readMemoryOverview(ctx).hasPersona).toBe(true);
         expect(readMemoryOverview(ctx, true).hasPersona).toBe(false);
-        expect(buildFamiliarMemoryPromptBlock(ctx, "ordinary")).not.toContain("ordinary text");
+        expect(buildFamiliarCuratedPromptBlock(ctx)).not.toContain("ordinary text");
         expect(resolveSafeScenePath("ordinary:secret.md", ctx)).toBeNull();
         expect(resolveSafeScenePath("CON.md", ctx)).toBeNull();
     });

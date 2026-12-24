@@ -36,7 +36,7 @@ import type { AgentChange, ConversationHandle, ConversationId, EntryId, EntryRec
 import { AgentDoc, configure, InboxDoc, LiveDoc, type InboxState, type LiveState } from "@earendil-works/pi-durable";
 import type { AssistantMessage, Message, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { isAbsolute } from "node:path";
-import { decodeSessionId, encodeSessionId, type AgentTraceEntryRecord, type AgentTracePushPayload } from "@seedagent/sdk";
+import { encodeSessionId, type AgentTraceEntryRecord, type AgentTracePushPayload } from "@seedagent/sdk";
 import { formatTimestamp } from "../../shared/date-format.js";
 import {
     CORE_RUNTIME_EXTENSION_NAMES,
@@ -118,22 +118,6 @@ function formatSkillsForPrompt(skills: Skill[]): string {
         lines.push("  </skill>");
     }
     lines.push("</available_skills>");
-    return lines.join("\n");
-}
-
-function renderRuntime(sessionId: string): string {
-    const ctx = getSubagentContext();
-    const lines = [`## 运行时`, `会话: ${sessionId}`, `数据目录: ${ctx.paths.rootDir}`];
-    try {
-        const agentId = decodeSessionId(sessionId)?.agentId;
-        const config = agentId && ctx.agents.has(agentId) ? ctx.agents.load(agentId) : undefined;
-        if (config) {
-            lines.push(`Agent 目录: ${ctx.paths.agentDir(String(config.id ?? agentId))}`);
-            lines.push(`工作区: ${ctx.paths.resolveWorkspaceDir(config)}`);
-        }
-    } catch (error) {
-        ctx.log.warn(`[subagents] Agent 目录/工作区行降级省略: ${error instanceof Error ? error.message : String(error)}`);
-    }
     return lines.join("\n");
 }
 
@@ -1809,7 +1793,7 @@ export function buildSubagentInstructions(opts: {
     return [
         renderSystemSection(opts.systemPrompt),
         formatSkillsForPrompt([...opts.skills]).trim() || undefined,
-        renderRuntime(opts.sessionId),
+        getSubagentContext().agents.renderRuntime(opts.sessionId),
         renderModelSection(opts.model),
     ]
         .filter((part) => part !== undefined)

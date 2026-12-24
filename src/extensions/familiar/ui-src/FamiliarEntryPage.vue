@@ -22,7 +22,7 @@ const errMsg = ref("");
 const nameInput = ref("Dot");
 const avatarId = ref<FamiliarAvatarId>("owl");
 const selectedAgentId = ref("");
-const instructionsInput = ref("");
+const canSetInitialName = computed(() => store.state.value?.canSetInitialName === true);
 
 const agents = computed(() => store.state.value?.agents ?? []);
 const boundAgentMissing = computed(() => Boolean(store.state.value?.boundAgentMissing));
@@ -39,7 +39,6 @@ async function openExistingOrGuide() {
 
     nameInput.value = data.config.name || "Dot";
     avatarId.value = data.config.avatarId || "owl";
-    instructionsInput.value = data.config.instructions || "";
     props.setTitle?.(data.config.name || tr("陪伴精灵", "Familiar"));
 
     if (data.initialized && !data.boundAgentMissing) {
@@ -65,9 +64,8 @@ async function launchFamiliar(agentId: string, withFormProfile = true) {
             body: withFormProfile
                 ? {
                     agentId,
-                    name: nameInput.value.trim() || "Dot",
+                    ...(canSetInitialName.value && nameInput.value.trim() ? { name: nameInput.value.trim() } : {}),
                     avatarId: avatarId.value,
-                    instructions: instructionsInput.value.trim(),
                 }
                 : { agentId },
         });
@@ -154,7 +152,7 @@ onMounted(() => {
             </div>
 
             <div class="flex flex-col gap-3">
-                <label class="flex flex-col gap-1.5">
+                <label v-if="canSetInitialName" class="flex flex-col gap-1.5">
                     <span class="text-xs font-medium text-base-content/75">{{ tr("陪伴精灵名字", "Name") }}</span>
                     <input
                         v-model="nameInput"
@@ -204,28 +202,13 @@ onMounted(() => {
                         {{
                             tr(
                                 "将复用该智能体的工作区、模型、技能、子代理与语音通话；记忆与活动独立保存，后续可在「扩展管理 → 陪伴精灵 → 设置」中随时换绑。",
-                                "Reuses this agent's workspace, long-term memory, skills, subagents, and MCP. You can rebind later in Extension Settings.",
+                                "Reuses this agent's workspace, model, skills, subagents, and MCP. Familiar's memory stays independent. You can rebind later in Extension Settings.",
                             )
                         }}
                     </span>
                 </label>
 
-                <label class="flex flex-col gap-1.5">
-                    <span class="text-xs font-medium text-base-content/75">
-                        {{ tr("行为准则（可选）", "Instructions (optional)") }}
-                    </span>
-                    <textarea
-                        v-model="instructionsInput"
-                        rows="3"
-                        class="textarea textarea-bordered textarea-sm w-full leading-relaxed"
-                        :placeholder="
-                            tr(
-                                '例如：交付前先让独立子代理按文档测一遍截图验收，不要把半成品给我。',
-                                'e.g. Always let an independent subagent verify against docs before reporting completion.',
-                            )
-                        "
-                    />
-                </label>
+
             </div>
 
             <button

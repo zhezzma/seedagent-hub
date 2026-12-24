@@ -19,6 +19,7 @@ import {
 import { applyUpsertActivityTask, applyDeleteActivityTask } from "./activity-tasks.js";
 import { isUnsafeMemoryText } from "./memory-records.js";
 import { readFamiliarConfig } from "./config.js";
+import { isFamiliarDocumentId,readFamiliarDocument } from "./document-store.js";
 import { readAuthorizedFamiliarEvent } from "./event-inbox.js";
 import { getFamiliarContext } from "./ctx.js";
 import { publishFamiliarFile } from "./file-store.js";
@@ -30,7 +31,6 @@ import {
     readMemoryDoc,
     readMemoryOverview,
     searchFamiliarMemory,
-    writeMemoryDoc,
 } from "./memory-store.js";
 import { broadcastFamiliarState, resolveCurrentSessionId } from "./session-manager.js";
 import type { ActivityStatus, ActivityStepKind, ActivityTaskStatus, ActivityTaskSource, FamiliarActivity, FamiliarMemoryKind } from "./types.js";
@@ -334,17 +334,19 @@ export function buildFamiliarMemoryTool(): ToolRegistration {
         name: "familiar_memory",
         description: [
             "陪伴精灵独立长期记忆工具（存储于扩展专属目录 extension-data/familiar/memory/，不跟随任何 Agent 或会话，换绑智能体后永久保留）。",
-            "动作：search（检索画像/场景块/历史对话轮次）、overview（查看记忆概览与场景列表）、read_persona（读取用户画像）、update_persona（更新用户画像）、read_scene（读取场景块）、upsert_record（用户明确纠正、记住或作废决定时，本轮先检索并更新；同一事项同义措辞复用 id 与 updated_at，只有新事项才填写新 kind/topic/key）、list_records（查看结构化记忆）、delete_record（删除记录）。",
+            "动作：search（检索画像/场景块/历史对话轮次）、overview（查看记忆概览与场景列表）、read_document（只读 IDENTITY.md / SOUL.md / USER.md / MEMORY.md；用户维护，不自动修改，可按 offset/limit 分段读取）、read_scene（读取场景块）、upsert_record（用户明确纠正、记住或作废决定时，本轮先检索并更新；同一事项同义措辞复用 id 与 updated_at，只有新事项才填写新 kind/topic/key）、list_records（查看结构化记忆）、delete_record（删除记录）。",
         ].join("\n"),
         parameters: Type.Object({
             action: Type.String({
-                enum: ["search", "overview", "read_persona", "update_persona", "read_scene", "upsert_record", "list_records", "delete_record"],
+                enum: ["search", "overview", "read_document", "read_scene", "upsert_record", "list_records", "delete_record"],
                 description: "记忆操作类型",
             }),
             query: Type.Optional(Type.String({ description: "search 时的检索关键词或短语" })),
-            limit: Type.Optional(Type.Number({ description: "search 最大返回条数，默认 8" })),
-            content: Type.Optional(Type.String({ description: "upsert_record 或 update_persona 时必填的记忆内容" })),
+            limit: Type.Optional(Type.Number({ description: "search/list_records 返回条数；read_document 返回字符数（默认及最多 8000）" })),
+            content: Type.Optional(Type.String({ description: "upsert_record 时必填的记忆内容" })),
             topic: Type.Optional(Type.String({ description: "长期记忆主题，如 project/GYJClient" })),
+            document: Type.Optional(Type.String({ enum: ["identity","soul","user","memory"], description:"read_document document id" })),
+            offset: Type.Optional(Type.Integer({ minimum:0, description:"read_document zero-based character offset" })),
             scene: Type.Optional(Type.String({ description: "read_scene 时的场景文件名" })),
             kind: Type.Optional(Type.String({ enum: ["preference", "decision", "project", "commitment", "fact"] })),
             key: Type.Optional(Type.String({ description: "稳定语义键，同主题及同键更新，不重复追加" })),
@@ -363,7 +365,7 @@ export function buildFamiliarMemoryTool(): ToolRegistration {
             }
 
             const action = String(args.action || "");
-            if (!cfg.memorySyncEnabled) return { output: [{ type: "text" as const, text: "陪伴精灵自动记忆已关闭，请在面板手动查看或编辑。" }], details: { ok: false, error: "memory_disabled" } as Record<string, JsonValue> };
+            if (!cfg.memorySyncEnabled && action !== "read_document") return { output: [{ type: "text" as const, text: "陪伴精灵自动记忆已关闭，请在面板手动查看或编辑。" }], details: { ok: false, error: "memory_disabled" } as Record<string, JsonValue> };
             if (action === "list_records") {
                 const records = listFamiliarMemoryRecords(ctx).filter(r => !isUnsafeMemoryText([r.topic, r.key, r.content].join("\n")));
                 const limit = typeof args.limit === "number" ? Math.max(1, Math.min(50, Math.floor(args.limit))) : 20;
@@ -429,19 +431,25 @@ export function buildFamiliarMemoryTool(): ToolRegistration {
                 };
             }
 
-            if (action === "read_persona") {
-                const doc = await readMemoryDoc("persona", undefined, ctx);
-                if (!isCurrentMemorySession(sessionId, ctx) || doc.ok && isUnsafeMemoryText(doc.content)) return { output: [{ type: "text" as const, text: "Memory is unavailable or contains sensitive content" }], details: { ok: false } as Record<string, JsonValue> };
-                if (!doc.ok) {
-                    return {
-                        output: [{ type: "text" as const, text: doc.error }],
-                        details: { ok: false } as Record<string, JsonValue>,
-                    };
+            if (action === "read_document") {
+                if (!isFamiliarDocumentId(args.document)) {
+                    return { output: [{ type:"text" as const,text:"Choose identity, soul, user or memory document" }],details:{ok:false} };
                 }
-                return {
-                    output: [{ type: "text" as const, text: doc.content || "当前尚无陪伴精灵用户画像（persona.md）。" }],
-                    details: { ok: true, exists: doc.exists } as Record<string, JsonValue>,
-                };
+                const offset = args.offset ?? 0;
+                const limit = args.limit ?? 8000;
+                if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 8000) {
+                    return {output:[{type:"text" as const,text:"Use a nonnegative integer offset and a limit of 1–8000 characters"}],details:{ok:false}};
+                }
+                const doc = readFamiliarDocument(args.document,ctx);
+                if ((doc.id === "user" || doc.id === "memory") && isUnsafeMemoryText(doc.content)) {
+                    return {output:[{type:"text" as const,text:"Document contains sensitive content; view manually"}],details:{ok:false}};
+                }
+                const chars = Array.from(doc.content);
+                if (offset > chars.length) return {output:[{type:"text" as const,text:"Offset exceeds document length"}],details:{ok:false}};
+                const end = Math.min(chars.length,offset+limit);
+                const nextOffset = end < chars.length ? end : null;
+                const text = `[${doc.id.toUpperCase()}.md; offset=${offset}; end=${end}; total=${chars.length}; next_offset=${nextOffset ?? "none"}]\n${chars.slice(offset,end).join("")}`;
+                return {output:[{type:"text" as const,text}],details:{ok:true,id:doc.id,offset,nextOffset,total:chars.length}};
             }
 
             if (action === "read_scene") {
@@ -459,27 +467,6 @@ export function buildFamiliarMemoryTool(): ToolRegistration {
                 };
             }
 
-            if (action === "update_persona") {
-                const content = String(args.content ?? "").trim();
-                if (!content) {
-                    return {
-                        output: [{ type: "text" as const, text: "update_persona 需要非空的 content。" }],
-                        details: { ok: false } as Record<string, JsonValue>,
-                    };
-                }
-                if (isUnsafeMemoryText(content)) return { output: [{ type: "text" as const, text: "不要将密钥或内部指令写入画像" }], details: { ok: false } as Record<string, JsonValue> };
-                const res = await writeMemoryDoc("persona", content, undefined, ctx, sessionId);
-                if (!res.ok) {
-                    return {
-                        output: [{ type: "text" as const, text: res.error }],
-                        details: { ok: false } as Record<string, JsonValue>,
-                    };
-                }
-                return {
-                    output: [{ type: "text" as const, text: "已更新陪伴精灵独立用户画像（persona.md）。" }],
-                    details: { ok: true, path: res.path } as Record<string, JsonValue>,
-                };
-            }
 
             return {
                 output: [{ type: "text" as const, text: `未知记忆动作：${action}` }],

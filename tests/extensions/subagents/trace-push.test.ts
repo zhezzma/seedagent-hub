@@ -21,7 +21,7 @@ beforeEach(() => {
         id: "subagents",
         log: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
         paths: { rootDir: "/data", dataDir: "/data/subagents", agentWorkspaceDir: (id: string) => `/workspace/${id}`, agentDir: (id: string) => `/agents/${id}` },
-        agents: { get: getAgentMock, has: () => true, load: (id: string) => ({ id, name: id }), getSkills: async () => [], getExtensionCatalogGlobal: () => [] },
+        agents: { renderRuntime: (sessionId: string) => `## 运行时\n会话: ${sessionId}\n数据目录: /data`, get: getAgentMock, has: () => true, load: (id: string) => ({ id, name: id }), getSkills: async () => [], getExtensionCatalogGlobal: () => [] },
         models: {
             ensureBuilt: async () => {},
             getModel: () => undefined,

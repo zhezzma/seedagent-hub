@@ -1,0 +1,1 @@
+TLS fixtures generated solely for the isolated localhost proxy tests. The private key is intentionally public test material and must never be used by any real service. Only public.example and 127.0.0.1 are in the synthetic certificate SAN; the CA is trusted temporarily inside the test worker, not installed in the OS.

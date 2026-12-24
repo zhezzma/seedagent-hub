@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineTask, type Cursor, type TaskRecord } from "@earendil-works/pi-durable";
-import { decodeSessionId, type ExtensionContext } from "@seedagent/sdk";
+import { decodeSessionId, type ExtensionContext, type ScheduledInputIdentity } from "@seedagent/sdk";
 import { writeFileAtomicSync } from "../../shared/atomic-write.js";
 import { readFamiliarConfig } from "./config.js";
 import { isEventWakeAuthorized, readAuthorizedFamiliarEvent } from "./event-inbox.js";
@@ -28,6 +28,8 @@ export interface FamiliarWakePlan {
     status: "active" | "paused" | "completed" | "cancelled";
     lastRun?: { at: number; status: "running" | "triggered" | "failed"; message?: string };
     createdAt: number;
+    /** Exact admission identity persisted before any wake can reach the model. */
+    claim?: { sessionId: string; scheduleId: string; originalRunAt: number; identity: ScheduledInputIdentity };
     /** Internal durable scheduling token. Rotated when explicitly resumed. */
     scheduleId?: string;
     eventSourceId?: string;
@@ -120,6 +122,11 @@ export function applyFamiliarWakeAction(input: FamiliarWakeInput, ctx: Extension
         }
         plan.status = "active";
         plan.scheduleId = randomUUID();
+        delete plan.claim;
+        if (plan.lastRun?.status === "running") {
+            plan.lastRun.status = "failed";
+            plan.lastRun.message = "Previous occurrence was superseded; not replayed.";
+        }
     } else throw new Error("Invalid wake plan action or status");
     save(plans, ctx);
     return [plan];
@@ -143,6 +150,7 @@ type WakeTaskResult = { disposition: "finished" };
 interface Runner {
     stopped: boolean;
     wakingSessionId?: string;
+    delivery?: Promise<void>;
     /** A session being torn down must not admit fresh wakes before binding changes. */
     retiringSessionId?: string;
     onChanged?: () => void | Promise<void>;
@@ -166,18 +174,23 @@ export function isFamiliarWakeRunning(sessionId: string, ctx: ExtensionContext =
     return runners.get(ctx)?.wakingSessionId === sessionId;
 }
 
-/** Claims live in the independent asset file, so a crash cannot replay an uncertain submission. */
-export function recoverFamiliarWakes(ctx: ExtensionContext): void {
-    if (runner(ctx).wakingSessionId) return;
+/** Restore exact native admission state without treating unknown as absent. */
+export function recoverFamiliarWakes(ctx: ExtensionContext): Promise<void> | undefined {
+    const state = runner(ctx);
+    if (state.delivery) return state.delivery;
+    if (state.wakingSessionId || state.stopped || ctx.host.isShuttingDown()) return;
     const plans = readFamiliarWakePlans(ctx);
-    let changed = false;
-    for (const plan of plans) {
-        if (plan.lastRun?.status !== "running") continue;
-        plan.lastRun.status = "failed";
-        plan.lastRun.message = "Service restarted during wake; occurrence was not replayed.";
-        changed = true;
+    const pending = plans.find(p => p.lastRun?.status === "running");
+    if (!pending) return;
+    if (!pending.claim) {
+        // A pre-upgrade claim has no exact branch/receipt identity and cannot be replayed.
+        pending.lastRun!.status = "failed";
+        pending.lastRun!.message = "Service restarted during wake; admission unknown, not replayed.";
+        save(plans, ctx);
+        notifyChanged(ctx);
+        return;
     }
-    if (changed) { save(plans, ctx); notifyChanged(ctx); }
+    return deliverClaim(pending, ctx);
 }
 
 function eventWakeProblem(plan: Pick<FamiliarWakePlan, "eventSourceId" | "eventAuthorizationId" | "eventId">, ctx: ExtensionContext): string | undefined {
@@ -223,72 +236,37 @@ async function dispatchOccurrence(input: WakeTaskInput, ctx: ExtensionContext, n
     const snapshot = typeof session.snapshot === "function" ? session.snapshot() as { busy?: boolean } : undefined;
     if (snapshot?.busy) return;
     const interactive = await ctx.host.contracts.getInteractiveTools(due.agentId);
-    // Resolve branch under the host lock; read entries only after releasing it.
-    const branch = await ctx.sessions.withDockedBranchDocs(input.sessionId, async (_harness, branchConvId) => branchConvId);
-    if (branch === undefined) return;
-    const entries = await ctx.sessions.branchEntries(due.agentId, branch);
-    if (entries && ctx.sessions.isInteractiveHang(entries, new Set(Object.keys(interactive)))) return;
     if (state.stopped || state.wakingSessionId || signal.aborted || ctx.host.isShuttingDown() || !currentPlan(input, ctx)) return;
     const plans = readFamiliarWakePlans(ctx);
     const plan = plans.find(p => p.id === input.planId && p.scheduleId === input.scheduleId && p.status === "active" && p.nextRunAt === due.nextRunAt);
     if (!plan) return;
 
-    // No await between checking and claiming; concurrent plans cannot both pass.
     const originalRunAt = plan.nextRunAt;
-    const interval = plan.everyMinutes;
-    plan.lastRun = { at: now, status: "running" };
-    if (interval === undefined) plan.status = "completed";
-    else plan.nextRunAt += (Math.floor((now - plan.nextRunAt) / (interval * 60_000)) + 1) * interval * 60_000;
-    save(plans, ctx);
-    state.wakingSessionId = input.sessionId;
+    const requestId = `familiar:${plan.id}:${input.scheduleId}:${originalRunAt}`;
+    // Capture exact branch/head/tail before inspecting its interactive state. Host admission
+    // compares this same tail atomically, so a later human run cannot be interrupted by a stale check.
+    const identity = await ctx.sessions.getScheduledInputIdentity(input.sessionId, requestId);
+    if (!identity || state.stopped || state.wakingSessionId ||
+        signal.aborted || ctx.host.isShuttingDown() || !currentPlan(input, ctx)) return;
+    const entries = await ctx.sessions.branchEntries(due.agentId, identity.expectedBranchId);
+    if (!entries || ctx.sessions.isInteractiveHang(entries, new Set(Object.keys(interactive)))) return;
+    if (state.stopped || state.wakingSessionId || signal.aborted || ctx.host.isShuttingDown() || !currentPlan(input, ctx)) return;
+    // Re-read after asynchronous identity capture, then claim and persist synchronously.
+    const latestPlans = readFamiliarWakePlans(ctx);
+    const latest = latestPlans.find(p => p.id === plan.id && p.scheduleId === input.scheduleId &&
+        p.status === "active" && p.nextRunAt === originalRunAt);
+    if (!latest) return;
+    latest.lastRun = { at: now, status: "running" };
+    latest.claim = { sessionId: input.sessionId, scheduleId: input.scheduleId, originalRunAt, identity };
+    if (latest.everyMinutes === undefined) latest.status = "completed";
+    else latest.nextRunAt += (Math.floor((now - latest.nextRunAt) / (latest.everyMinutes * 60_000)) + 1) * latest.everyMinutes * 60_000;
+    save(latestPlans, ctx);
     notifyChanged(ctx);
+    await waitForDelivery(deliverClaim(latest, ctx, signal), signal);
+}
 
-    // The host's prompt has no AbortSignal: pausing/cancelling a wake must release the
-    // durable invocation without waiting for its chat turn (which may itself call cancel).
-    // Keep the delivery alive and retain the wake guard until that admitted turn settles.
-    const delivery = (async () => {
-        let status: "triggered" | "failed" = "triggered";
-        let busy = false;
-        let message: string | undefined;
-        try {
-            // The native task owns scheduling only. The SDK dispatches to the active chat branch,
-            // runs host hooks and waits for the turn; no host agent lock or durable transaction is held here.
-            const receipt = await ctx.sessions.prompt(input.sessionId,
-                `${FAMILIAR_WAKE_PREFIX} ${plan.id}\n` +
-                "This is a scheduled wake, not a new human message. Execute only the previously authorized task. " +
-                "Do not create another wake plan or invent further authorization. Report meaningful results in this conversation.\n" +
-                (plan.eventId ? "If the referenced event cannot be read, stop without acting.\n" : "") +
-                `Title: ${plan.title}\n${plan.activityId ? `Linked activity: ${plan.activityId}\n` : ""}Task: ${plan.prompt}`,
-                { requestId: `familiar:${plan.id}:${input.scheduleId}:${originalRunAt}` });
-            if (receipt.submission.status === "unanswered") {
-                status = "failed";
-                message = receipt.submission.reason.slice(0, 300);
-            }
-        } catch (err) {
-            busy = Boolean(ctx.sessions.SessionBusyError && err instanceof ctx.sessions.SessionBusyError);
-            status = "failed";
-            message = err instanceof Error ? err.message.slice(0, 300) : "Wake failed";
-        } finally {
-            state.wakingSessionId = undefined;
-        }
-        if (state.stopped) return;
-        const latestPlans = readFamiliarWakePlans(ctx);
-        const latest = latestPlans.find(p => p.id === plan.id && p.lastRun?.at === now && p.lastRun.status === "running");
-        if (!latest) return;
-        if (busy && latest.scheduleId === input.scheduleId && (latest.status === "active" || latest.status === "completed")) {
-            latest.status = "active";
-            latest.nextRunAt = originalRunAt;
-            delete latest.lastRun;
-        } else {
-            latest.lastRun = { at: now, status, ...(message ? { message } : {}) };
-        }
-        save(latestPlans, ctx);
-        notifyChanged(ctx);
-    })().catch(err => {
-        ctx.log.warn(`[familiar] wake delivery bookkeeping: ${String(err)}`);
-        if (!state.stopped) recoverFamiliarWakes(ctx);
-    });
-    if (signal.aborted) return;
+async function waitForDelivery(delivery: Promise<void> | undefined, signal: AbortSignal): Promise<void> {
+    if (!delivery || signal.aborted) return;
     let abortWait!: () => void;
     try {
         await Promise.race([delivery, new Promise<void>(resolve => {
@@ -299,6 +277,86 @@ async function dispatchOccurrence(input: WakeTaskInput, ctx: ExtensionContext, n
     } finally {
         signal.removeEventListener("abort", abortWait);
     }
+}
+
+/** Deliver or reconcile one independently persisted occurrence; never admit a different branch. */
+function deliverClaim(plan: FamiliarWakePlan, ctx: ExtensionContext, signal?: AbortSignal): Promise<void> {
+    const state = runner(ctx);
+    const claim = plan.claim;
+    const at = plan.lastRun?.at;
+    if (!claim || at === undefined || state.wakingSessionId || state.stopped) return Promise.resolve();
+    state.wakingSessionId = claim.sessionId;
+    const getCurrent = () => readFamiliarWakePlans(ctx).find(p => p.id === plan.id &&
+        p.lastRun?.at === at && p.lastRun.status === "running" &&
+        p.claim?.identity.requestId === claim.identity.requestId);
+    const authorized = () => {
+        const latest = getCurrent();
+        const cfg = readFamiliarConfig(ctx);
+        return Boolean(latest && latest.scheduleId === claim.scheduleId &&
+            (latest.status === "active" || latest.status === "completed") &&
+            cfg.sessionId === claim.sessionId && cfg.boundAgentId === latest.agentId &&
+            !eventWakeProblem(latest, ctx) && state.retiringSessionId !== claim.sessionId &&
+            !state.stopped && !signal?.aborted && !ctx.host.isShuttingDown() &&
+            !ctx.agents.isExtensionDisabled(ctx.id, latest.agentId));
+    };
+    const delivery = (async () => {
+        let status: "triggered" | "failed" = "triggered";
+        let busy = false;
+        let message: string | undefined;
+        try {
+            const prior = await ctx.sessions.readScheduledInput(claim.sessionId, claim.identity);
+            if (prior.state === "unknown") throw new Error("Wake admission could not be verified; not replayed.");
+            if (prior.state === "absent") {
+                if (!authorized()) throw new Error("Wake authorization was withdrawn; not replayed.");
+                await ctx.sessions.submitScheduledInput(claim.sessionId, {
+                    ...claim.identity,
+                    content: `${FAMILIAR_WAKE_PREFIX} ${plan.id}
+` +
+                        "This is a scheduled wake, not a new human message. Execute only the previously authorized task. " +
+                        "Do not create another wake plan or invent further authorization. Report meaningful results in this conversation.\n" +
+                        (plan.eventId ? "If the referenced event cannot be read, stop without acting.\n" : "") +
+                        `Title: ${plan.title}
+${plan.activityId ? `Linked activity: ${plan.activityId}
+` : ""}Task: ${plan.prompt}`,
+                    source: { kind: plan.eventId ? "event" : "schedule", id: plan.eventId ?? plan.id, title: plan.title },
+                }, authorized);
+            }
+            const settled = await ctx.sessions.waitScheduledInput(claim.sessionId, claim.identity);
+            if (settled.state !== "present") throw new Error("Wake settlement could not be verified.");
+            const receipt = settled.receipt.submission;
+            if (receipt.status !== "done") throw new Error(receipt.status === "unanswered" ? receipt.reason : "Wake not settled.");
+        } catch (err) {
+            busy = Boolean(ctx.sessions.SessionBusyError && err instanceof ctx.sessions.SessionBusyError);
+            status = "failed";
+            message = err instanceof Error ? err.message.slice(0, 300) : "Wake failed";
+        } finally {
+            state.wakingSessionId = undefined;
+        }
+        if (state.stopped) return;
+        const latestPlans = readFamiliarWakePlans(ctx);
+        const latest = latestPlans.find(p => p.id === plan.id && p.lastRun?.at === at &&
+            p.lastRun.status === "running" && p.claim?.identity.requestId === claim.identity.requestId);
+        if (!latest) return;
+        if (busy && latest.scheduleId === claim.scheduleId && (latest.status === "active" || latest.status === "completed")) {
+            latest.status = "active";
+            latest.nextRunAt = claim.originalRunAt;
+            delete latest.lastRun;
+        } else {
+            latest.lastRun = { at, status, ...(message ? { message } : {}) };
+        }
+        delete latest.claim;
+        save(latestPlans, ctx);
+        notifyChanged(ctx);
+        if (busy && latest.status === "active") {
+            void reconcileFamiliarWakes(ctx).catch(err => ctx.log.warn(`[familiar] wake reconciliation: ${String(err)}`));
+        }
+    })().catch(err => {
+        ctx.log.warn(`[familiar] wake delivery bookkeeping: ${String(err)}`);
+    }).finally(() => {
+        if (state.delivery === delivery) state.delivery = undefined;
+    });
+    state.delivery = delivery;
+    return delivery;
 }
 
 export const FamiliarWakeTask = defineTask<WakeTaskInput, WakeTaskState, WakeTaskResult>({
@@ -324,7 +382,8 @@ export const FamiliarWakeTask = defineTask<WakeTaskInput, WakeTaskState, WakeTas
             if (decodeSessionId(input.sessionId)?.conversationId !== runtime.conversationId) { await terminate(); return; }
             const now = runtime.now();
             if (ctx.host.isShuttingDown()) { await sleep(now + BUSY_RETRY_MS); return; }
-            recoverFamiliarWakes(ctx);
+            await waitForDelivery(recoverFamiliarWakes(ctx), runtime.signal);
+            if (runtime.signal.aborted) { await terminate(true); return; }
             const plan = currentPlan(input, ctx);
             if (!plan) { await terminate(); return; }
             if (plan.nextRunAt > now) { await sleep(plan.nextRunAt); return; }

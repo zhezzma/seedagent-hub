@@ -582,6 +582,12 @@ describe("StepMusic 音乐生成 durable 任务（真实 Harness）", () => {
             expect(settled.state.status).toBe("terminal");
             expect(settled.state.outcome.status).toBe("completed");
             expect((settled.state.outcome.result as { disposition?: string } | null)?.disposition).toBe("completed");
+            expect(settled.state.outcome.result).toMatchObject({
+                disposition:"completed",
+                delivery:{status:"delivered",requestId:`${REQUEST_ID}:re1`,conversationId:fixture.rootId,
+                    submissionId:re1?.id,entryId:re1?.entry,answerStatus:"done"},
+            });
+
         } finally {
             releaseGate();
             await fixture.close();
@@ -632,15 +638,14 @@ describe("StepMusic 音乐生成 durable 任务（真实 Harness）", () => {
             // 差计算），一次性大跳不会加速定时器——先等一轮真实唤醒（queued 分支
             // 重锚），再跳 3 分钟等下一轮唤醒。旧版窗口从首投起算：此轮唤醒即超窗
             // 放弃吞通知；新版 queued 重锚不烧窗口——任务不得终态
-            await new Promise((resolve) => setTimeout(resolve, 6_000));
+            const before=await fixture.harness.commit(
+                async tx => (await tx.scanTasks({},50)).items.find(t=>t.id===taskId),CTX);
+            expect(before?.state).toMatchObject({status:"sleeping",checkpoint:{awaitingSettlement:true}});
             fixture.fakeNow.value += 3 * 60_000;
-            await new Promise((resolve) => setTimeout(resolve, 6_000));
-            const mid = await fixture.harness.commit(
-                async (tx: any) => (await tx.scanTasks({}, 50) as { items: Array<{ id: string; status: string }> }).items.find((t) => t.id === taskId),
-                CTX,
-            );
-            expect(mid).toBeDefined(); // scanTasks 找不到任务时 not.toBe 会空泛通过
-            expect(mid.status).not.toBe("terminal");
+            fixture.harness.resume();
+            const after=await fixture.harness.commit(
+                async tx => (await tx.scanTasks({},50)).items.find(t=>t.id===taskId),CTX);
+            expect(after?.state).toEqual(before?.state);
 
             // 停止按钮撤回 queued 回执（旧 id 作废）→ gate 放行 + 时钟快进：
             // 下一轮真实唤醒（≤5s）时重投窗口未烧（上轮刚重锚）→ :re1 重投
@@ -704,16 +709,14 @@ describe("StepMusic 音乐生成 durable 任务（真实 Harness）", () => {
 
         await MusicGenTask.definition.phases.deliver(fakeTask as any, fakeRuntime as any, CTX);
         expect(commits).toEqual([
-            { status: "terminal", outcome: { status: "completed", result: { disposition: "completed" } } },
+            { status: "terminal", outcome: { status: "completed", result: { disposition: "completed", delivery: {status:"undelivered",reason:"delivery-window-expired",requestId:fakeTask.state.checkpoint.requestId} } } },
         ]);
         expect(fakeRuntime.conversation).not.toHaveBeenCalled();
     });
 
     it("deliver 相初始哨兵 lastAttemptAt=0 经长时间停机恢复时，仍先落盘锚点并完成首次投递", async () => {
         const commits: unknown[] = [];
-        const submit = vi.fn(async () => ({
-            status: async () => ({ status: "answered", entry: { id: "e-1" } }),
-        }));
+        const admit = vi.fn(async () => {});
         const recoveredAt = 9_000_000;
         const fakeRuntime = {
             conversationId: "conv-1" as ConversationId,
@@ -725,7 +728,8 @@ describe("StepMusic 音乐生成 durable 任务（真实 Harness）", () => {
                 });
                 if (next !== undefined) commits.push(next);
             }),
-            conversation: vi.fn(async () => ({ submit })),
+            conversation: vi.fn(async () => ({ admit })),
+            taskId: 99,
         };
         const fakeTask = {
             abortRequested: false,
@@ -756,14 +760,12 @@ describe("StepMusic 音乐生成 durable 任务（真实 Harness）", () => {
         };
 
         await MusicGenTask.definition.phases.deliver(fakeTask as any, fakeRuntime as any, CTX);
-        expect(submit).toHaveBeenCalledTimes(1);
+        expect(admit).toHaveBeenCalledTimes(1);
         expect(commits[0]).toMatchObject({
-            status: "running",
-            checkpoint: { lastAttemptAt: recoveredAt },
+            status: "sleeping",
+            checkpoint: { lastAttemptAt: recoveredAt, awaitingSettlement: true },
         });
-        expect(commits[commits.length - 1]).toEqual({
-            status: "terminal",
-            outcome: { status: "completed", result: { disposition: "completed" } },
-        });
+        expect(commits).toHaveLength(1);
+        expect(commits[0]).toMatchObject({ signals: [expect.anything()] });
     });
 });

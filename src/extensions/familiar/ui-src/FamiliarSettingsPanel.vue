@@ -38,7 +38,6 @@ const snapshot = ref("");
 
 const form = reactive({
     boundAgentId: "",
-    name: "Dot",
     memorySyncEnabled: true,
 });
 
@@ -59,7 +58,6 @@ function applyPayload(data: SettingsPayload) {
     memoryInfo.value = data.memory;
 
     form.boundAgentId = data.config.boundAgentId || "";
-    form.name = data.config.name || "Dot";
     form.memorySyncEnabled = data.config.memorySyncEnabled !== false;
     snapshot.value = serializeForm();
 }
@@ -103,7 +101,6 @@ async function save() {
             method: "PUT",
             body: {
                 boundAgentId: form.boundAgentId,
-                name: form.name.trim() || "Dot",
                 memorySyncEnabled: form.memorySyncEnabled,
                 ...(isSwitchingAgent.value ? { confirmRebind: true } : {}),
             },
@@ -191,18 +188,7 @@ onMounted(() => {
             </div>
         </div>
 
-        <div class="flex flex-col gap-1.5">
-            <label class="text-xs font-medium text-base-content/80">
-                {{ tr("陪伴精灵显示名称", "Familiar Display Name") }}
-            </label>
-            <input
-                v-model="form.name"
-                type="text"
-                maxlength="32"
-                class="input input-bordered input-sm w-full"
-                :placeholder="tr('例如 Dot', 'e.g. Dot')"
-            />
-        </div>
+
 
         <div class="rounded-xl border border-base-300/80 bg-base-200/35 p-3 flex flex-col gap-2">
             <label class="flex items-center justify-between gap-3 cursor-pointer">

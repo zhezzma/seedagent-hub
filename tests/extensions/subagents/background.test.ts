@@ -84,7 +84,7 @@ beforeEach(() => {
             resolveWorkspaceDir: (agentId: string, cfg?: { workspaceDir?: string }) =>
                 cfg?.workspaceDir || join(state.dataRoot, "agents", agentId, "ws"),
         },
-        agents: { get: getAgentMock, has: () => true, load: (id: string) => ({ id, name: id }), getSkills: async () => readSkillsFromDisk(), getExtensionCatalogGlobal: () => [] },
+        agents: { renderRuntime: (sessionId: string) => `## 运行时\n会话: ${sessionId}\n数据目录: /data`, get: getAgentMock, has: () => true, load: (id: string) => ({ id, name: id }), getSkills: async () => readSkillsFromDisk(), getExtensionCatalogGlobal: () => [] },
         models: {
             ensureBuilt: async () => {},
             getModel: () => undefined,

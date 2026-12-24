@@ -933,6 +933,84 @@ describe("MiniMax 视频生成 durable 任务（真实 Harness）", () => {
         }
     }, 30_000);
 
+    it("stopping a queued media report withdraws only its native input, leaving the receiving run and unrelated queue intact", async () => {
+        routeQueryAndDownload(
+            { status: "succeeded", content: { url: DOWNLOAD_URL } },
+            () => new Response(mp4Bytes(), { status: 200, headers: { "content-length": "64" } }),
+        );
+        let releaseGate:()=>void=()=>{};
+        const gate=new Promise<void>(resolve=>{releaseGate=resolve});
+        const first:FauxResponseStep=async (_context,options)=>{
+            await Promise.race([gate,new Promise<never>((_,reject)=>options?.signal?.addEventListener("abort",()=>reject(Error("unexpected receiving-run abort")),{once:true}))]);
+            return fauxAssistantMessage([fauxText("parent finished")]);
+        };
+        const fixture=await openHarness({firstStep:first});
+        bridge.harness=fixture.harness;bridge.conversationId=fixture.rootId;
+        try {
+            const root=(await fixture.harness.conversation(fixture.rootId,CTX))!;
+            const parent=await root.submit({type:"input",content:"hold parent",requestId:"hold-parent"},CTX);
+            const unrelated=await root.submit({type:"input",content:"unrelated queued input",requestId:"other-queued",whenBusy:"followUp"},CTX);
+            const taskId=await createVideoTask(fixture,{taskId:"upstream-stop-report",sessionId:"vid-agent-1",caption:"fixture",model:"MiniMax-H3"});
+            const reportId="video-report:minimax:upstream-stop-report";
+            fixture.harness.resume();
+            expect(await until(async()=>{
+                const record=await fixture.harness.commit(tx=>tx.submissionByRequest(fixture.rootId,reportId),CTX);
+                return record?.status==="queued";
+            })).toBe(true);
+            expect((await parent.status(CTX)).status).toBe("placed");
+            expect((await unrelated.status(CTX)).status).toBe("queued");
+            const stopped=await stopVideoTask("vid-agent-1","upstream-stop-report");
+            expect(stopped.ok).toBe(true);
+            expect((await fixture.harness.waitForTask(taskId,CTX)).state.outcome.status).toBe("aborted");
+            const withdrawn=await fixture.harness.commit(tx=>tx.submissionByRequest(fixture.rootId,reportId),CTX);
+            expect(withdrawn).toMatchObject({status:"unanswered",reason:"aborted"});
+            expect(withdrawn?.entry).toBeUndefined();
+            expect((await parent.status(CTX)).status).toBe("placed");
+            expect((await unrelated.status(CTX)).status).toBe("queued");
+            releaseGate();
+            expect((await parent.wait(CTX)).status).toBe("done");
+            expect((await unrelated.wait(CTX)).status).toBe("done");
+            const transcript=await transcriptText(fixture);
+            expect(transcript.user).toContain("unrelated queued input");
+            expect(transcript.user.some(s=>s.includes("upstream-stop-report")||s.startsWith("[视频生成"))).toBe(false);
+            expect(await fixture.harness.commit(tx=>tx.submissionByRequest(fixture.rootId,reportId+":re1"),CTX)).toBeUndefined();
+            expect(queryCallCount()).toBe(1);
+        }finally{releaseGate();await fixture.close();}
+    },30000);
+
+    it("refuses to stop a media report once native placement has won, without aborting its receiving model run", async()=>{
+        routeQueryAndDownload(
+            {status:"succeeded",content:{url:DOWNLOAD_URL}},
+            ()=>new Response(mp4Bytes(),{status:200,headers:{"content-length":"64"}}),
+        );
+        let releaseGate:()=>void=()=>{};
+        const gate=new Promise<void>(resolve=>{releaseGate=resolve});
+        const first:FauxResponseStep=async (_context,options)=>{
+            await Promise.race([gate,new Promise<never>((_,reject)=>options?.signal?.addEventListener("abort",()=>reject(Error("unexpected receiving-run abort")),{once:true}))]);
+            return fauxAssistantMessage([fauxText("receipt answered")]);
+        };
+        const fixture=await openHarness({firstStep:first});
+        bridge.harness=fixture.harness;bridge.conversationId=fixture.rootId;
+        try{
+            const taskId=await createVideoTask(fixture,{taskId:"upstream-placed-report",sessionId:"vid-agent-1",caption:"fixture",model:"MiniMax-H3"});
+            fixture.harness.resume();
+            const reportId="video-report:minimax:upstream-placed-report";
+            expect(await until(async()=>{
+                const record=await fixture.harness.commit(tx=>tx.submissionByRequest(fixture.rootId,reportId),CTX);
+                return record?.status==="placed";
+            })).toBe(true);
+            const result=await stopVideoTask("vid-agent-1","upstream-placed-report");
+            expect(result.ok).toBe(false);
+            const terminal=await fixture.harness.waitForTask(taskId,CTX);
+            expect(terminal.state.outcome).toMatchObject({status:"completed",result:{disposition:"completed",delivery:{status:"delivered",requestId:reportId,answerStatus:"placed"}}});
+            const placed=await fixture.harness.commit(tx=>tx.submissionByRequest(fixture.rootId,reportId),CTX);
+            expect(placed?.status).toBe("placed");
+            releaseGate();
+            const submission=await fixture.harness.submission(placed!.id,CTX);
+            expect((await submission!.wait(CTX)).status).toBe("done");
+        }finally{releaseGate();await fixture.close();}
+    },30000);
+
     it("回执被会话中止撤回 → deliver 相升位重投 video-report:<渠道>:<id>:re1 → 送达后终态", async () => {
         // 复现音乐侧 GYJClient-8710 同款语义（钉住 deliver 相照抄时的标识符替换）：
         // 主会话 busy 期回执排队，用户停止会话 → withdrawQueuedInputs 撤回回执
@@ -1011,6 +1089,12 @@ describe("MiniMax 视频生成 durable 任务（真实 Harness）", () => {
             expect(settled.state.status).toBe("terminal");
             expect(settled.state.outcome.status).toBe("completed");
             expect((settled.state.outcome.result as { disposition?: string } | null)?.disposition).toBe("completed");
+            expect(settled.state.outcome.result).toMatchObject({
+                disposition:"completed",
+                delivery:{status:"delivered",requestId:`${REQUEST_ID}:re1`,conversationId:fixture.rootId,
+                    submissionId:re1?.id,entryId:re1?.entry,answerStatus:"done"},
+            });
+
         } finally {
             releaseGate();
             await fixture.close();
@@ -1062,11 +1146,8 @@ describe("MiniMax 视频生成 durable 任务（真实 Harness）", () => {
             expect(await untilSleepingWith(fixture, taskId, (cp) => cp.phase === "deliver")).toBe(true);
             fixture.fakeNow.value += 3 * 60_000;
             fixture.harness.resume();
-            const reanchoredAt = fixture.fakeNow.value;
             expect(await untilSleepingWith(
-                fixture,
-                taskId,
-                (cp) => cp.phase === "deliver" && cp.lastAttemptAt === reanchoredAt,
+                fixture, taskId, (cp) => cp.phase === "deliver" && cp.awaitingSettlement === true,
             )).toBe(true);
 
             // 撤回 queued 回执 → gate 放行 + 时钟快进唤醒：重投窗口未烧 → :re1 重投送达
@@ -1096,9 +1177,7 @@ describe("MiniMax 视频生成 durable 任务（真实 Harness）", () => {
 
     it("deliver 相初始哨兵 lastAttemptAt=0 经停机 ≥ 2 分钟恢复时，先落盘锚点并完成首次投递（不跳过首投）", async () => {
         const commits: unknown[] = [];
-        const submit = vi.fn(async () => ({
-            status: async () => ({ status: "answered", entry: { id: "e-vid-1" } }),
-        }));
+        const admit = vi.fn(async () => {});
         const recoveredAt = 9_500_000;
         const fakeRuntime = {
             conversationId: "conv-1" as ConversationId,
@@ -1110,7 +1189,8 @@ describe("MiniMax 视频生成 durable 任务（真实 Harness）", () => {
                 });
                 if (next !== undefined) commits.push(next);
             }),
-            conversation: vi.fn(async () => ({ submit })),
+            conversation: vi.fn(async () => ({ admit })),
+            taskId: 99,
         };
         const fakeTask = {
             abortRequested: false,
@@ -1142,14 +1222,12 @@ describe("MiniMax 视频生成 durable 任务（真实 Harness）", () => {
         };
 
         await VideoGenTask.definition.phases.deliver(fakeTask as any, fakeRuntime as any, CTX);
-        expect(submit).toHaveBeenCalledTimes(1);
+        expect(admit).toHaveBeenCalledTimes(1);
         expect(commits[0]).toMatchObject({
-            status: "running",
-            checkpoint: { lastAttemptAt: recoveredAt },
+            status: "sleeping",
+            checkpoint: { lastAttemptAt: recoveredAt, awaitingSettlement: true },
         });
-        expect(commits[commits.length - 1]).toEqual({
-            status: "terminal",
-            outcome: { status: "completed", result: { disposition: "completed" } },
-        });
+        expect(commits).toHaveLength(1);
+        expect(commits[0]).toMatchObject({ signals: [expect.anything()] });
     });
 });

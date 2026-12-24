@@ -70,6 +70,7 @@ export function createMockExtensionContext(opts: MockContextOptions = {}): Exten
             create: async (agentId: string) => ({ id: agentId }),
             reload: async (agentId: string) => ({ id: agentId }),
             getDisplayName: (agentId: string) => agentId,
+            renderRuntime: (sessionId: string) => `## 运行时\n会话: ${sessionId}\n数据目录: ${root}`,
             invalidateResources: noop,
             isExtensionDisabled: () => false,
             getSkills: async () => [],

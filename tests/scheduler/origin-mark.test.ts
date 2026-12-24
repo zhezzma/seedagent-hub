@@ -1,3 +1,4 @@
+import { scheduledInputFixture } from "./scheduled-input-fixture.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionContext, PromptReceipt } from "@seedagent/sdk";
 import type { ConversationId, EntryId, SubmissionId } from "@earendil-works/pi-durable";
@@ -17,8 +18,11 @@ vi.mock("@/extensions/scheduler/task-logger.js", () => ({
 }));
 
 import { TaskScheduler } from "@/extensions/scheduler/scheduler.js";
+import { deliveryDispatcher } from "@/extensions/scheduler/delivery-dispatcher.js";
+import { taskLogger } from "@/extensions/scheduler/task-logger.js";
 
 const mockAgentHas = vi.fn(() => true);
+const mockDisabled = vi.fn((_extension: string, _agentId?: string) => false);
 const mockNewSession = vi.fn();
 const mockEnsure = vi.fn();
 const mockPrompt = vi.fn<(sessionId: string, prompt: string) => Promise<PromptReceipt>>();
@@ -40,6 +44,9 @@ const mockSetOrigin = vi.fn();
 
 beforeEach(() => {
     mockAgentHas.mockReset().mockReturnValue(true);
+    mockDisabled.mockReset().mockReturnValue(false);
+    vi.mocked(deliveryDispatcher.dispatch).mockClear();
+    vi.mocked(taskLogger.log).mockClear();
     mockNewSession.mockReset();
     mockEnsure.mockReset();
     mockPrompt.mockReset().mockImplementation(async sessionId => answeredReceipt(sessionId));
@@ -52,11 +59,11 @@ beforeEach(() => {
         log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), task: vi.fn() },
         paths: { logsDir: "/tmp/sched-logs" },
         config: { get: () => ({}), update: vi.fn() },
-        agents: { has: mockAgentHas, list: () => ["coder"], load: (id: string) => ({ id, name: id }), getDisplayName: (id: string) => id, isExtensionDisabled: () => false },
+        agents: { has: mockAgentHas, list: () => ["coder"], load: (id: string) => ({ id, name: id }), getDisplayName: (id: string) => id, isExtensionDisabled: mockDisabled },
         sessions: {
             new: mockNewSession,
             ensure: mockEnsure,
-            prompt: mockPrompt,
+            ...scheduledInputFixture(mockPrompt),
             messages: mockGetMessages,
             info: mockGetSessionInfo,
             updateMeta: mockUpdateMeta,
@@ -154,4 +161,49 @@ describe("TaskScheduler runJob newSession 归属标记（setOrigin 镜像）", (
         await new Promise((resolve) => setImmediate(resolve));
         expect(mockPrompt).toHaveBeenCalledWith("session-42", "执行定时任务");
     });
+
+    it.each(["agent-disabled", "extension-disabled", "timer-replaced", "disposed"] as const)(
+        "heartbeat revoked while preparing (%s) never submits or emits an empty success", async (kind) => {
+            const scheduler = new TaskScheduler();
+            let release!: () => void;
+            let authorized = true;
+            let entered!: () => void;
+            const waiting = new Promise<void>(resolve => { entered = resolve; });
+            mockNewSession.mockImplementationOnce(() => {
+                entered();
+                return new Promise<string>(resolve => { release = () => resolve("session-42"); });
+            });
+            const pending = (scheduler as any).runJob({
+                ...RUN_JOB_BASE,
+                source: "heartbeat",
+                executionTarget: { type: "newSession", agentId: "coder" },
+                scheduleKind: "heartbeat",
+                heartbeatAuthorized: () => authorized,
+            });
+            await waiting;
+            if (kind === "agent-disabled") mockDisabled.mockImplementation((_extension, agentId) => agentId === "coder");
+            if (kind === "extension-disabled") mockDisabled.mockImplementation((_extension, agentId) => !agentId);
+            if (kind === "timer-replaced") authorized = false;
+            if (kind === "disposed") scheduler.dispose();
+            release();
+            await expect(pending).resolves.toEqual({});
+            expect(mockPrompt).not.toHaveBeenCalled();
+            expect(deliveryDispatcher.dispatch).not.toHaveBeenCalled();
+            expect(taskLogger.log).not.toHaveBeenCalled();
+        },
+    );
+
+    it("a still-authorized heartbeat submits and records success normally", async () => {
+        mockNewSession.mockResolvedValue("session-42");
+        const scheduler = new TaskScheduler();
+        await expect((scheduler as any).runJob({
+            ...RUN_JOB_BASE,
+            source: "heartbeat", executionTarget: { type: "newSession", agentId: "coder" },
+            scheduleKind: "heartbeat", heartbeatAuthorized: () => true,
+        })).resolves.toEqual({ sessionId: "session-42" });
+        expect(mockPrompt).toHaveBeenCalledOnce();
+        expect(deliveryDispatcher.dispatch).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ executionStatus: "OK", agentId: "coder" }));
+        expect(taskLogger.log).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ status: "OK" }));
+    });
+
 });
