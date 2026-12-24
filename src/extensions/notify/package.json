@@ -1,6 +1,6 @@
 {
   "name": "notify",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "任务结束（完成/失败/阻塞）时按用户要求发出最终通知。",
   "engines": {

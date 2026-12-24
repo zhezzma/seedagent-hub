@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { ChannelWechatError } from './types.js';
-import { getWechatContext } from './ctx.js';
+import { assertWechatCredentialsReady, getWechatContext } from './ctx.js';
 
 export const ILINK_API_BASE_URL = 'https://ilinkai.weixin.qq.com';
 export const CDN_BASE_URL = 'https://novac2c.cdn.weixin.qq.com/c2c';
@@ -174,6 +174,7 @@ export function parseWeixinApiJson<T>(rawText: string): T {
 }
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+    assertWechatCredentialsReady();
     let response: Response;
     try {
         response = await fetch(url, init);
@@ -303,6 +304,7 @@ export async function fetchQrCode(baseUrl = ILINK_API_BASE_URL, localTokenList: 
 }
 
 export async function pollQrStatus(qrcode: string, opts: { baseUrl?: string; verifyCode?: string; timeoutMs?: number; abortSignal?: AbortSignal } = {}): Promise<WeixinQrStatusResponse> {
+    assertWechatCredentialsReady();
     const baseUrl = opts.baseUrl ?? ILINK_API_BASE_URL;
     const timeoutMs = opts.timeoutMs ?? QR_LONG_POLL_TIMEOUT_MS;
     let endpoint = `ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qrcode)}`;
@@ -544,6 +546,7 @@ export async function uploadEncryptedMediaToCdn(params: {
     const maxAttempts = 3;
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        assertWechatCredentialsReady();
         let response: Response;
         try {
             response = await fetch(url, {
@@ -728,6 +731,7 @@ export async function downloadInboundMedia(
     const maxBytes = opts?.maxBytes ?? WEIXIN_MEDIA_MAX_BYTES;
     const timeoutMs = opts?.timeoutMs ?? CDN_MEDIA_TIMEOUT_MS;
     let response: Response;
+    assertWechatCredentialsReady();
     try {
         response = await fetch(downloadUrl, { signal: AbortSignal.timeout(timeoutMs) });
     } catch (error) {

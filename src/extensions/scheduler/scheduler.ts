@@ -51,6 +51,8 @@ function parseIntervalMs(every: string): number {
 export class TaskScheduler {
     private tasks = new Map<string, ScheduledTask>();
     private cronJobs = new Map<string, CronScheduledTask>();
+    private readonly deferredAtTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    private readonly claimingAt = new Map<string, { cancelled: boolean }>();
     /** 心跳定时器，以 agentId 为键 */
     private heartbeatTimers = new Map<string, ReturnType<typeof setInterval>>();
     /** singleSession 模式下的心跳专用 session 缓存，提升复用命中率 */
@@ -103,6 +105,7 @@ export class TaskScheduler {
             // 中断整轮会让坏任务之后的作业不加载，违背「尽量全恢复」语义。
             try {
                 this.startCronJob(task);
+                this.retryOverdueAt(task, 0);
             } catch (error) {
                 getSchedulerContext().log.warn(`[scheduler] 加载任务排程失败（已跳过）: ${task.id}（${error instanceof Error ? error.message : String(error)}）`);
             }
@@ -194,6 +197,8 @@ export class TaskScheduler {
         // 扩展全局禁用时 startCronJob 静默不排（作业由 restartCronJobs 恢复），
         // 与旧行为一致，不视为失败。
         this.startCronJob(task);
+        const claim = this.claimingAt.get(taskId);
+        if (claim) claim.cancelled = true;
         task.enabled = true;
         this.markShardDirty(this.shardOf(task));
         this.persist();
@@ -209,6 +214,8 @@ export class TaskScheduler {
         const task = this.tasks.get(taskId);
         if (!task) return false;
 
+        const claim = this.claimingAt.get(taskId);
+        if (claim) claim.cancelled = true;
         task.enabled = false;
         this.stopCronJob(taskId);
         this.markShardDirty(this.shardOf(task));
@@ -291,6 +298,7 @@ export class TaskScheduler {
             // 中断整轮会让坏任务之后的作业不复活，违背「尽量全恢复」语义。
             try {
                 this.startCronJob(task);
+                this.retryOverdueAt(task, 0);
             } catch (error) {
                 getSchedulerContext().log.warn(`[scheduler] 热启用重排任务失败（已跳过）: ${task.id}（${error instanceof Error ? error.message : String(error)}）`);
             }
@@ -386,6 +394,14 @@ export class TaskScheduler {
      * 执行单个 agent 的心跳 tick。
      */
     private async executeHeartbeat(agentId: string, hbConfig: HeartbeatConfig): Promise<void> {
+        try {
+            await getSchedulerContext().host.runMaintenanceWork(() => this.executeAdmittedHeartbeat(agentId, hbConfig));
+        } catch (error) {
+            if ((error as {code?: string})?.code !== "credential_maintenance") throw error;
+        }
+    }
+
+    private async executeAdmittedHeartbeat(agentId: string, hbConfig: HeartbeatConfig): Promise<void> {
         const heartbeatMdPath = join(getSchedulerContext().paths.agentDir(agentId), "HEARTBEAT.md");
 
         let content: string;
@@ -449,10 +465,19 @@ export class TaskScheduler {
      */
     async executeTask(taskId: string): Promise<void> {
         const task = this.tasks.get(taskId);
-        if (!task) {
-            throw new Error(`Task ${taskId} not found`);
+        if (!task) throw new Error(`Task ${taskId} not found`);
+        try {
+            await getSchedulerContext().host.runMaintenanceWork(async () => {
+                try { await this.executeAdmittedTask(task); }
+                finally { await this.persistChain; }
+            });
+        } catch (error) {
+            if ((error as {code?: string})?.code !== "credential_maintenance") throw error;
+            this.retryOverdueAt(task, 60_000);
         }
+    }
 
+    private async executeAdmittedTask(task: ScheduledTask): Promise<void> {
         const executionTarget = normalizePersistedTask(task).executionTarget;
         const deliveryTargets = canonicalizeDeliveryTargets(task.deliveryTargets);
         const logAgentId = executionTarget.type === "newSession"
@@ -460,15 +485,45 @@ export class TaskScheduler {
             : decodeSessionId(executionTarget.sessionId)?.agentId;
 
         getSchedulerContext().log.info(`Task triggered manually/scheduled: ${task.id}`, logAgentId);
-        task.lastRun = formatTimestamp();
-
         if (task.scheduleKind === 'at') {
+            // An overdue one-shot will be recovered on startup. Commit its consumed
+            // state before any prompt or external delivery so an uncertain run cannot replay.
+            if (this.claimingAt.has(task.id)) return;
+            const claim = { cancelled: false };
+            this.claimingAt.set(task.id, claim);
+            const previousRun = task.lastRun;
+            const previousEnabled = task.enabled;
+            const shard = this.shardOf(task);
+            task.lastRun = formatTimestamp();
             task.enabled = false;
             this.stopCronJob(task.id);
+            this.markShardDirty(shard);
+            try {
+                await this.persist(shard);
+            } catch (error) {
+                // No work has been admitted yet. Restore and retry the still-authorized
+                // occurrence, without undoing an explicit concurrent edit/disable/remove.
+                if (!claim.cancelled && this.tasks.get(task.id) === task) {
+                    task.enabled = previousEnabled;
+                    if (previousRun === undefined) delete task.lastRun;
+                    else task.lastRun = previousRun;
+                    this.markShardDirty(shard);
+                    this.persist();
+                    if (previousEnabled) {
+                        this.startCronJob(task);
+                        this.retryOverdueAt(task, 60_000);
+                    }
+                }
+                throw error;
+            } finally {
+                this.claimingAt.delete(task.id);
+            }
+            if (claim.cancelled || this.tasks.get(task.id) !== task) return;
+        } else {
+            task.lastRun = formatTimestamp();
+            this.markShardDirty(this.shardOf(task));
+            this.persist();
         }
-
-        this.markShardDirty(this.shardOf(task));
-        this.persist();
 
         await this.runJob({
             source: "task",
@@ -703,6 +758,7 @@ export class TaskScheduler {
         const job = cron.schedule(
             task.cron,
             () => {
+                if (!task.enabled || this.tasks.get(task.id) !== task) return;
                 this.executeTask(task.id).catch(err => {
                     // 已在 executeTask 中记录日志
                 });
@@ -714,7 +770,24 @@ export class TaskScheduler {
         this.cronJobs.set(task.id, job);
     }
 
+    /** Only overdue, enabled one-shots are catch-up candidates. No recurring replay. */
+    private retryOverdueAt(task: ScheduledTask, delayMs: number): void {
+        const due = Math.floor(Date.parse(task.scheduleAt) / 60_000) * 60_000;
+        const previous = task.lastRun === undefined ? -Infinity : Date.parse(task.lastRun);
+        if (task.scheduleKind !== "at" || !task.enabled || !this.cronJobs.has(task.id) || this.tasks.get(task.id) !== task ||
+            !Number.isFinite(due) || due > Date.now() || !(previous < due) || this.deferredAtTimers.has(task.id)) return;
+        const timer = setTimeout(() => {
+            this.deferredAtTimers.delete(task.id);
+            if (task.enabled && this.tasks.get(task.id) === task) void this.executeTask(task.id).catch(() => {});
+        }, delayMs);
+        timer.unref?.();
+        this.deferredAtTimers.set(task.id, timer);
+    }
+
     private stopCronJob(taskId: string): void {
+        const timer = this.deferredAtTimers.get(taskId);
+        if (timer) clearTimeout(timer);
+        this.deferredAtTimers.delete(taskId);
         const job = this.cronJobs.get(taskId);
         if (job) {
             job.stop();
@@ -723,10 +796,12 @@ export class TaskScheduler {
     }
 
     /** 分片全量持久化（内存 Map 权威快照 → 各 executionTarget 归属 agent 的 doc）。 */
-    private persist(): void {
-        this.persistChain = this.persistChain.then(() => this.persistNow()).catch((error) => {
+    private persist(requiredShard?: string): Promise<void> {
+        const pending = this.persistChain.then(() => this.persistNow(requiredShard));
+        this.persistChain = pending.catch((error) => {
             getSchedulerContext().log.error(`Failed to persist scheduled tasks: ${error}`);
         });
+        return pending;
     }
 
     /** 任务 → 分片 agent（executionTarget 归属；非法归属 fail-fast 抛错）。 */
@@ -743,11 +818,13 @@ export class TaskScheduler {
         this.dirtyShards.set(shard, (this.dirtyShards.get(shard) ?? 0) + 1);
     }
 
-    private async persistNow(): Promise<void> {
+    private async persistNow(requiredShard?: string): Promise<void> {
         if (!this.loadedOnce) {
+            if (requiredShard) throw new Error("Scheduler task claim cannot be persisted before loading");
             getSchedulerContext().log.warn("[scheduler] skip persistNow before initial task load completes");
             return;
         }
+        if (requiredShard && !getSchedulerContext().agents.has(requiredShard)) throw new Error("Scheduled task agent unavailable");
         if (this.dirtyShards.size === 0) return;
 
         const byAgent = new Map<string, ScheduledTask[]>();
@@ -763,6 +840,7 @@ export class TaskScheduler {
         const targets = Array.from(this.dirtyShards.keys());
         for (const agentId of targets) {
             if (!registered.has(agentId)) {
+                if (agentId === requiredShard) throw new Error("Scheduled task agent unavailable");
                 // 未注册 agent 的脏标记直接丢弃（避免无限重试）。取舍：destroy 主路径
                 // 先发 agent.delete 钩子再物理删 agentDir，标记丢得其所；若目录仍在
                 // 而仅配置损坏（list() 跳过），标记丢失后重新注册会读到残留——客外的
@@ -785,6 +863,7 @@ export class TaskScheduler {
             );
             // 写成功且世代未变才消费脏标记；失败或窗口内新标脏均保留，下次 persist 重试。
             if (ok && this.dirtyShards.get(agentId) === epoch) this.dirtyShards.delete(agentId);
+            if (!ok && agentId === requiredShard) throw new Error("Scheduled task claim could not be persisted");
         }
     }
 

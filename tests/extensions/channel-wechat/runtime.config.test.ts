@@ -72,7 +72,7 @@ setWechatContext({
         create: vi.fn(async () => undefined),
     },
     paths: { dataDir: '/tmp/seedagent-root' },
-    host: { media: { maxImageBytes: IMAGE_MAX_BYTES } },
+    host: { credentials: { assertReady: () => {} }, media: { maxImageBytes: IMAGE_MAX_BYTES } },
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 } as any);
 

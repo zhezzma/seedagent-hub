@@ -68,6 +68,19 @@ async function until<T>(read:()=>Promise<T>,accept:(v:T)=>boolean,ms=10000){
     throw new Error("Timed out");
 }
 describe("Project runtime terminals",()=>{
+    it("reports maintenance busy for pending, running and unconfirmed PTYs across agents",async()=>{
+        const fake=fakeEngine(),store=build(fake.engine);
+        const gate=Promise.withResolvers<void>(),entered=Promise.withResolvers<void>();
+        const original=fake.engine.open;
+        fake.engine.open=async input=>{entered.resolve();await gate.promise;return original(input);};
+        const opening=store.open("other",{requestId:"maintenance"});
+        await entered.promise;
+        expect(store.maintenanceBusy()).toBe(true);
+        gate.resolve();const row=await opening;
+        expect(store.maintenanceBusy()).toBe(true);
+        await store.stop("other",row.id);
+        expect(store.maintenanceBusy()).toBe(false);
+    });
     it("bounds raw output, enforces ownership/workspace/limits, and does not rerun requests",async()=>{
         const fake=fakeEngine(),store=build(fake.engine);
         const app=createTerminalRoutes(ctx,store);
@@ -169,12 +182,14 @@ describe("Project runtime terminals",()=>{
         await expect(store.open("coder",{sessionId:"coder-1",requestId:"uncertain",command:"must not run"})).rejects.toThrow();
         const row=store.list("coder")[0];
         expect(row).toMatchObject({status:"failed",needsCleanup:true});
+        expect(store.maintenanceBusy()).toBe(true);
         expect(fake.handles.size).toBe(1);
         await expect(store.delete("coder",row.id)).rejects.toThrow("Stop terminal");
         await expect(store.input("coder",row.id,"must not send")).rejects.toThrow("not running");
         fake.engine.close=nativeClose;
         expect(await store.stop("coder",row.id)).toMatchObject({status:"stopped"});
         expect(store.list("coder")[0].needsCleanup).toBeUndefined();
+        expect(store.maintenanceBusy()).toBe(false);
         expect(fake.handles.size).toBe(0);expect(fake.writes).toHaveLength(0);
     });
     it("opens the actual Windows ConPTY, sends text, resizes and closes it",async()=>{

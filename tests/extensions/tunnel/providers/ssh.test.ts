@@ -77,7 +77,7 @@ import type { ExtensionContext } from '@seedagent/sdk';
 import { configureTunnelRuntime } from '@/extensions/tunnel/runtime.js';
 
 const store: { config: Record<string, unknown> } = { config: {} };
-const shutdownMock = vi.hoisted(() => ({ isRestarting: false }));
+const shutdownMock = vi.hoisted(() => ({ isRestarting: false, credentialsLocked: false }));
 
 configureTunnelRuntime({
     id: 'tunnel',
@@ -90,7 +90,7 @@ configureTunnelRuntime({
         },
         host: () => ({ serverHost: '0.0.0.0', serverPort: Number(process.env.PORT || 18789) }),
     },
-    host: { isShuttingDown: () => shutdownMock.isRestarting },
+    host: { isShuttingDown: () => shutdownMock.isRestarting, credentials: { assertReady: () => { if (shutdownMock.credentialsLocked) throw Error("locked"); } } },
 } as unknown as ExtensionContext);
 
 const netConnectMock = vi.fn();
@@ -175,6 +175,7 @@ function makeFakeStream() {
 describe('sshProvider state machine', () => {
     beforeEach(() => {
         vi.useFakeTimers();
+        shutdownMock.credentialsLocked = false;
         seedSshConfig();
         fakeClients.instances = [];
         fakeClients.last = null;
@@ -225,6 +226,18 @@ describe('sshProvider state machine', () => {
         });
         // TCP_NODELAY：ssh2 不默认开启，连接建立前显式设置（Nagle+延迟 ACK 防御）
         expect(client!.noDelaySet).toBe(true);
+    });
+
+    it('refuses cached reconnection and safely rejects asynchronous host verification after key loss', async () => {
+        await sshProvider.start();
+        const client = fakeClients.last!;
+        const verify = (client.connectConfig as {hostVerifier:(fingerprint:string)=>boolean}).hostVerifier;
+        shutdownMock.credentialsLocked = true;
+        expect(verify('fixture-fingerprint')).toBe(false);
+        client.emit('close');
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(fakeClients.instances).toHaveLength(1);
+        expect(sshProvider.getState()).toMatchObject({status:'failed',error:'Credential storage is locked or unreadable'});
     });
 
     it('ready + forwardIn success → ready with public URL and explicit 0.0.0.0 binding', async () => {

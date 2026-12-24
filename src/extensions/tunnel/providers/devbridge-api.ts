@@ -16,6 +16,8 @@
  */
 
 /** 校准定的中继 API base（测试经 baseUrl 注入替换，绝不真连）。 */
+import { assertTunnelCredentialsReady } from "../runtime.js";
+
 export const DEVBRIDGE_API_BASE = "https://bridge.developer.myhuaweicloud.com/open-api-inner/v1/relay-controller";
 
 /** 建隧道 body 的集群标识（实测常量，大写 ClusterId）。 */
@@ -111,6 +113,7 @@ export class DevBridgeApi {
      * 以 HTTP_<status> + 状态文本兜底）；网络层失败或超时抛 NetworkError。
      */
     private async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+        assertTunnelCredentialsReady();
         const timeoutSignal = AbortSignal.timeout(this.timeoutMs);
         const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
         let response: Response;

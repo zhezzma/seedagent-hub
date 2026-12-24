@@ -11,7 +11,7 @@
  * 局域网直连始终可用（内嵌服务端本就监听全部网卡，面板常驻展示真实局域网地址），
  * 此处配置只针对远程隧道。
  */
-import { getTunnelLog, requireTunnelCtx } from "./runtime.js";
+import { assertTunnelCredentialsReady, getTunnelLog, requireTunnelCtx } from "./runtime.js";
 
 /** SSH 反向隧道切片：VPS 连接参数 + 管理账号（预热）+ 自动生成的隧道专用凭据 + TOFU 指纹。 */
 export interface SshProviderConfig {
@@ -21,13 +21,13 @@ export interface SshProviderConfig {
     port: number;
     /** SSH 用户名（专用 tunnel 账号，首次连接自动生成，不在面板暴露） */
     username: string;
-    /** SSH 密码（明文存储为主人已接受的安全取舍；v2 可换 ed25519 密钥） */
+    /** SSH 密码（由宿主负责配置存储与保护） */
     password: string;
     /** VPS 侧监听端口（sshd PermitListen 限制该端口），默认 18799 */
     remotePort: number;
     /** 管理账号（默认 root）：仅用于连接时自动配置 VPS（幂等预热的 SSH 凭据） */
     adminUsername: string;
-    /** 管理账号密码（明文存储为已接受的安全取舍） */
+    /** 管理账号密码（由宿主负责配置存储与保护） */
     adminPassword: string;
     /** 服务端启动时自动拉起 */
     autostart: boolean;
@@ -180,19 +180,25 @@ export function readHostFingerprint(host: string): string | null {
  * 指纹在调用时实时读取：并发首连的两条腿中先完成握手的一方为另一方建立信任锚。
  */
 export function verifyAndPinHostFingerprint(host: string, fingerprint: string): boolean {
-    const expected = readHostFingerprint(host);
-    if (!expected) {
-        const { ssh } = readTunnelProvidersConfig();
-        writeProviderConfig("ssh", { ...ssh, hostFingerprintHost: host, hostFingerprint: fingerprint });
-        getTunnelLog().info(`[tunnel] 已固定 VPS 主机密钥指纹（sha256）: ${fingerprint}`);
-        return true;
+    try {
+        assertTunnelCredentialsReady();
+        const expected = readHostFingerprint(host);
+        if (!expected) {
+            const { ssh } = readTunnelProvidersConfig();
+            writeProviderConfig("ssh", { ...ssh, hostFingerprintHost: host, hostFingerprint: fingerprint });
+            getTunnelLog().info(`[tunnel] 已固定 VPS 主机密钥指纹（sha256）: ${fingerprint}`);
+            return true;
+        }
+        if (fingerprint !== expected) {
+            // 零可观测性会让用户把「VPS 重装/换机后的指纹失配」误判为配置损坏而反复预热
+            //（预热腿同样被拒，连 SSH 都进不去）；处置方式必须写进日志
+            getTunnelLog().warn(`[tunnel] VPS 主机密钥指纹不匹配（可能为 VPS 重装/换机，也可能存在中间人）：${host}\n`
+                + `请先通过可信渠道核对 VPS 新指纹。若确认属预期，请停止服务端，通过宿主支持的配置管理方式清除 SSH 的 hostFingerprint 和 hostFingerprintHost（加密配置不可直接编辑），`
+                + `然后启动并重新连接固定（运行中删除无效；不要通过更改地址或关闭校验绕过指纹失配）`);
+        }
+        return fingerprint === expected;
+    } catch {
+        getTunnelLog().warn("[tunnel] SSH fingerprint verification failed; connection refused");
+        return false;
     }
-    if (fingerprint !== expected) {
-        // 零可观测性会让用户把「VPS 重装/换机后的指纹失配」误判为配置损坏而反复预热
-        //（预热腿同样被拒，连 SSH 都进不去）；处置方式必须写进日志
-        getTunnelLog().warn(`[tunnel] VPS 主机密钥指纹不匹配（可能为 VPS 重装/换机，也可能存在中间人）：${host}\n`
-            + `若确认属预期，请先停止服务端，再删除 application.json 中 extensions.tunnel.providers.ssh 的 hostFingerprint 与 hostFingerprintHost 字段，`
-            + `然后启动并重新连接固定（运行中删除无效：内存态会在下次保存时写回）`);
-    }
-    return fingerprint === expected;
 }

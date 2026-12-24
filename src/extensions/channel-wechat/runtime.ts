@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { getWechatContext } from './ctx.js';
+import { assertWechatCredentialsReady, getWechatContext } from './ctx.js';
 import { CDN_BASE_URL, ILINK_API_BASE_URL, downloadInboundMedia, fetchQrCode, notifyStart, notifyStop, pollQrStatus, sendMediaFromFile, sendTextMessage, sendTyping } from './api.js';
 import { createConfigCache } from './config-cache.js';
 import { createPendingLoginManager } from './login-qr.js';
@@ -179,6 +179,7 @@ export class ChannelWechatRuntime {
                 getWechatContext().log.info(`[channel_wechat] sendText account=${loginAccountId} to=${peerUserId} chars=${text.length} hasContext=${Boolean(contextToken)} preview=${JSON.stringify(preview)}`);
                 // 对齐上游 textChunkLimit：超长文本分片发送，避免被微信服务端拒收/截断
                 for (const chunk of splitTextForWeixin(text)) {
+                    assertWechatCredentialsReady();
                     await sendTextMessage({
                         baseUrl: account.baseUrl,
                         token: account.token,
@@ -197,6 +198,7 @@ export class ChannelWechatRuntime {
                     throw new ChannelWechatError(503, 'weixin session paused (token stale), outbound suppressed');
                 }
                 // typing ticket 走按用户缓存（24h 随机刷新 + 失败指数退避），避免每条消息都回源 getconfig
+                assertWechatCredentialsReady();
                 const typingTicket = await this.configCache.getForUser({
                     baseUrl: account.baseUrl,
                     token: account.token,
@@ -206,6 +208,7 @@ export class ChannelWechatRuntime {
                 if (!typingTicket) {
                     return;
                 }
+                assertWechatCredentialsReady();
                 await sendTyping({
                     baseUrl: account.baseUrl,
                     token: account.token,
@@ -224,6 +227,7 @@ export class ChannelWechatRuntime {
                 }
                 // Generic media naming is reserved for future expansion. The
                 // current downstream implementation is still image-only.
+                assertWechatCredentialsReady();
                 await sendMediaFromFile({
                     baseUrl: account.baseUrl,
                     token: account.token,
@@ -254,6 +258,7 @@ export class ChannelWechatRuntime {
             if (abortSignal?.aborted) {
                 throw new ChannelWechatError(499, 'Login polling cancelled');
             }
+            assertWechatCredentialsReady();
             const status = await pollQrStatus(
                 qrcode,
                 abortSignal ? { baseUrl: currentBaseUrl, abortSignal } : { baseUrl: currentBaseUrl },
@@ -317,6 +322,7 @@ export class ChannelWechatRuntime {
     }
 
     async startLogin(): Promise<ChannelWechatLoginStartResult> {
+        assertWechatCredentialsReady();
         // 新登录发起时立即中止尚未结束的旧轮询，避免后台僵尸 poll 累积
         this.loginPollAbort?.abort();
         const pollAbort = new AbortController();
@@ -325,6 +331,7 @@ export class ChannelWechatRuntime {
         // 携带本地最近 bot token（对齐上游 2.3.1）：服务端识别已绑定 bot 后下发 binded_redirect，避免重复发会话
         const localTokenList = this.listLoginAccounts().map((account) => account.token);
         const active = await this.pendingLogin.start(async () => {
+            assertWechatCredentialsReady();
             const qr = await fetchQrCode(ILINK_API_BASE_URL, localTokenList);
             return { sessionKey: randomUUID(), qrcode: qr.qrcode, qrcodeUrl: qr.qrcodeUrl, startedAt: Date.now() };
         });
@@ -515,6 +522,7 @@ export class ChannelWechatRuntime {
     }
 
     async startMonitor(accountId: string): Promise<void> {
+        assertWechatCredentialsReady();
         const peerUserId = this.peerUserIdByAccountId[accountId];
         if (peerUserId && this.peerStateByPeerUserId[peerUserId]?.monitorRunning) return;
         if (!peerUserId && this.monitorByAccountId.has(accountId)) return;
@@ -524,7 +532,10 @@ export class ChannelWechatRuntime {
         // 账号级生命周期通知（对齐上游 2.1.10/2.3.1 notifyStart）；fire-and-forget，失败只记日志
         const account = this.getLoginAccount(accountId);
         if (account) {
-            void notifyStart({ baseUrl: account.baseUrl, token: account.token }).catch((error) => {
+            void (async () => {
+                assertWechatCredentialsReady();
+                await notifyStart({ baseUrl: account.baseUrl, token: account.token });
+            })().catch((error) => {
                 getWechatContext().log.warn(`[channel_wechat] notifyStart failed account=${accountId}: ${error instanceof Error ? error.message : String(error)}`);
             });
         }
@@ -547,7 +558,10 @@ export class ChannelWechatRuntime {
                 this.monitorByAccountId.delete(accountId);
                 this.pausedUntilByAccountId.delete(accountId);
                 if (activeAccount) {
-                    void notifyStop({ baseUrl: activeAccount.baseUrl, token: activeAccount.token }).catch((error) => {
+                    void (async () => {
+                        assertWechatCredentialsReady();
+                        await notifyStop({ baseUrl: activeAccount.baseUrl, token: activeAccount.token });
+                    })().catch((error) => {
                         getWechatContext().log.warn(`[channel_wechat] notifyStop failed account=${accountId}: ${error instanceof Error ? error.message : String(error)}`);
                     });
                 }

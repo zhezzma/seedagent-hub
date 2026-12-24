@@ -885,7 +885,7 @@ function buildDefaultOptionHint(alias: string, params: PromptParams, defaults: A
     if (!params.thoughtLevel && defaults.thoughtLevel && (!specific || mentionsThought)) sources.push(`thoughtLevel="${defaults.thoughtLevel}"`);
     if (!params.mode && defaults.mode && (!specific || mentionsMode)) sources.push(`mode="${defaults.mode}"`);
     if (!sources.length) return "";
-    return `\n（提示：该选项来自助手「${alias}」的默认配置：${sources.join("、")}。可在「ACP Agents」扩展设置页或 application.json 的 extensions.acp-agents.agents.${alias} 中修改/清空默认值，或本轮显式传参覆盖。）`;
+    return `\n（提示：该选项来自助手「${alias}」的默认配置：${sources.join("、")}。可在「ACP Agents」扩展设置页中修改/清空默认值，或本轮显式传参覆盖。）`;
 }
 
 /** 执行一次委托并把过程写进轨迹；返回模型可见文本。abortSignalOverride 用于 race 单独取消败者，保持原始 Chord Context 实例完整。 */

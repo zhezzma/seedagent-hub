@@ -31,7 +31,7 @@ function installTunnelCtx() {
             },
             host: () => ({ serverHost: "0.0.0.0", serverPort: Number(process.env.PORT || 18789) }),
         },
-        host: { isShuttingDown: () => false },
+        host: { isShuttingDown: () => false, credentials: { assertReady: () => {} } },
     } as unknown as ExtensionContext);
 }
 installTunnelCtx();

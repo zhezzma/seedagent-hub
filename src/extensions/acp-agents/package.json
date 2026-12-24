@@ -1,6 +1,6 @@
 {
   "name": "acp-agents",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "把 ACP（Agent Client Protocol）agent（Antigravity/Claude Code/Codex 等）当作工具调用：seedagent 作为 ACP client 拉起 agent 子进程，委托任务并只带回最终回答。",
   "engines": {

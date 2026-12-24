@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ExtensionCommandResult, ResourceInvocation } from '@seedagent/sdk';
-import { getWechatContext } from './ctx.js';
+import { assertWechatCredentialsReady, getWechatContext } from './ctx.js';
 import { getUpdates } from './api.js';
 import { parseChannelWechatCommand } from './commands.js';
 import {
@@ -1106,6 +1106,10 @@ export function createChannelWechatMonitor(deps: ChannelWechatMonitorDeps) {
         const timeoutByAccountId: Record<string, number> = {};
         let consecutiveFailures = 0;
         while (!stopRequested) {
+            if (getWechatContext().host.isShuttingDown()) {
+                await sleepInterruptible(2000, abortSignal);
+                continue;
+            }
             const allAccounts = deps.runtime.listLoginAccounts();
             if (allAccounts.length === 0) return;
             const accounts = deps.accountId ? allAccounts.filter((account) => account.accountId === deps.accountId) : allAccounts;
@@ -1126,7 +1130,12 @@ export function createChannelWechatMonitor(deps: ChannelWechatMonitorDeps) {
                     const cursor = boundPeerUserId
                         ? await deps.store.getGetUpdatesBuf(boundPeerUserId)
                         : deps.runtime.getTransientGetUpdatesBuf(account.accountId);
+                    if (getWechatContext().host.isShuttingDown()) break;
+                    assertWechatCredentialsReady();
                     const response = await getUpdates({ baseUrl: account.baseUrl, token: account.token, getUpdatesBuf: cursor, timeoutMs, abortSignal });
+                    // Do not advance the upstream cursor or acknowledge an unread batch while maintenance holds admission.
+                    if (stopRequested) return;
+                    if (getWechatContext().host.isShuttingDown()) break;
                     if (response.longpolling_timeout_ms && response.longpolling_timeout_ms > 0) timeoutByAccountId[account.accountId] = response.longpolling_timeout_ms;
                     // 对齐上游 monitor 的三分支：-14 暂停 → 其他业务码计入失败退避 → 正常才处理
                     const isApiError = (response.ret !== undefined && response.ret !== 0) || (response.errcode !== undefined && response.errcode !== 0);
@@ -1145,45 +1154,61 @@ export function createChannelWechatMonitor(deps: ChannelWechatMonitorDeps) {
                         continue;
                     }
                     consecutiveFailures = 0;
-                    // 上游守卫：空串 buf 不是新游标，写入会导致下一轮从零拉取、全量重放
-                    if (response.get_updates_buf && response.get_updates_buf !== cursor) {
-                        await deps.runtime.saveGetUpdatesBuf(account.accountId, response.get_updates_buf);
-                    }
-                    for (const rawMessage of response.msgs ?? []) {
-                        if (stopRequested) return;
-                        const dedupePeerUserId = deps.runtime.getBoundPeerUserIdForAccount(account.accountId) ?? rawMessage.from_user_id;
-                        const dedupeKey = [rawMessage.message_id, rawMessage.seq, rawMessage.from_user_id, rawMessage.create_time_ms].filter((value) => value !== undefined && value !== null).join(':');
-                        if (dedupeKey && dedupePeerUserId) {
-                            // 查重+记录合并为单一写链临界区：消除 check/remember 之间的竞态窗口，
-                            // remember 自带 slice(-100) 淘汰，无需额外 prune
-                            if (await deps.store.checkAndRememberProcessedMessage(dedupePeerUserId, dedupeKey)) {
-                                getWechatContext().log.info(`[channel_wechat] dedupe skip: peer=${dedupePeerUserId} key=${dedupeKey}`);
-                                continue;
+                    let dispatched!: () => void;
+                    let dispatchFailed!: (error: unknown) => void;
+                    const dispatchDone = new Promise<void>((resolve, reject) => { dispatched = resolve; dispatchFailed = reject; });
+                    void getWechatContext().host.runMaintenanceWork(async () => {
+                        const pending: Promise<unknown>[] = [];
+                        try {
+                            // 上游守卫：空串 buf 不是新游标，写入会导致下一轮从零拉取、全量重放
+                            if (response.get_updates_buf && response.get_updates_buf !== cursor) {
+                                await deps.runtime.saveGetUpdatesBuf(account.accountId, response.get_updates_buf);
                             }
-                        }
-                        if (stopRequested) return;
-                        // 仅当账号已绑定时才走异步 per-peer 队列派发；未绑定状态下仍同步 await，
-                        // 防止跨 peer 并发抢绑与游标迁移竞态。
-                        if (!deps.runtime.getBoundPeerUserIdForAccount(account.accountId)) {
-                            try {
-                                await handleRawInboundMessage({ loginAccountId: account.accountId, rawMessage });
-                            } catch (error) {
-                                getWechatContext().log.error(`[channel_wechat] inbound dispatch failed account=${account.accountId} peer=${rawMessage?.from_user_id ?? 'unknown'}: ${error instanceof Error ? error.message : String(error)}`);
+                            for (const rawMessage of response.msgs ?? []) {
+                                if (stopRequested) return;
+                                const dedupePeerUserId = deps.runtime.getBoundPeerUserIdForAccount(account.accountId) ?? rawMessage.from_user_id;
+                                const dedupeKey = [rawMessage.message_id, rawMessage.seq, rawMessage.from_user_id, rawMessage.create_time_ms].filter((value) => value !== undefined && value !== null).join(':');
+                                if (dedupeKey && dedupePeerUserId) {
+                                    // 查重+记录合并为单一写链临界区：消除 check/remember 之间的竞态窗口，
+                                    // remember 自带 slice(-100) 淘汰，无需额外 prune
+                                    if (await deps.store.checkAndRememberProcessedMessage(dedupePeerUserId, dedupeKey)) {
+                                        getWechatContext().log.info(`[channel_wechat] dedupe skip: peer=${dedupePeerUserId} key=${dedupeKey}`);
+                                        continue;
+                                    }
+                                }
+                                if (stopRequested) return;
+                                // 仅当账号已绑定时才走异步 per-peer 队列派发；未绑定状态下仍同步 await，
+                                // 防止跨 peer 并发抢绑与游标迁移竞态。
+                                if (!deps.runtime.getBoundPeerUserIdForAccount(account.accountId)) {
+                                    try {
+                                        await handleRawInboundMessage({ loginAccountId: account.accountId, rawMessage });
+                                    } catch (error) {
+                                        getWechatContext().log.error(`[channel_wechat] inbound dispatch failed account=${account.accountId} peer=${rawMessage?.from_user_id ?? 'unknown'}: ${error instanceof Error ? error.message : String(error)}`);
+                                    }
+                                    continue;
+                                }
+                                // 按 peer 串行队列异步派发，避免长耗时 LLM 回合阻塞 getUpdates 长轮询；
+                                // 键前缀 inbound: 与内部 weixin:<peer>:<agent> 隔离，杜绝重入死锁。
+                                const peerQueueKey = `inbound:${account.accountId}:${rawMessage?.from_user_id ?? 'unknown'}`;
+                                pending.push(enqueueBySessionKey(peerQueueKey, async () => {
+                                    if (stopRequested) return;
+                                    await handleRawInboundMessage({ loginAccountId: account.accountId, rawMessage });
+                                }).catch((error) => {
+                                    getWechatContext().log.error(`[channel_wechat] inbound dispatch failed account=${account.accountId} peer=${rawMessage?.from_user_id ?? 'unknown'}: ${error instanceof Error ? error.message : String(error)}`);
+                                }));
                             }
-                            continue;
+                        } catch (error) {
+                            dispatchFailed(error);
+                        } finally {
+                            // Future polls may continue, but maintenance cannot interrupt this admitted batch.
+                            dispatched();
+                            await Promise.allSettled(pending);
                         }
-                        // 按 peer 串行队列异步派发，避免长耗时 LLM 回合阻塞 getUpdates 长轮询；
-                        // 键前缀 inbound: 与内部 weixin:<peer>:<agent> 隔离，杜绝重入死锁。
-                        const peerQueueKey = `inbound:${account.accountId}:${rawMessage?.from_user_id ?? 'unknown'}`;
-                        void enqueueBySessionKey(peerQueueKey, async () => {
-                            if (stopRequested) return;
-                            await handleRawInboundMessage({ loginAccountId: account.accountId, rawMessage });
-                        }).catch((error) => {
-                            getWechatContext().log.error(`[channel_wechat] inbound dispatch failed account=${account.accountId} peer=${rawMessage?.from_user_id ?? 'unknown'}: ${error instanceof Error ? error.message : String(error)}`);
-                        });
-                    }
+                    }).catch(dispatchFailed);
+                    await dispatchDone;
                 } catch (error) {
                     if (stopRequested) return;
+                    if ((error as {code?: string})?.code === 'credential_maintenance') break;
                     // 对齐上游 monitor：失败必须留痕，连续失败后退避，避免以恒定 2s 频率打故障服务
                     consecutiveFailures += 1;
                     getWechatContext().log.warn(`[channel_wechat] getUpdates failed (account=${account.accountId}, ${consecutiveFailures}): ${error instanceof Error ? error.message : String(error)}`);

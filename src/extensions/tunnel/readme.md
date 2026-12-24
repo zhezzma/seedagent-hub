@@ -68,7 +68,7 @@ registry.ts（provider 注册表：[sshProvider, devbridgeProvider, cloudflarePr
 - stop：幂等；断开连接/收尸子进程，远端监听随之自动释放。
 - 认证由宿主统一处理：没有合法的主控凭据，宿主不会启动；扩展不读取、返回或共享主控凭据。
 
-## 配置结构（application.json）
+## 逻辑配置结构（由宿主管理，实际文件可能加密）
 
 配置命名空间为扩展配置 `extensions.tunnel.providers.{ssh,devbridge,cloudflare}`，
 每个 provider 一份独立切片，缺失字段回退默认值：
@@ -247,14 +247,11 @@ sshd -t && systemctl restart sshd                 # 校验后生效（restart �
 ## 安全现状（已确认的取舍）
 
 - 宿主启动必需主控凭据；不要把主控凭据分享给设备。
-- SSH 隧道账号与管理账号密码明文存于服务端扩展配置（application.json，已接受取舍；
-  v2 可换 ed25519 密钥）；
-- SSH 管理密码、DevBridge API Key 与 Cloudflare token 均明文存于服务端扩展配置（`application.json`），设置页接口（`settings-routes.ts`）统一通过 `maskSecret` 掩码返回，前端均使用 `type="password"` 密码框输入；
+- SSH 账号密码、DevBridge API Key 与 Cloudflare token 统一由宿主的扩展配置存储与保护机制管理；设置页接口（`settings-routes.ts`）通过 `maskSecret` 掩码返回，前端均使用 `type="password"` 密码框输入；
 - 手机 → VPS 段为 HTTP 明文（裸奔版，无 TLS）；DevBridge/Cloudflare 两条链路由
   中继侧提供传输加密；
 - SSH 主机密钥采用 TOFU（Trust-On-First-Use）：首次连接自动固定 sha256 指纹至
   `extensions.tunnel.providers.ssh.hostFingerprint`（配套 `hostFingerprintHost` 记录
   所属 host），此后严格比对；**VPS 重装/换机后指纹失配会被拒绝连接**——若属预期，
-  需**先停止服务端**再删除这两个字段，然后启动并重新连接即可重新固定
-  （运行中直接改文件无效且会被内存态写回；更换 VPS 地址时自动重新固定）；
+  先通过可信渠道核对 VPS 新指纹。确认无误后**停止服务端**，通过宿主支持的配置管理方式清除这两个字段，再启动并重新连接固定。未加密的配置可离线编辑；加密配置不得直接修改密文。当前设置页无同主机指纹重置入口，不要用更改地址或关闭校验来绕过失配。配置无法恢复时请联系管理员；
 - Cloudflare token 只进子进程 spawn argv，绝不写日志/状态/URL；`process-guard.ts` 的 `writeGuardFile` 在落盘前将 token 参数脱敏为 `<redacted>` 并以 `0o600` 权限写入。

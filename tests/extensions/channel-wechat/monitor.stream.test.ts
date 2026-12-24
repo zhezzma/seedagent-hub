@@ -66,6 +66,14 @@ const sessionOps = {
     withSessionDocs: vi.fn(async () => undefined),
 };
 
+const assertReadyMock = vi.fn();
+const isShuttingDownMock = vi.fn(() => false);
+let activeMaintenanceWork = 0;
+async function runMaintenanceWorkMock(job: () => unknown) {
+    if (isShuttingDownMock()) throw Object.assign(Error('maintenance'), {code:'credential_maintenance'});
+    activeMaintenanceWork++;
+    try { return await job(); } finally { activeMaintenanceWork--; }
+}
 setWechatContext({
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), agent: vi.fn() },
     paths: {
@@ -112,6 +120,9 @@ setWechatContext({
         },
     },
     host: {
+        credentials: { assertReady: assertReadyMock },
+        isShuttingDown: isShuttingDownMock,
+        runMaintenanceWork: runMaintenanceWorkMock,
         media: {
             extractMarkdownImageUrls: (...args: unknown[]) => extractMarkdownImageUrls(...args),
             resolveImageUrlToPath: (...args: unknown[]) => resolveImageUrlToPath(...args),
@@ -201,6 +212,36 @@ const sentTexts = () => sendTextMock.mock.calls.map((call: any[]) => call[0].tex
 
 describe('channel-wechat monitor pi-durable 流式组装', () => {
     let monitor: ReturnType<typeof buildMonitor>;
+
+    it('does not consume a long poll response that arrives during maintenance', async () => {
+        let complete!: (value: unknown) => void;
+        getUpdatesMock.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+        const saveCursor = vi.fn(async () => undefined);
+        const store = {getGetUpdatesBuf: vi.fn(async () => 'c0'), checkAndRememberProcessedMessage: vi.fn(async () => false)};
+        const runtime = {listLoginAccounts:()=>[{accountId:'a1',token:'t',baseUrl:'u'}],getBoundPeerUserIdForAccount:()=> 'p1',getSessionPausedRemainingMs:()=>0,saveGetUpdatesBuf:saveCursor};
+        monitor = buildMonitor({store,runtime});
+        try {
+            monitor.start();
+            await vi.waitFor(() => expect(complete).toBeDefined());
+            isShuttingDownMock.mockReturnValue(true);
+            complete({ret:0,msgs:[rawMessage],get_updates_buf:'next'});
+            await new Promise(resolve => setTimeout(resolve, 30));
+            expect(saveCursor).not.toHaveBeenCalled();
+            expect(store.checkAndRememberProcessedMessage).not.toHaveBeenCalled();
+            expect(getUpdatesMock).toHaveBeenCalledTimes(1);
+            await monitor.stop();
+        } finally { isShuttingDownMock.mockReturnValue(false); }
+    });
+    it('does not poll with hydrated credentials once the key becomes unavailable, and can stop', async () => {
+        assertReadyMock.mockImplementation(() => { throw Error('synthetic key missing'); });
+        monitor = buildMonitor();
+        try {
+            monitor.start();
+            await vi.waitFor(() => expect(assertReadyMock).toHaveBeenCalled());
+            expect(getUpdatesMock).not.toHaveBeenCalled();
+            await expect(monitor.stop()).resolves.toBeUndefined();
+        } finally { assertReadyMock.mockReset(); }
+    });
 
     beforeEach(() => {
         vi.clearAllMocks();
@@ -770,6 +811,7 @@ describe('channel-wechat monitor 白名单前置、非阻塞轮询与 stream-buf
 
         monitor.start();
         await vi.waitFor(() => expect(bindCalls).toEqual(['peer-a']));
+        expect(activeMaintenanceWork).toBe(1);
         // peer-a 仍在 bindPeerLoginAccount 期间，peer-b 必须等待，绝不并发抢绑
         await new Promise((resolve) => setTimeout(resolve, 40));
         expect(bindCalls).toEqual(['peer-a']);
@@ -778,9 +820,37 @@ describe('channel-wechat monitor 白名单前置、非阻塞轮询与 stream-buf
         releaseBind();
         await vi.waitFor(() => expect(getUpdatesMock).toHaveBeenCalledTimes(2));
         await vi.waitFor(() => expect(promptedPeers).toEqual(['from-a']));
+        await vi.waitFor(() => expect(activeMaintenanceWork).toBe(0));
         // peer-b 在 peer-a 绑定完成后作为 foreign peer 被拒，不再绑定也不触发 prompt
         expect(bindCalls).toEqual(['peer-a']);
         expect(promptedPeers).toEqual(['from-a']);
+    });
+
+    it('holds maintenance admission while accepted bound handlers settle, without blocking further polling', async () => {
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => {release=resolve;});
+        const texts:string[] = [];
+        promptMock.mockImplementation(async (_sid:string,text:string) => {
+            texts.push(text);
+            if (text === 'first') await gate;
+            observerRef.current?.({type:'run_end'});
+        });
+        getMessagesMock.mockResolvedValue([]);
+        monitor = buildMonitor();
+        getUpdatesMock.mockImplementationOnce(async()=>({ret:0,msgs:[
+            {...rawMessage,message_id:'a',seq:1,item_list:[{type:1,text_item:{text:'first'}}]},
+            {...rawMessage,message_id:'b',seq:2,item_list:[{type:1,text_item:{text:'second'}}]}
+        ],get_updates_buf:'c1'}));
+        getUpdatesMock.mockImplementation(input=>new Promise((_resolve,reject)=>input?.abortSignal?.addEventListener('abort',()=>reject(Error('aborted')),{once:true})));
+        monitor.start();
+        try {
+            await vi.waitFor(()=>expect(texts).toEqual(['first']));
+            await vi.waitFor(()=>expect(getUpdatesMock).toHaveBeenCalledTimes(2));
+            expect(activeMaintenanceWork).toBe(1);
+            release();
+            await vi.waitFor(()=>expect(texts).toEqual(['first','second']));
+            await vi.waitFor(()=>expect(activeMaintenanceWork).toBe(0));
+        } finally { release(); await monitor.stop(); }
     });
 
     it('stop() 排空在途 inbound 队列并跳过已排队但未执行的回调', async () => {

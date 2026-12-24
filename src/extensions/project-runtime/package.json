@@ -1,6 +1,6 @@
 {
   "name": "project-runtime",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "项目运行管理：可重连的交互终端与托管进程监听端口，支持 PC 与移动端查看，默认不对公网开放。",
   "engines": {
@@ -8,6 +8,7 @@
   },
   "pi": {
     "id": "project-runtime",
+    "credentialProtectionVersion": 1,
     "category": "coding",
     "name": "项目运行",
     "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='5' width='18' height='14' rx='2'/><path d='m7 9 3 3-3 3m6 0h4'/></svg>",

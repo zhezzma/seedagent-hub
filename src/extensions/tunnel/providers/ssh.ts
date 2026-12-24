@@ -21,7 +21,7 @@ import * as net from "node:net";
 import type { Client } from "ssh2";
 import { readTunnelProvidersConfig, verifyAndPinHostFingerprint, writeProviderConfig, type SshProviderConfig } from "../config.js";
 import { resolveLocalServerPort } from "../local-port.js";
-import { getTunnelLog, isHostShuttingDown } from "../runtime.js";
+import { assertTunnelCredentialsReady, getTunnelLog, isHostShuttingDown } from "../runtime.js";
 import type { TunnelProvider, TunnelState } from "../tunnel-provider.js";
 import { resolveSsh2 } from "./ssh2-runtime.js";
 import { generateTunnelPassword, provisionVps } from "./vps-provision.js";
@@ -34,7 +34,7 @@ export interface TunnelConfig {
     port: number;
     /** SSH 用户名（专用 tunnel 账号） */
     username: string;
-    /** SSH 密码（明文存储为主人已接受的安全取舍；v2 可换 ed25519 密钥） */
+    /** SSH 密码（由宿主负责配置存储与保护） */
     password: string;
     /** VPS 侧监听端口（sshd PermitListen 限制该端口），默认 18799 */
     remotePort: number;
@@ -142,6 +142,8 @@ class TunnelService {
     private connect(): void {
         const config = this.config;
         if (!config || !this.clientShouldExist()) return;
+        try { assertTunnelCredentialsReady(); }
+        catch { this.fail("Credential storage is locked or unreadable"); this.scheduleReconnect(); return; }
 
         this.status = "connecting";
         this.error = null;

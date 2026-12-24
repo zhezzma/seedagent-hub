@@ -40,6 +40,7 @@ function makeChild(pid: number): FakeChild {
 
 describe("SubprocessTunnelService 多实例隔离", () => {
     let dir: string;
+    let credentialsLocked = false;
     beforeAll(() => {
         dir = mkdtempSync(join(tmpdir(), "subproc-tunnel-"));
         configureTunnelRuntime({
@@ -51,11 +52,28 @@ describe("SubprocessTunnelService 多实例隔离", () => {
                 update: () => {},
                 host: () => ({ serverHost: "0.0.0.0", serverPort: 18789 }),
             },
-            host: { isShuttingDown: () => false },
+            host: { isShuttingDown: () => false, credentials: { assertReady: () => { if(credentialsLocked)throw Error("locked"); } } },
         } as unknown as ExtensionContext);
     });
     afterAll(() => {
         rmSync(dir, { recursive: true, force: true });
+    });
+
+    it("does not spawn cached tunnel credentials if protection locks during preparation", async () => {
+        const spawn=vi.fn();
+        const service=new SubprocessTunnelService<{key:string},SubprocessRuntimeDeps>({
+            id:"locked",defaultGuardPath:join(dir,"locked.guard.json"),startFailedPrefix:"locked",
+            isConfigured:()=>true,sameConfig:()=>true,preflight:async()=>({key:"fixture"}),
+            beforeSpawn:async()=>{credentialsLocked=true;},
+            buildSpawnSpec:()=>({argv:["fixture","--token","cached"],processLabel:"fixture",parseReady:()=>null,formatReadyTimeout:()=>"timeout"}),
+        });
+        service.setRuntime({spawnImpl:spawn as unknown as typeof import("node:child_process").spawn});
+        try {
+            const state=await service.start();
+            expect(state.status).toBe("failed");
+            expect(state.error).toContain("Credential storage is locked or unreadable");
+            expect(spawn).not.toHaveBeenCalled();
+        } finally {service.stop();credentialsLocked=false;}
     });
 
     it("两条独立实例并发启动并停止其一，另一条状态/子进程/公网探测完全不受影响", async () => {

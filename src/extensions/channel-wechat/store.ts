@@ -2,6 +2,7 @@ import { chmodSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getWechatContext } from './ctx.js';
+import type { ExtensionContext } from '@seedagent/sdk';
 import type {
     ChannelWechatLoginAccount,
     ChannelWechatPeerState,
@@ -14,6 +15,8 @@ export const CHANNEL_WECHAT_DB_FILENAME = 'state.sqlite';
 export interface ChannelWechatStoreOptions {
     /** 自定义 SQLite 路径（如临时目录路径或 `:memory:`）；默认落 `<DATA_DIR>/extension-data/channel-wechat/state.sqlite`。 */
     dbPath?: string;
+    /** Test injection; production always uses the host credential codec. */
+    credentials?: Pick<ExtensionContext['host']['credentials'], 'sealValue' | 'openValue'>;
 }
 
 export interface ChannelWechatStore {
@@ -144,6 +147,7 @@ function openDatabase(dbPath: string, tightenedFiles: Map<string, number>): Data
  */
 export function createChannelWechatStore(options?: ChannelWechatStoreOptions): ChannelWechatStore {
     const dbPath = options?.dbPath ?? defaultChannelWechatDbPath();
+    const credentials = options?.credentials ?? getWechatContext().host.credentials;
     const tightenedFiles = new Map<string, number>();
     const db = openDatabase(dbPath, tightenedFiles);
     let closed = false;
@@ -171,7 +175,16 @@ export function createChannelWechatStore(options?: ChannelWechatStoreOptions): C
     function readPeerRow(peerUserId: string): ChannelWechatPeerState | undefined {
         assertOpen();
         const row = selectOneStmt.get(peerUserId) as { state_json: string } | undefined;
-        return row ? parsePeerState(row.state_json) : undefined;
+        return row ? decodePeer(peerUserId, row.state_json) : undefined;
+    }
+
+    function decodePeer(peerUserId: string, raw: string): ChannelWechatPeerState {
+        return parsePeerState(credentials.openValue(`peer/${peerUserId}`, raw));
+    }
+
+    function persistPeer(peerUserId: string, peer: ChannelWechatPeerState): void {
+        const raw = credentials.sealValue(`peer/${peerUserId}`, JSON.stringify(peer));
+        upsertStmt.run(peerUserId, raw, peer.updatedAt!);
     }
 
     function runInTransaction<T>(fn: () => T): T {
@@ -202,7 +215,7 @@ export function createChannelWechatStore(options?: ChannelWechatStoreOptions): C
             const peer = readPeerRow(peerUserId) ?? createEmptyPeerState();
             mutate(peer);
             peer.updatedAt = Math.max(Date.now(), (peer.updatedAt ?? 0) + 1);
-            upsertStmt.run(peerUserId, JSON.stringify(peer), peer.updatedAt);
+            persistPeer(peerUserId, peer);
         });
     }
 
@@ -212,7 +225,7 @@ export function createChannelWechatStore(options?: ChannelWechatStoreOptions): C
             const rows = selectAllStmt.all() as Array<{ peer_user_id: string; state_json: string }>;
             const state: ChannelWechatState = {};
             for (const row of rows) {
-                state[row.peer_user_id] = parsePeerState(row.state_json);
+                state[row.peer_user_id] = decodePeer(row.peer_user_id, row.state_json);
             }
             return state;
         },
@@ -221,7 +234,7 @@ export function createChannelWechatStore(options?: ChannelWechatStoreOptions): C
             const rows = selectAllStmt.all() as Array<{ peer_user_id: string; state_json: string }>;
             return rows.map((row) => ({
                 peerUserId: row.peer_user_id,
-                state: parsePeerState(row.state_json),
+                state: decodePeer(row.peer_user_id, row.state_json),
             }));
         },
         async savePeerLoginAccount(peerUserId: string, account: ChannelWechatLoginAccount): Promise<void> {
@@ -251,7 +264,7 @@ export function createChannelWechatStore(options?: ChannelWechatStoreOptions): C
                 if (!peer || !(agentId in peer.peerAgentSessions)) return;
                 delete peer.peerAgentSessions[agentId];
                 peer.updatedAt = Math.max(Date.now(), (peer.updatedAt ?? 0) + 1);
-                upsertStmt.run(peerUserId, JSON.stringify(peer), peer.updatedAt);
+                persistPeer(peerUserId, peer);
             });
         },
         async setLastSeenContextToken(peerUserId: string, token: string): Promise<void> {
@@ -276,7 +289,7 @@ export function createChannelWechatStore(options?: ChannelWechatStoreOptions): C
                 if (peer.dedupe.includes(dedupeKey)) return true;
                 peer.dedupe = [...peer.dedupe, dedupeKey].slice(-100);
                 peer.updatedAt = Math.max(Date.now(), (peer.updatedAt ?? 0) + 1);
-                upsertStmt.run(peerUserId, JSON.stringify(peer), peer.updatedAt);
+                persistPeer(peerUserId, peer);
                 return false;
             });
         },

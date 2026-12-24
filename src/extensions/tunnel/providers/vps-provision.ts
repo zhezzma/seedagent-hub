@@ -4,7 +4,7 @@
  *
  * 由面板「连接」触发：用 root 账号 SSH 到 VPS，一次完成：
  *   1. 创建专用账号 tunnel（/usr/sbin/nologin）
- *   2. 设置强密码（调用方生成后传入，明文落盘为已接受的安全取舍）
+ *   2. 设置强密码（调用方生成后传入，由宿主负责配置存储与保护）
  *   3. GatewayPorts yes + Compression yes（/etc/ssh/sshd_config.d/40-tunnel.conf，
  *      全局项不能进 Match；Compression 是隧道性能的关键开关——sshd 默认 no，
  *      客户端请求压缩会被直接拒绝，JS/JSON 类响应跑不满带宽）
@@ -19,6 +19,7 @@ import type { Client } from "ssh2";
 import { randomInt } from "node:crypto";
 import { getTunnelLog } from "../runtime.js";
 import { verifyAndPinHostFingerprint } from "../config.js";
+import { assertTunnelCredentialsReady } from "../runtime.js";
 import { resolveSsh2 } from "./ssh2-runtime.js";
 
 export interface VpsProvisionConfig {
@@ -115,6 +116,7 @@ function exec(client: Client, command: string, input?: string): Promise<{ stdout
 
 /** 执行 VPS 预热；返回分步日志（面板展示用）。 */
 export async function provisionVps(config: VpsProvisionConfig): Promise<string[]> {
+    assertTunnelCredentialsReady();
     const steps: string[] = [];
     const user = config.tunnelUsername;
 

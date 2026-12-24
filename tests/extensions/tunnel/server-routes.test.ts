@@ -58,7 +58,7 @@ function installTunnelCtx() {
             }),
             host: vi.fn(() => ({ serverHost: '0.0.0.0', serverPort: Number(process.env.PORT || 18789) })),
         },
-        host: { isShuttingDown: () => false },
+        host: { isShuttingDown: () => false, credentials: { assertReady: () => {} } },
     } as unknown as ExtensionContext);
 }
 
@@ -83,7 +83,7 @@ function createRoutes() {
             }),
             host: vi.fn(() => ({ serverHost: '0.0.0.0', serverPort: Number(process.env.PORT || 18789) })),
         },
-        host: { isShuttingDown: () => false },
+        host: { isShuttingDown: () => false, credentials: { assertReady: () => {} } },
     } as unknown as ExtensionContext);
 }
 

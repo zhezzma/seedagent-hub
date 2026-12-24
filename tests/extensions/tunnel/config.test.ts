@@ -23,7 +23,7 @@ function installTunnelCtx() {
             }),
             host: vi.fn(() => ({ serverHost: '0.0.0.0', serverPort: 18789 })),
         },
-        host: { isShuttingDown: () => false },
+        host: { isShuttingDown: () => false, credentials: { assertReady: () => {} } },
     } as unknown as ExtensionContext);
 }
 

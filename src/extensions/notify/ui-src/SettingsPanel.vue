@@ -135,8 +135,8 @@ onMounted(() => {
             <span>
                 {{
                     tr(
-                        "当前 notify 配置格式损坏，保存已被阻止以避免覆盖现有会话通知设置；请先修复 application.json 中的 extensions.notify.autoNotifyOnAssistantEnd。",
-                        "The current notify configuration is corrupted. Saving is blocked to avoid overwriting existing session settings. Please fix extensions.notify.autoNotifyOnAssistantEnd in application.json.",
+                        "当前 notify 配置格式损坏，保存已被阻止以避免覆盖现有会话通知设置；请先通过宿主支持的配置管理方式修复 extensions.notify.autoNotifyOnAssistantEnd；不要直接修改加密配置。",
+                        "The current notify configuration is corrupted. Saving is blocked to avoid overwriting existing session settings. Please repair extensions.notify.autoNotifyOnAssistantEnd using the host’s supported configuration management. Do not edit encrypted configuration directly.",
                     )
                 }}
             </span>

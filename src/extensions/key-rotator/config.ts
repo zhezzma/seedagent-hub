@@ -147,7 +147,7 @@ export function getProviderConfig(
     return providers[providerId];
 }
 
-export type KeyRotatorCredentials = ExtensionContext["host"]["credentials"];
+export type KeyRotatorCredentials = Pick<ExtensionContext["host"]["credentials"], "readJson" | "writeJson">;
 const CONFIG_PATH = "key-rotator.json";
 
 /** Only the host decides whether credential JSON is plaintext or protected. */

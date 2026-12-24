@@ -76,6 +76,7 @@ export class TerminalStore {
     private pendingOpens = new Set<{agentId:string;sessionId?:string;cancelled:boolean}>();
     private ready: Promise<void> = Promise.resolve();
     private cleanupFailed = false;
+    private reconciling = false;
 
     constructor(private readonly ctx: ExtensionContext, engine: TerminalEngine = new PiTerminalEngine(ctx)) {
         this.engine = engine;
@@ -153,7 +154,10 @@ export class TerminalStore {
         }
         // Native holders can survive a standalone server restart; first reconcile them and kill
         // this exact scope, then allow a new command. Do not block listening on daemon startup.
-        this.ready = this.serialize(() => this.cleanupScope()).catch(() => { this.cleanupFailed = true; });
+        this.reconciling = true;
+        this.ready = this.serialize(() => this.cleanupScope())
+            .catch(() => { this.cleanupFailed = true; })
+            .finally(() => { this.reconciling = false; });
     }
     private async cleanupScope() {
         if (!this.engine.status().available) return;
@@ -338,6 +342,11 @@ export class TerminalStore {
                 }
             });
         } finally { this.pendingOpens.delete(guard); }
+    }
+    /** Maintenance can never silently kill an active/uncertain PTY, even for retired Agents. */
+    maintenanceBusy(): boolean {
+        return this.reconciling || this.cleanupFailed || this.pendingOpens.size > 0 ||
+            [...this.records.values()].some(record => needsClose(record.row));
     }
     list(agentId: string) {
         this.checkAgent(agentId);

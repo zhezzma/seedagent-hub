@@ -50,18 +50,19 @@ vi.mock("node-cron", async (importOriginal) => {
 });
 
 const readAllTasks = vi.fn();
-const writeAgentTasks = vi.fn(async () => {});
+const writeAgentTasks = vi.fn(async (_agentId: string, _tasks: ScheduledTask[]) => {});
 vi.mock("@/extensions/scheduler/tasks-doc.js", async (importOriginal) => {
     const actual = await importOriginal<typeof import("@/extensions/scheduler/tasks-doc.js")>();
     return {
         ...actual,
         readAllTasks: (...args: unknown[]) => readAllTasks(...(args as [])),
-        writeAgentTasks: (...args: unknown[]) => writeAgentTasks(...(args as [])),
+        writeAgentTasks: (...args: unknown[]) => writeAgentTasks(...(args as [string, ScheduledTask[]])),
     };
 });
 
 import type { ExtensionContext } from "@seedagent/sdk";
-import { setSchedulerContext } from "@/extensions/scheduler/ctx.js";
+import { getSchedulerContext, setSchedulerContext } from "@/extensions/scheduler/ctx.js";
+import { taskLogger } from "@/extensions/scheduler/task-logger.js";
 import { TaskScheduler } from "@/extensions/scheduler/scheduler.js";
 import type { CreateCronJobRequest, ScheduledTask } from "@/extensions/scheduler/types.js";
 
@@ -70,6 +71,7 @@ const mockError = vi.fn();
 function installCtx() {
     setSchedulerContext({
         id: "scheduler",
+        host: { isShuttingDown: () => false, runMaintenanceWork: async (job: () => unknown) => job() },
         log: { info: vi.fn(), warn: mockWarn, error: mockError, debug: vi.fn(), task: vi.fn() },
         config: { get: () => ({}), update: vi.fn() },
         agents: {
@@ -131,6 +133,108 @@ describe("scheduler cronTz：TaskScheduler 本体", () => {
             ...over,
         };
     }
+
+    it("defers an overdue one-shot across maintenance and consumes it once after restart", async () => {
+        vi.useFakeTimers();
+        let maintenance = true;
+        const ctx = getSchedulerContext();
+        ctx.host.isShuttingDown = () => maintenance;
+        ctx.host.runMaintenanceWork = async job => { if (maintenance) throw Object.assign(Error("maintenance"),{code:"credential_maintenance"}); return job(); };
+        const prompt = vi.fn(async () => ({sessionId:"agent-1-1",submission:{status:"done"},answerText:"synthetic"}));
+        Object.assign(ctx.sessions,{new:vi.fn(async()=>"agent-1-1"),updateMeta:vi.fn(async()=>{}),setOrigin:vi.fn(async()=>{}),prompt});
+        const log = vi.spyOn(taskLogger,"log").mockImplementation(()=>{});
+        const dueMinute = Math.floor(Date.now()/60_000)*60_000;
+        const due = {...taskInput({scheduleKind:"at",scheduleAt:new Date(dueMinute+59_000).toISOString()}),id:"due",cron:"0 0 1 1 *",lastRun:new Date(dueMinute-120_000).toISOString()} as ScheduledTask;
+        const alreadyRan = {...due,id:"already-ran",lastRun:new Date(dueMinute+1).toISOString()};
+        const repeating = {...taskInput(),id:"repeat",cron:"0 9 * * *"} as ScheduledTask;
+        const scheduler = new TaskScheduler();
+        try {
+            readAllTasks.mockResolvedValue([due,alreadyRan,repeating]);
+            await scheduler.ready();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(prompt).not.toHaveBeenCalled();
+            expect(scheduler.list().find(t=>t.id==="due")).toMatchObject({enabled:true});
+            expect(scheduler.list().find(t=>t.id==="due")?.lastRun).toBe(due.lastRun);
+            expect(writeAgentTasks).not.toHaveBeenCalled();
+            maintenance = false;
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(prompt).toHaveBeenCalledTimes(1);
+            expect(scheduler.list().find(t=>t.id==="due")).toMatchObject({enabled:false,lastRun:expect.any(String)});
+            expect(scheduler.list().find(t=>t.id==="repeat")?.lastRun).toBeUndefined();
+            expect(scheduler.list().find(t=>t.id==="already-ran")?.lastRun).toBe(alreadyRan.lastRun);
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(prompt).toHaveBeenCalledTimes(1);
+        } finally { await scheduler.flushAndDispose(); log.mockRestore(); vi.useRealTimers(); }
+    });
+
+    it("never admits a one-shot until its consumed claim is durable and restores a failed claim for a later restart", async () => {
+        vi.useFakeTimers();
+        const context = getSchedulerContext();
+        const due = {...taskInput({scheduleKind:"at",scheduleAt:new Date(Date.now()-120_000).toISOString()}),id:"claim-due",cron:"0 0 1 1 *"} as ScheduledTask;
+        let persisted = [structuredClone(due)];
+        let rejectFirst = true;
+        writeAgentTasks.mockImplementation(async (_agentId,tasks) => {
+            if (rejectFirst) { rejectFirst=false; throw Error("simulated shard write failure"); }
+            persisted=structuredClone(tasks);
+        });
+        const prompt = vi.fn(async () => {
+            expect(persisted[0]?.enabled).toBe(false);
+            expect(persisted[0]?.lastRun).toBeDefined();
+            return {sessionId:"agent-1-1",submission:{status:"done"},answerText:"fixture"};
+        });
+        Object.assign(context.sessions,{new:vi.fn(async()=>"agent-1-1"),updateMeta:vi.fn(async()=>{}),setOrigin:vi.fn(async()=>{}),prompt});
+        const log=vi.spyOn(taskLogger,"log").mockImplementation(()=>{});
+        const schedulers:TaskScheduler[]=[];
+        const restart=async()=>{
+            readAllTasks.mockResolvedValue(structuredClone(persisted));
+            const scheduler=new TaskScheduler();schedulers.push(scheduler);
+            await scheduler.ready();await vi.advanceTimersByTimeAsync(0);return scheduler;
+        };
+        try {
+            const first=await restart();
+            expect(prompt).not.toHaveBeenCalled();
+            expect(first.list().find(t=>t.id===due.id)).toMatchObject({enabled:true});
+            expect(first.list().find(t=>t.id===due.id)?.lastRun).toBeUndefined();
+            expect(persisted[0]?.enabled).toBe(true);
+            await first.flushAndDispose();
+            const second=await restart();
+            expect(prompt).toHaveBeenCalledTimes(1);
+            await second.flushAndDispose();
+            await restart();
+            expect(prompt).toHaveBeenCalledTimes(1);
+        } finally {
+            for(const scheduler of schedulers)await scheduler.flushAndDispose();
+            writeAgentTasks.mockImplementation(async()=>{});
+            log.mockRestore();vi.useRealTimers();
+        }
+    });
+
+    it("holds a host work lease across existing-session reset and eventual prompt", async () => {
+        let active = 0;
+        const ctx = getSchedulerContext();
+        ctx.host.runMaintenanceWork = async job => { active++; try { return await job(); } finally { active--; } };
+        let release!: () => void;
+        const prompt = vi.fn(async () => ({sessionId:"agent-1-1",submission:{status:"done"},answerText:"synthetic"}));
+        const reset = vi.fn(() => new Promise<void>(resolve=>{release=resolve;}));
+        Object.assign(ctx.host,{contracts:{getInteractiveTools:async()=>({})}});
+        Object.assign(ctx.sessions,{info:vi.fn(async()=>({id:"agent-1-1",agentId:"agent-1"})),ensure:vi.fn(async()=>({snapshot:()=>({busy:false})})),withDockedBranchDocs:async(_id:string,cb:Function)=>cb({},1),branchEntries:async()=>[],isInteractiveHang:()=>false,reset,prompt});
+        const log = vi.spyOn(taskLogger,"log").mockImplementation(()=>{});
+        const scheduler = new TaskScheduler();
+        try {
+            readAllTasks.mockResolvedValue([]);
+            await scheduler.ready();
+            const t = scheduler.add(taskInput({scheduleKind:"at",scheduleAt:new Date(Date.now()-60_000).toISOString(),executionTarget:{type:"existingSession",sessionId:"agent-1-1"}}) as CreateCronJobRequest);
+            const run = scheduler.executeTask(t.id);
+            await vi.waitFor(()=>expect(reset).toHaveBeenCalledTimes(1));
+            expect(active).toBe(1); // maintenance must refuse admission until reset and prompt settle
+            expect(prompt).not.toHaveBeenCalled();
+            release();
+            await run;
+            expect(active).toBe(0);
+            expect(prompt).toHaveBeenCalledTimes(1);
+            expect(t.enabled).toBe(false);
+        } finally { await scheduler.flushAndDispose(); log.mockRestore(); }
+    });
 
     beforeEach(() => {
         cronSchedule.mockClear();

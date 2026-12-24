@@ -88,10 +88,14 @@ export async function readAllTasks(listAgents: () => string[]): Promise<Schedule
 
 /** 按分片全量写（fire-and-forget 调用方自行串行化；单分片失败不阻断其他分片）。 */
 export async function writeAgentTasks(agentId: string, tasks: ScheduledTask[]): Promise<void> {
-    await getSchedulerContext().sessions.withAgentDocs(agentId, async (harness) => {
+    // Capture a deep immutable snapshot before waiting for the host/harness lease.
+    const snapshot = Object.fromEntries(tasks.map((task) => [task.id, structuredClone(task) as unknown as JsonValue]));
+    const written = await getSchedulerContext().sessions.withAgentDocs(agentId, async (harness) => {
         await harness.commit(async (tx) => {
             const doc = await tx.doc(SchedulerTasks);
-            doc.tasks = Object.fromEntries(tasks.map((task) => [task.id, task as unknown as JsonValue]));
+            doc.tasks = snapshot;
         }, BACKGROUND_CONTEXT);
+        return true;
     });
+    if (!written) throw new Error(`Scheduler task shard unavailable: ${agentId}`);
 }

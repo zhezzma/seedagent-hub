@@ -17,6 +17,7 @@ beforeEach(() => {
     agentDirMock.mockReset().mockImplementation((id: string) => `/tmp/agents/${id}`);
     setSchedulerContext({
         id: "scheduler",
+        host: { runMaintenanceWork: async (job: () => unknown) => job() },
         config: { get: getMock, update: vi.fn() },
         log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), task: vi.fn() },
         paths: { agentDir: agentDirMock, logsDir: "/tmp/sched-logs" },

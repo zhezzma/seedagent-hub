@@ -72,6 +72,7 @@ import { scheduler } from "@/extensions/scheduler/scheduler.js";
 function installSchedulerCtx() {
     setSchedulerContext({
         id: "scheduler",
+        host: { isShuttingDown: () => false, runMaintenanceWork: async (job: () => unknown) => job() },
         log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), task: vi.fn() },
         paths: { logsDir: "/tmp/sched-logs" },
         config: { get: () => ({ every: "0m" }), update: vi.fn() },
@@ -96,6 +97,7 @@ function installSchedulerCtx() {
 function getRegisteredProvider() {
     const ctx = {
         id: "scheduler",
+        host: { isShuttingDown: () => false, runMaintenanceWork: async (job: () => unknown) => job() },
         log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), task: vi.fn() },
         paths: { logsDir: "/tmp/sched-logs" },
         config: { get: () => ({ every: "0m" }), update: vi.fn() },

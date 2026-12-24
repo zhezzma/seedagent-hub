@@ -132,9 +132,13 @@ export function createMockExtensionContext(opts: MockContextOptions = {}): Exten
             notify: noopAsync,
         },
         host: {
+            runMaintenanceWork: async (job: () => unknown) => job(),
             credentials: {
+                assertReady: () => {},
                 readJson: (path: string) => structuredClone(mockCredentials.get(path)),
                 writeJson: (path: string, value: unknown) => { mockCredentials.set(path, structuredClone(value)); },
+                sealValue: (_scope: string, raw: string) => raw,
+                openValue: (_scope: string, raw: string) => raw,
             },
             privateRoutes: { issue: () => ({ id: "A".repeat(43), expiresAt: Date.now()+180000 }), renew: () => ({ expiresAt: Date.now()+180000 }), close: noop },
             authPrincipal: (request: Request) => request.headers.get("Authorization") === "Bearer test-token" ? { kind: "owner" } : undefined,

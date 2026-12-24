@@ -26,7 +26,7 @@ import {
     writeGuardFile,
     type CleanupDeps,
 } from "../process-guard.js";
-import { getTunnelLog } from "../runtime.js";
+import { assertTunnelCredentialsReady, getTunnelLog } from "../runtime.js";
 import type { TunnelState } from "../tunnel-provider.js";
 
 /** ready 等待默认超时。 */
@@ -265,6 +265,7 @@ export class SubprocessTunnelService<
     private async runCycle(epoch: number): Promise<void> {
         const snapshot = this.configSnapshot;
         if (snapshot === null || !this.desired) return;
+        assertTunnelCredentialsReady();
         const deps = this.runtime;
         const serverPort = resolveLocalServerPort();
         this.status = "connecting";
@@ -281,6 +282,7 @@ export class SubprocessTunnelService<
         // spawn 前复查：cleanupStaleGuard 含异步 liveCmdline 探测，await 期间可能已 stop/新一轮
         if (!this.desired || epoch !== this.epoch) return;
 
+        assertTunnelCredentialsReady();
         const spec = this.adapter.buildSpawnSpec(snapshot, deps, serverPort, prepared);
         const spawned = await this.spawnAndWaitReady(spec, epoch);
         if (!this.desired || epoch !== this.epoch) {

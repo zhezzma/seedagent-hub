@@ -55,6 +55,7 @@ describe("TaskScheduler persist clears emptied shards", () => {
     function newSchedulerWithAgents(agents: string[], loadedOnce = true) {
         setSchedulerContext({
             id: "scheduler",
+        host: { runMaintenanceWork: async (job: () => unknown) => job() },
             log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), task: vi.fn() },
             paths: { logsDir: "/tmp/sched-logs" },
             config: { get: () => ({}), update: vi.fn() },

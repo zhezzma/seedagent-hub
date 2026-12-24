@@ -72,6 +72,8 @@ import { setWechatContext } from '@/extensions/channel-wechat/ctx.js';
 import { ChannelWechatError } from '@/extensions/channel-wechat/types.js';
 import { ChannelWechatRuntime, getChannelWechatRuntime } from '@/extensions/channel-wechat/runtime.js';
 import { createChannelWechatMonitor } from '@/extensions/channel-wechat/monitor.js';
+import { sendTextMessage } from '@/extensions/channel-wechat/api.js';
+const assertReadyMock = vi.fn();
 
 setWechatContext({
     config: { get: getExtensionConfigMock },
@@ -90,7 +92,7 @@ setWechatContext({
         ]),
     },
     paths: { dataDir: '/tmp/seedagent-root' },
-    host: { media: { maxImageBytes: 32 * 1024 * 1024 } },
+    host: { credentials: { assertReady: assertReadyMock }, media: { maxImageBytes: 32 * 1024 * 1024 } },
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 } as any);
 
@@ -173,6 +175,27 @@ describe('channel-wechat login settle (upstream 2.4.x QR states)', () => {
 describe('channel-wechat startLogin (binded_redirect reuse)', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+    });
+
+    it('locked credentials block fresh sends and login requests but allow stopping and closing', async () => {
+        const account = { accountId: 'bot-id', token: 'synthetic-token', baseUrl: 'https://api.example.test' };
+        listPeerStatesMock.mockResolvedValue([{peerUserId:'peer', state:{loginAccount:account, peerAgentSessions:{}, dedupe:[]}}]);
+        const runtime = await ChannelWechatRuntime.create();
+        await runtime.startMonitor(account.accountId);
+        const monitor = vi.mocked(createChannelWechatMonitor).mock.results.at(-1)!.value;
+        const deps = vi.mocked(createChannelWechatMonitor).mock.calls.at(-1)![0];
+        assertReadyMock.mockImplementation(() => { throw Error('synthetic key missing'); });
+        try {
+            await expect(deps.sendText({loginAccountId:account.accountId,peerUserId:'peer',text:'hello',contextToken:'synthetic-context'})).rejects.toMatchObject({status:503});
+            await expect(runtime.startLogin()).rejects.toMatchObject({status:503});
+            expect(sendTextMessage).not.toHaveBeenCalled();
+            expect(fetchQrCodeMock).not.toHaveBeenCalled();
+            await expect(runtime.stopMonitor()).resolves.toBeUndefined();
+            expect(monitor.stop).toHaveBeenCalled();
+            expect(notifyStopMock).not.toHaveBeenCalled();
+            expect(() => runtime.close()).not.toThrow();
+            expect(storeCloseMock).toHaveBeenCalled();
+        } finally { assertReadyMock.mockReset(); }
     });
 
     it('reuses the persisted login account when server reports binded_redirect', async () => {

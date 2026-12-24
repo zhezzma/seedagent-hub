@@ -213,7 +213,7 @@ function currentPlan(input: WakeTaskInput, ctx: ExtensionContext): FamiliarWakeP
 
 async function dispatchOccurrence(input: WakeTaskInput, ctx: ExtensionContext, now: number, signal: AbortSignal): Promise<void> {
     const state = runner(ctx);
-    if (state.stopped || state.wakingSessionId || signal.aborted) return;
+    if (state.stopped || state.wakingSessionId || signal.aborted || ctx.host.isShuttingDown()) return;
     const due = currentPlan(input, ctx);
     if (!due || due.nextRunAt > now) return;
     const info = await ctx.sessions.info(input.sessionId) as { deleted?: boolean; busy?: boolean; isStreaming?: boolean } | undefined;
@@ -228,7 +228,7 @@ async function dispatchOccurrence(input: WakeTaskInput, ctx: ExtensionContext, n
     if (branch === undefined) return;
     const entries = await ctx.sessions.branchEntries(due.agentId, branch);
     if (entries && ctx.sessions.isInteractiveHang(entries, new Set(Object.keys(interactive)))) return;
-    if (state.stopped || state.wakingSessionId || signal.aborted || !currentPlan(input, ctx)) return;
+    if (state.stopped || state.wakingSessionId || signal.aborted || ctx.host.isShuttingDown() || !currentPlan(input, ctx)) return;
     const plans = readFamiliarWakePlans(ctx);
     const plan = plans.find(p => p.id === input.planId && p.scheduleId === input.scheduleId && p.status === "active" && p.nextRunAt === due.nextRunAt);
     if (!plan) return;
@@ -322,10 +322,11 @@ export const FamiliarWakeTask = defineTask<WakeTaskInput, WakeTaskState, WakeTas
             if (task.abortRequested) { await terminate(true); return; }
             // Background wake tasks are valid only on the root session they were reconciled against.
             if (decodeSessionId(input.sessionId)?.conversationId !== runtime.conversationId) { await terminate(); return; }
+            const now = runtime.now();
+            if (ctx.host.isShuttingDown()) { await sleep(now + BUSY_RETRY_MS); return; }
             recoverFamiliarWakes(ctx);
             const plan = currentPlan(input, ctx);
             if (!plan) { await terminate(); return; }
-            const now = runtime.now();
             if (plan.nextRunAt > now) { await sleep(plan.nextRunAt); return; }
             if (runner(ctx).stopped) { await sleep(now + BUSY_RETRY_MS); return; }
             try {

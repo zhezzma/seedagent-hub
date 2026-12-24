@@ -59,6 +59,7 @@ import type { CreateCronJobRequest, ScheduledTask } from "@/extensions/scheduler
 function installCtx() {
     setSchedulerContext({
         id: "scheduler",
+        host: { isShuttingDown: () => false, runMaintenanceWork: async (job: () => unknown) => job() },
         log: { info: vi.fn(), warn: loggerWarn, error: loggerError, debug: vi.fn(), task: vi.fn() },
         config: { get: () => ({}), update: vi.fn() },
         agents: {

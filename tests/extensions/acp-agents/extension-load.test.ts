@@ -702,7 +702,8 @@ describe("acp-agents 扩展装载（真实 extension-loader）", () => {
         const defaultText = textParts(fromDefault)[0].text;
         expect(defaultText).toContain('model="bad-default-model"');
         expect(defaultText).toContain("ACP Agents");
-        expect(defaultText).toContain("application.json");
+        expect(defaultText).toContain("扩展设置页");
+        expect(defaultText).not.toContain("application.json");
 
         // 2. 显式传入 model → 失败项来自显式参数，不应误指默认配置里的 mode
         const fromExplicit = await tool.execute({ prompt: "x", model: "bad-explicit-model" }, fakeApi("c-opt-2"), context);

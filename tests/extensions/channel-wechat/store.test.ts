@@ -19,7 +19,7 @@ describe('channel-wechat independent SQLite store', () => {
     const openStores: ChannelWechatStore[] = [];
 
     function openStore(customPath = dbPath): ChannelWechatStore {
-        const store = createChannelWechatStore({ dbPath: customPath });
+        const store = createChannelWechatStore({ dbPath: customPath, credentials: { sealValue: (_scope, raw) => raw, openValue: (_scope, raw) => raw } });
         openStores.push(store);
         return store;
     }
@@ -105,6 +105,45 @@ describe('channel-wechat independent SQLite store', () => {
             dedupe: ['msg-1', 'msg-2'],
         });
         expect(typeof full['peer-1']?.updatedAt).toBe('number');
+    });
+
+    it('uses the host codec for every row read and write, including derived fields and rollback', async () => {
+        const sealed = new Map<string, {scope: string; raw: string}>();
+        let sequence = 0;
+        let unavailable = false;
+        const credentials = {
+            sealValue(scope: string, raw: string) {
+                if (unavailable) throw Error('synthetic credential failure');
+                const token = `encrypted-${++sequence}`;
+                sealed.set(token, {scope, raw});
+                return token;
+            },
+            openValue(scope: string, raw: string) {
+                const decoded = sealed.get(raw);
+                if (!decoded || decoded.scope !== scope) throw Error('invalid credential row');
+                return decoded.raw;
+            },
+        };
+        const store = createChannelWechatStore({ dbPath, credentials });
+        openStores.push(store);
+        await store.savePeerLoginAccount('a', {accountId: 'bot', token: 'SYNTHETIC_SECRET', baseUrl: 'https://example.test'});
+        await store.setLastSeenContextToken('a', 'SYNTHETIC_CONTEXT');
+        await store.setPeerAgentSession('a', 'agent', 'session');
+        await store.clearPeerAgentSession('a', 'agent');
+        await store.checkAndRememberProcessedMessage('a', 'message');
+        expect(await store.getLastSeenContextToken('a')).toBe('SYNTHETIC_CONTEXT');
+        expect((await store.listPeerStates())[0]?.state.loginAccount?.token).toBe('SYNTHETIC_SECRET');
+        const inspect = new DatabaseSync(dbPath);
+        try {
+            const disk = inspect.prepare('SELECT state_json FROM peers').get() as {state_json: string};
+            expect(disk.state_json).toMatch(/^encrypted-/);
+            unavailable = true;
+            await expect(store.saveGetUpdatesBuf('a', 'cursor')).rejects.toThrow('synthetic credential failure');
+            expect(inspect.prepare('SELECT state_json FROM peers').get()).toEqual(disk);
+            inspect.prepare('UPDATE peers SET state_json=?').run('{"loginAccount":{"token":"plaintext"}}');
+            await expect(store.getState()).rejects.toThrow('invalid credential row');
+            await expect(store.setPeerCurrentAgent('a', 'agent')).rejects.toThrow('invalid credential row');
+        } finally { inspect.close(); }
     });
 
     it('checkAndRememberProcessedMessage 保留最近 100 条去重键并淘汰最旧条目', async () => {

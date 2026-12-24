@@ -4,6 +4,8 @@
 //（ClusterId=devbridge-s2、expiration 裸数字小时、X-API-Key 头）。fetch 全 mock，
 // 无网络、不占真实隧道资源。
 import { describe, expect, it, vi } from "vitest";
+const assertReady = vi.hoisted(()=>vi.fn());
+vi.mock("@/extensions/tunnel/runtime.js",()=>({assertTunnelCredentialsReady:assertReady}));
 
 import {
     DEVBRIDGE_API_BASE,
@@ -50,6 +52,14 @@ function bodyOf(fetchMock: ReturnType<typeof makeFetch>, index: number): Record<
 }
 
 const BASE = DEVBRIDGE_API_BASE;
+
+it("rejects a cached DevBridge API key before a new outbound fetch if protection is locked", async()=>{
+    const fetchMock=makeFetch([]);
+    const api=new DevBridgeApi({apiKey:"synthetic",fetchImpl:fetchMock.impl});
+    assertReady.mockImplementationOnce(()=>{throw Error("locked");});
+    await expect(api.listTunnels()).rejects.toThrow("locked");
+    expect(fetchMock.calls).toHaveLength(0);
+});
 
 describe("DevBridgeApi envelope 两态", () => {
     it("成功：GET /tunnels 裸 JSON 数组直返（请求带 X-API-Key 头）", async () => {

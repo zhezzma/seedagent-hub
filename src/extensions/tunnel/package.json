@@ -1,6 +1,6 @@
 {
   "name": "tunnel",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "局域网直连始终可用，也可通过 SSH 反向隧道、DevBridge 或 Cloudflare Tunnel 暴露内嵌服务端，手机扫码即可访问。",
   "engines": {

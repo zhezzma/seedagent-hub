@@ -51,3 +51,9 @@ export function getTunnelServerPort(): number {
 export function isHostShuttingDown(): boolean {
     return activeCtx?.host.isShuttingDown() ?? false;
 }
+
+/** Refuse a new cached-credential connection when host protection is locked. */
+export function assertTunnelCredentialsReady(): void {
+    try { requireTunnelCtx().host.credentials.assertReady(); }
+    catch { throw new Error("Credential storage is locked or unreadable"); }
+}

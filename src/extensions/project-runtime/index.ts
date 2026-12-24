@@ -22,6 +22,7 @@ export const activate=definePlugin(ctx=>{
         server:{
             extractPathAgents:true,
             maxJsonBytes:256*1024,
+            maintenanceBusy:()=>store.maintenanceBusy(),
             onStart:async()=>{store.start();previews.start();},
             onStop:()=>{previews.shutdown();return store.shutdown();},
             mountPrivateRoutes:(app)=>mountPreviewRoutes(app,previews),

@@ -33,6 +33,7 @@ describe("familiar native durable wake", () => {
     let hang: ReturnType<typeof vi.fn>;
     let changed: ReturnType<typeof vi.fn>;
     let harnessClosed: boolean;
+    let maintenance: boolean;
 
     async function open() {
         const models = createModels();
@@ -57,6 +58,7 @@ describe("familiar native durable wake", () => {
     beforeEach(async () => {
         dir = mkdtempSync(join(tmpdir(), "familiar-wake-test-"));
         now = Date.now();
+        maintenance = false;
 
         await open();
         prompt = vi.fn(async (sessionId: string, text: string, opts?: { requestId?: string }) => {
@@ -77,7 +79,7 @@ describe("familiar native durable wake", () => {
                 withDockedBranchDocs: async (sessionId: string, cb: Function) => cb(harness, decodeSessionId(sessionId)!.conversationId),
                 branchEntries: async () => [], isInteractiveHang: hang, SessionBusyError,
             },
-            host: { contracts: { getInteractiveTools: async () => ({}) } },
+            host: { isShuttingDown: () => maintenance, contracts: { getInteractiveTools: async () => ({}) } },
             log: { warn: vi.fn() },
         } as unknown as ExtensionContext;
         setFamiliarContext(ctx);
@@ -116,6 +118,20 @@ describe("familiar native durable wake", () => {
         expect(changed).toHaveBeenCalled();
         expect(readFamiliarWakePlans(ctx)[0]!.status).toBe("completed");
         await waitUntil(async () => (await tasks()).every(t => t.state.status === "terminal"));
+    });
+    it("keeps a due one-shot wake pending during credential maintenance, then triggers once", async () => {
+        const plan = await add();
+        await waitUntil(async () => (await tasks()).some(t => t.state.status === "sleeping"));
+        maintenance = true;
+        now = plan.nextRunAt;
+        await waitUntil(async () => (await tasks()).some(t => t.state.status === "sleeping" && (t.state as any).until > now));
+        expect(prompt).not.toHaveBeenCalled();
+        expect(readFamiliarWakePlans(ctx)[0]).toMatchObject({status:"active",nextRunAt:plan.nextRunAt});
+        expect(readFamiliarWakePlans(ctx)[0]!.lastRun).toBeUndefined();
+        maintenance = false;
+        now += 60_001;
+        await waitUntil(() => readFamiliarWakePlans(ctx)[0]?.lastRun?.status === "triggered");
+        expect(prompt).toHaveBeenCalledTimes(1);
     });
     it("records an unanswered native input as a failed wake, never as triggered", async () => {
         const plan = await add();

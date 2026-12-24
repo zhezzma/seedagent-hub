@@ -1,16 +1,18 @@
 import { createCipheriv } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { ILINK_API_BASE_URL, downloadInboundMedia, fetchQrCode, pollQrStatus, uploadEncryptedMediaToCdn } from '@/extensions/channel-wechat/api.js';
+import { ILINK_API_BASE_URL, downloadInboundMedia, fetchQrCode, pollQrStatus, uploadEncryptedMediaToCdn, getUpdates, sendTextMessage } from '@/extensions/channel-wechat/api.js';
 import { setWechatContext } from '@/extensions/channel-wechat/ctx.js';
 
 const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
-setWechatContext({ log: logger } as any);
+const assertReadyMock = vi.fn();
+setWechatContext({ log: logger, host: { credentials: { assertReady: assertReadyMock } } } as any);
 
 describe('channel-wechat pollQrStatus URL 组装', () => {
     afterEach(() => {
         vi.unstubAllGlobals();
         vi.clearAllMocks();
+        assertReadyMock.mockReset();
     });
 
     it('baseUrl 无尾斜杠时仍能拼出正确主机（回归：不得出现 host+endpoint 直接串联）', async () => {
@@ -55,6 +57,24 @@ describe('channel-wechat pollQrStatus URL 组装', () => {
 
         await expect(pollQrStatus('qr-value')).resolves.toEqual({ status: 'wait' });
         expect(logger.warn).toHaveBeenCalled();
+    });
+
+    it('credential readiness blocks real transport calls and retries after key loss', async () => {
+        const fetchMock = vi.fn(async () => new Response(null, {status:500}));
+        vi.stubGlobal('fetch', fetchMock);
+        assertReadyMock.mockImplementation(() => { throw Error('synthetic key missing'); });
+        await expect(fetchQrCode(ILINK_API_BASE_URL, ['synthetic-token'])).rejects.toMatchObject({status:503});
+        await expect(pollQrStatus('qr-value')).rejects.toMatchObject({status:503});
+        await expect(getUpdates({baseUrl:ILINK_API_BASE_URL, token:'synthetic-token'})).rejects.toMatchObject({status:503});
+        await expect(sendTextMessage({baseUrl:ILINK_API_BASE_URL, token:'synthetic-token',toUserId:'peer',text:'hello'})).rejects.toMatchObject({status:503});
+        expect(fetchMock).not.toHaveBeenCalled();
+        assertReadyMock.mockReset();
+        fetchMock.mockImplementationOnce(async () => {
+            assertReadyMock.mockImplementation(() => {throw Error('synthetic key removed');});
+            return new Response(null,{status:500});
+        });
+        await expect(uploadEncryptedMediaToCdn({uploadParam:'test',fileKey:'fk',aesKey:Buffer.alloc(16,1),buffer:Buffer.from('test')})).rejects.toMatchObject({status:503});
+        expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
     it('fetchQrCode 与 uploadEncryptedMediaToCdn 均携带超时 AbortSignal', async () => {
