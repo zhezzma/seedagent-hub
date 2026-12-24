@@ -21,7 +21,7 @@ API Key 在扩展设置中填写；多个 Key 用英文冒号分隔，一次随�
 }
 ```
 
-文件位于 `DATA_DIR/extension-data/web-search/config.json`，通过宿主凭据接口读写，与凭据保护机制一致。启用凭据加密后请通过设置 UI 管理，不直接编辑加密文件。旧内置工具配置不自动迁移，用户自行填写 Key。设置读取 API 只返回 Key 数量，不返回 Key。若配置不可读取会报错，不覆盖内容。此配置未加入当前跨机器同步清单，请在目标服务器独立设置。
+文件位于 `DATA_DIR/extension-data/web-search/config.json`，通过宿主凭据接口读写，与凭据保护机制一致。启用凭据加密后请通过设置 UI 管理，不直接编辑加密文件。旧内置工具配置不自动迁移，用户自行填写 Key。设置读取 API 只返回 Key 数量，不返回 Key。若配置不可读取会报错，不覆盖内容。同一凭据域的宿主可通过显式选择 `web-search` 进行加密配置快照同步，仅同步已登记的凭据文件；远端缺失时保留本地设置。
 
 官方接口文档：
 - [Tavily Search](https://docs.tavily.com/documentation/api-reference/endpoint/search)
