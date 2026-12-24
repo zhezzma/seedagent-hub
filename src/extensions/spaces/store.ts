@@ -27,26 +27,9 @@ import {
     type UpdateSpaceInput,
 } from "./types.js";
 
-export class SpaceValidationError extends Error {
-    constructor(message: string) {
-        super(message);
-        this.name = "SpaceValidationError";
-    }
-}
-
-export class SpaceNotFoundError extends Error {
-    constructor(message: string) {
-        super(message);
-        this.name = "SpaceNotFoundError";
-    }
-}
-
-export class SpaceConflictError extends Error {
-    constructor(message: string) {
-        super(message);
-        this.name = "SpaceConflictError";
-    }
-}
+import { SpaceValidationError, SpaceNotFoundError, SpaceConflictError } from "./errors.js";
+import { createSpaceAssetStore, type SpaceAssetStore } from "./assets.js";
+export { SpaceValidationError, SpaceNotFoundError, SpaceConflictError } from "./errors.js";
 
 const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_HTML_BYTES = 1024 * 1024; // 1 MB
@@ -60,7 +43,7 @@ function nowIso(): string {
 function nextUpdatedAt(prev: string): string {
     const previous = Date.parse(prev);
     const now = Date.now();
-    return new Date(Math.max(now, previous + 1)).toISOString();
+    return new Date(Math.max(now, Number.isFinite(previous) ? previous + 1 : 0)).toISOString();
 }
 
 function makeRecordId(): string {
@@ -218,7 +201,7 @@ function toSummary(m: SpaceManifest): SpaceSummary {
     };
 }
 
-export interface SpacesStore {
+export interface SpacesStore extends SpaceAssetStore {
     readonly rootDir: string;
     listApps(): SpaceSummary[];
     getApp(appId: string): SpaceDetail;
@@ -231,7 +214,7 @@ export interface SpacesStore {
     queryRecords(appId: string, collection: string, opts?: QueryRecordsOptions): SpaceRecord[];
     getRecord(appId: string, collection: string, id: string): SpaceRecord;
     createRecord(appId: string, collection: string, data: Record<string, unknown>, explicitId?: string): SpaceRecord;
-    updateRecord(appId: string, collection: string, id: string, patch: Record<string, unknown>): SpaceRecord;
+    updateRecord(appId: string, collection: string, id: string, patch: Record<string, unknown>, expectedUpdatedAt?: string): SpaceRecord;
     deleteRecord(appId: string, collection: string, id: string): { deleted: true; id: string };
     batchData(appId: string, ops: SpaceBatchOp[]): { applied: number; collections: string[]; createdIds: string[] };
     getAllKv(appId: string): Record<string, unknown>;
@@ -651,11 +634,27 @@ export function createSpacesStore(opts: {
                 });
             }
         }
+        if (opts.offset !== undefined) {
+            if (!Number.isSafeInteger(opts.offset) || opts.offset < 0) throw new SpaceValidationError("offset 必须是非负整数");
+            rows = rows.slice(opts.offset);
+        }
         if (opts.limit !== undefined) {
-            if (typeof opts.limit !== "number" || !Number.isInteger(opts.limit) || opts.limit <= 0) {
+            if (typeof opts.limit !== "number" || !Number.isSafeInteger(opts.limit) || opts.limit <= 0) {
                 throw new SpaceValidationError("limit 必须是正整数");
             }
             rows = rows.slice(0, opts.limit);
+        }
+        if (opts.fields !== undefined) {
+            if (!Array.isArray(opts.fields) || opts.fields.some(field => typeof field !== "string" || !field || RESERVED_KEYS.has(field))) {
+                throw new SpaceValidationError("fields 必须是有效字段名数组");
+            }
+            rows = rows.map(row => {
+                const projected: SpaceRecord = { id: row.id, createdAt: row.createdAt, updatedAt: row.updatedAt };
+                for (const field of opts.fields!) {
+                    if (Object.hasOwn(row, field)) projected[field] = row[field];
+                }
+                return projected;
+            });
         }
         return rows;
     }
@@ -703,6 +702,7 @@ export function createSpacesStore(opts: {
         collection: string,
         recordId: string,
         patch: Record<string, unknown>,
+        expectedUpdatedAt?: string,
     ): SpaceRecord {
         const id = assertAppExists(appId);
         const col = assertCollectionName(collection);
@@ -715,12 +715,15 @@ export function createSpacesStore(opts: {
         if (idx === -1) {
             throw new SpaceNotFoundError(`集合 "${col}" 中不存在记录 "${recId}"`);
         }
+        if (expectedUpdatedAt !== undefined && records[idx].updatedAt !== expectedUpdatedAt) {
+            throw new SpaceConflictError("记录已由其他客户端修改，请重新读取");
+        }
         const updated: SpaceRecord = {
             ...records[idx],
             ...payload,
             id: recId,
             createdAt: records[idx].createdAt,
-            updatedAt: nowIso(),
+            updatedAt: nextUpdatedAt(records[idx].updatedAt),
         };
         records[idx] = updated;
         commitCollectionChange(id, col, records);
@@ -802,7 +805,7 @@ export function createSpacesStore(opts: {
                     ...payload,
                     id: recId,
                     createdAt: list[idx].createdAt,
-                    updatedAt: ts,
+                    updatedAt: nextUpdatedAt(list[idx].updatedAt),
                 };
             } else if (op.op === "remove") {
                 const recId = assertRecordId(op.id);
@@ -890,6 +893,7 @@ export function createSpacesStore(opts: {
     }
 
     return {
+        ...createSpaceAssetStore({ appDirectory: appId => appDir(assertAppExists(appId)), persistFile }),
         rootDir,
         listApps,
         getApp,

@@ -189,6 +189,105 @@ export function assembleSpaceHtml(
   var dataListeners = new Set();
   var envListeners = new Set();
   var currentEnv = init.env;
+  var editorRuntimePromise;
+  function loadEditorRuntime() {
+    if (!editorRuntimePromise) {
+      editorRuntimePromise = rpc("ui.getMarkdownEditorAssets").then(function(assets) {
+        var style = document.createElement("style");
+        style.textContent = assets.style;
+        var script = document.createElement("script");
+        script.textContent = assets.script;
+        document.head.append(style, script);
+        if (!window.__seedMarkdownEditorRuntime) {
+          style.remove(); script.remove();
+          throw new Error("Markdown editor runtime unavailable");
+        }
+        return window.__seedMarkdownEditorRuntime;
+      }).catch(function(err) { editorRuntimePromise = undefined; throw err; });
+    }
+    return editorRuntimePromise;
+  }
+  var imagePathPattern = new RegExp("^assets/images/[a-f0-9]{64}[.](png|jpg|gif|webp)$");
+  var documentPathPattern = new RegExp("^assets/documents/[a-f0-9]{32}/document[.]md$");
+  var relativeImagePattern = new RegExp("^images/[a-f0-9]{64}[.](png|jpg|gif|webp)$");
+  function matchesPath(pattern, path) { return typeof path === "string" && pattern.exec(path)?.[0] === path; }
+  function documentDirectory(path) {
+    if (path === undefined) return undefined;
+    if (!matchesPath(documentPathPattern, path)) throw new Error("Invalid document path");
+    return path.slice(0, -"/document.md".length);
+  }
+  function ownedImagePath(src, directory) {
+    if (typeof src !== "string") return null;
+    return directory === undefined
+      ? (matchesPath(imagePathPattern, src) ? src : null)
+      : (matchesPath(relativeImagePattern, src) ? directory + "/" + src : null);
+  }
+  function externalImage(src) {
+    return typeof src === "string" && (/^https?:/i.test(src) || /^data:image/i.test(src) || src.startsWith("//"));
+  }
+  async function resolveSpaceImage(src, signal, directory) {
+    var path = ownedImagePath(src, directory);
+    if (path) {
+      var blob = await rpc("files.read", { path: path });
+      if (signal.aborted) return null;
+      var url = URL.createObjectURL(blob);
+      return { url: url, release: function() { URL.revokeObjectURL(url); } };
+    }
+    return externalImage(src) ? { url: src } : null;
+  }
+  async function mountMarkdownEditor(container, options) {
+    var documentPath = options && options.documentPath;
+    var directory = documentDirectory(documentPath);
+    var runtime = await loadEditorRuntime();
+    var pendingUploads = 0;
+    function changeUploads(diff) {
+      pendingUploads += diff;
+      if (typeof options?.onUploadStateChange === "function") options.onUploadStateChange(pendingUploads);
+    }
+    return runtime.mountMarkdownEditor(container, Object.assign({
+      locale: currentEnv.locale,
+      resolveImage: function(src, signal) { return resolveSpaceImage(src, signal, directory); },
+      uploadImage: async function(file) {
+        changeUploads(1);
+        try {
+          var asset = await rpc("files.upload", { file: file, documentPath: documentPath });
+          if (directory === undefined) {
+            if (!matchesPath(imagePathPattern, asset.path)) throw new Error("Invalid image upload result");
+            return asset.path;
+          }
+          var prefix = directory + "/";
+          if (typeof asset.path !== "string" || !asset.path.startsWith(prefix) || !matchesPath(relativeImagePattern, asset.path.slice(prefix.length))) {
+            throw new Error("Invalid document image upload result");
+          }
+          return asset.path.slice(prefix.length);
+        } finally { changeUploads(-1); }
+      },
+      onError: function(error) { void rpc("ui.toast", { message: String(error.message || error), type: "error" }); },
+    }, options));
+  }
+  async function mountMarkdownPreview(container, content, documentPath) {
+    if (!(container instanceof HTMLElement)) throw new Error("Invalid preview container");
+    var directory = documentDirectory(documentPath);
+    var abort = new AbortController();
+    var releases = [];
+    var html = await rpc("ui.renderMarkdown", { content: content });
+    var template = document.createElement("template");
+    template.innerHTML = html;
+    var images = Array.from(template.content.querySelectorAll("img[src]"));
+    await Promise.all(images.map(async function(image) {
+      var src = image.getAttribute("src") || "";
+      if (externalImage(src)) return;
+      image.removeAttribute("src");
+      try {
+        var result = await resolveSpaceImage(src, abort.signal, directory);
+        if (result) { image.src = result.url; releases.push(result.release); }
+      } catch (_) { image.alt = image.alt || "Image unavailable"; }
+    }));
+    container.replaceChildren(template.content);
+    return function() {
+      abort.abort(); releases.forEach(function(release) { if (release) release(); });
+    };
+  }
 
   function applyThemeVars(vars) {
     if (!vars || typeof vars !== "object") return;
@@ -209,6 +308,7 @@ export function assembleSpaceHtml(
   }
 
   window.addEventListener("message", function(ev) {
+    if (ev.source !== window.parent) return;
     var msg = ev.data;
     if (!msg || typeof msg !== "object" || msg.instanceId !== instanceId) return;
     if (msg.__seedAppRes && pending.has(msg.id)) {
@@ -265,9 +365,18 @@ export function assembleSpaceHtml(
       list: function(collection, opts) { return rpc("db.list", { collection: collection, opts: opts || {} }); },
       get: function(collection, id) { return rpc("db.get", { collection: collection, id: id }); },
       create: function(collection, data) { return rpc("db.create", { collection: collection, data: data }); },
-      update: function(collection, id, patch) { return rpc("db.update", { collection: collection, id: id, patch: patch }); },
+      update: function(collection, id, patch, opts) { return rpc("db.update", { collection: collection, id: id, patch: patch, opts: opts || {} }); },
       remove: function(collection, id) { return rpc("db.remove", { collection: collection, id: id }); },
       batch: function(ops) { return rpc("db.batch", { ops: ops }); },
+    }),
+    files: Object.freeze({
+      list: function() { return rpc("files.list"); },
+      upload: function(file, documentPath) { return rpc("files.upload", { file: file, documentPath: documentPath }); },
+      read: function(path) { return rpc("files.read", { path: path }); },
+      createText: function(content) { return rpc("files.createText", { content: content }); },
+      readText: function(path) { return rpc("files.readText", { path: path }); },
+      writeText: function(path, content, expectedVersion) { return rpc("files.writeText", { path: path, content: content, expectedVersion: expectedVersion }); },
+      remove: function(path) { return rpc("files.remove", { path: path }); },
     }),
     kv: Object.freeze({
       get: function(key) { return rpc("kv.get", { key: key }); },
@@ -278,6 +387,9 @@ export function assembleSpaceHtml(
       toast: function(message, type) { void rpc("ui.toast", { message: message, type: type || "info" }); },
       confirm: function(message, opts) { return rpc("ui.confirm", { message: message, opts: opts || {} }); },
       copy: function(text) { return rpc("ui.copy", { text: text }); },
+      renderMarkdown: function(content) { return rpc("ui.renderMarkdown", { content: content }); },
+      mountMarkdownEditor: mountMarkdownEditor,
+      mountMarkdownPreview: mountMarkdownPreview,
       askAI: function(prompt) { void rpc("ui.askAI", { prompt: prompt }); },
     }),
   });

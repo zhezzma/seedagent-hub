@@ -7,6 +7,13 @@ export const SPACES_EXTENSION_ID = "spaces";
 export const APP_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const COLLECTION_NAME_RE = /^[a-z][a-z0-9_-]{0,47}$/;
 export const RECORD_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+export const ASSET_IMAGE_PATH_RE = /^assets\/images\/([a-f0-9]{64})\.(png|jpg|gif|webp)$/;
+export const ASSET_DOCUMENT_PATH_RE = /^assets\/documents\/([a-f0-9]{32})\/document\.md$/;
+export const ASSET_DOCUMENT_IMAGE_PATH_RE = /^assets\/documents\/([a-f0-9]{32})\/images\/([a-f0-9]{64})\.(png|jpg|gif|webp)$/;
+export function isSpaceAssetPath(path: unknown): path is string {
+    return typeof path === "string" && [ASSET_IMAGE_PATH_RE, ASSET_DOCUMENT_PATH_RE, ASSET_DOCUMENT_IMAGE_PATH_RE]
+        .some(pattern => pattern.exec(path)?.[0] === path);
+}
 export const KV_KEY_RE = /^(?!\.{1,2}$)[A-Za-z0-9._:-]{1,64}$/;
 
 export interface SpaceCollectionSchema {
@@ -70,6 +77,8 @@ export interface QueryRecordsOptions {
     q?: string;
     sort?: string;
     limit?: number;
+    offset?: number;
+    fields?: string[];
 }
 
 export type SpaceBatchOp =

@@ -2,7 +2,7 @@
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ExclamationTriangleIcon, SparklesIcon, XMarkIcon } from "@heroicons/vue/24/outline";
 import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
-import { KV_KEY_RE } from "../types";
+import { ASSET_DOCUMENT_PATH_RE, KV_KEY_RE, isSpaceAssetPath } from "../types";
 import {
     assembleSpaceHtml,
     askAiWithSpace,
@@ -109,7 +109,58 @@ function encodeKvKey(raw: unknown): string {
 
 async function handleRpc(targetAppId: string, method: string, params: Record<string, any>): Promise<unknown> {
     const base = `/apps/${encodeURIComponent(targetAppId)}`;
+    const assetUrl = (path: unknown) => {
+        if (!isSpaceAssetPath(path)) throw new Error("Invalid asset path");
+        return base + "/" + path;
+    };
+    const documentId = (path: unknown) => {
+        const match = typeof path === "string" && ASSET_DOCUMENT_PATH_RE.exec(path);
+        if (!match || match[0] !== path) throw new Error("Invalid document path");
+        return match[1];
+    };
+    const documentUrl = (path: unknown) => base + "/assets/documents/" + documentId(path) + "/document.md";
     switch (method) {
+        case "files.list": {
+            const res = await ctx.api.ext<{ files: unknown[] }>(base + "/assets", { silent: true });
+            return res.files;
+        }
+        case "files.upload": {
+            if (!(params.file instanceof Blob) || params.file.size === 0 || params.file.size > 10 * 1024 * 1024) throw new Error("Invalid image or image exceeds 10 MiB");
+            const uploadPath = params.documentPath === undefined
+                ? base + "/assets/images"
+                : base + "/assets/documents/" + documentId(params.documentPath) + "/images";
+            const response = await ctx.api.fetch("/api/extensions/spaces" + uploadPath, {
+                method: "POST",
+                body: params.file,
+                headers: { "Content-Type": "application/octet-stream" },
+            });
+            const result = await response.json() as { payload?: { file: unknown }; error?: string };
+            if (!response.ok || !result.payload?.file) throw new Error(result.error || "Image upload failed");
+            return result.payload.file;
+        }
+        case "files.read": {
+            const response = await ctx.api.fetch("/api/extensions/spaces" + assetUrl(params.path));
+            if (!response.ok) throw new Error("File read failed: " + response.status);
+            return await response.blob();
+        }
+        case "files.createText": {
+            const res = await ctx.api.ext<{ file: unknown }>(base + "/assets/documents", { method: "POST", body: { content: params.content }, silent: true });
+            return res.file;
+        }
+        case "files.readText": {
+            const res = await ctx.api.ext<{ file: unknown }>(documentUrl(params.path) + "/text", { silent: true });
+            return res.file;
+        }
+        case "files.writeText": {
+            const res = await ctx.api.ext<{ file: unknown }>(documentUrl(params.path) + "/text", {
+                method: "PUT", body: { content: params.content, expectedVersion: params.expectedVersion }, silent: true,
+            });
+            return res.file;
+        }
+        case "files.remove": {
+            await ctx.api.ext(assetUrl(params.path), { method: "DELETE", silent: true });
+            return true;
+        }
         case "db.list": {
             const col = encodeURIComponent(String(params.collection ?? ""));
             const qs = new URLSearchParams();
@@ -118,6 +169,8 @@ async function handleRpc(targetAppId: string, method: string, params: Record<str
             if (typeof opts.q === "string" && opts.q) qs.set("q", opts.q);
             if (typeof opts.sort === "string" && opts.sort) qs.set("sort", opts.sort);
             if (typeof opts.limit === "number") qs.set("limit", String(opts.limit));
+            if (typeof opts.offset === "number") qs.set("offset", String(opts.offset));
+            if (Array.isArray(opts.fields)) qs.set("fields", JSON.stringify(opts.fields));
             const suffix = qs.toString() ? `?${qs.toString()}` : "";
             const res = await ctx.api.ext<{ records: unknown[] }>(`${base}/db/${col}${suffix}`, { silent: true });
             return res.records;
@@ -145,7 +198,8 @@ async function handleRpc(targetAppId: string, method: string, params: Record<str
         case "db.update": {
             const col = encodeURIComponent(String(params.collection ?? ""));
             const recId = encodeURIComponent(String(params.id ?? ""));
-            const res = await ctx.api.ext<{ record: unknown }>(`${base}/db/${col}/${recId}`, {
+            const expected = typeof params.opts?.expectedUpdatedAt === "string" ? "?expectedUpdatedAt=" + encodeURIComponent(params.opts.expectedUpdatedAt) : "";
+            const res = await ctx.api.ext<{ record: unknown }>(`${base}/db/${col}/${recId}${expected}`, {
                 method: "PATCH",
                 body: params.patch ?? {},
                 silent: true,
@@ -202,6 +256,13 @@ async function handleRpc(targetAppId: string, method: string, params: Record<str
         }
         case "ui.copy": {
             return await ctx.ui.writeClipboard(String(params.text ?? ""));
+        }
+        case "ui.renderMarkdown": {
+            if (typeof params.content !== "string") throw new Error("Markdown must be a string");
+            return await ctx.ui.renderMarkdown(params.content);
+        }
+        case "ui.getMarkdownEditorAssets": {
+            return await ctx.ui.getMarkdownEditorAssets();
         }
         case "ui.askAI": {
             const prompt = typeof params.prompt === "string" ? params.prompt.trim() : "";

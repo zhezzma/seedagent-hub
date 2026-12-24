@@ -93,6 +93,16 @@ describe("spaces HTTP API 路由与实时事件广播", () => {
         expect(records).toHaveLength(1);
         expect(records[0].id).toBe(cardId);
 
+        const projection = await app.request("/api/extensions/spaces/apps/my-board/db/cards?offset=0&limit=1&fields=%5B%22title%22%5D");
+        expect(projection.status).toBe(200);
+        const projected = ((await projection.json()) as any).payload.records[0];
+        expect(projected).toMatchObject({ id: cardId, title: "测试卡片" });
+        expect(projected).not.toHaveProperty("columnId");
+        expect((await app.request("/api/extensions/spaces/apps/my-board/db/cards?offset=1")).status).toBe(200);
+        for (const suffix of ["offset=-1", "offset=1.5", "fields=no", "fields=%5B1%5D", "fields=%5B%22__proto__%22%5D"]) {
+            expect((await app.request("/api/extensions/spaces/apps/my-board/db/cards?" + suffix)).status).toBe(400);
+        }
+
         const badWhere = await app.request("/api/extensions/spaces/apps/my-board/db/cards?where=not-json");
         expect(badWhere.status).toBe(400);
 

@@ -31,6 +31,7 @@ describe("spaces UI 纯逻辑与沙箱安全契约", () => {
         expect(out).toContain('"instanceId":"demo:1:abc"');
         expect(out).toContain("msg.instanceId !== instanceId");
         expect(out).toContain("window.SeedApp = Object.freeze");
+        expect(out).toContain('rpc("ui.renderMarkdown", { content: content })');
         expect(out.indexOf("__seed_space_bridge__")).toBeLessThan(out.indexOf("<title>Demo</title>"));
 
         const escaped = assembleSpaceHtml("<html><head></head><body></body></html>", {

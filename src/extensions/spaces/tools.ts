@@ -51,17 +51,22 @@ const SpaceAppParams = Type.Object({
 
 const SpaceDataParams = Type.Object({
     action: Type.String({
-        enum: ["query", "get", "create", "update", "delete", "batch", "kv_get", "kv_set", "kv_delete"],
+        enum: ["query", "get", "create", "update", "delete", "batch", "kv_get", "kv_set", "kv_delete", "file_list", "file_create_text", "file_read_text", "file_write_text", "file_delete"],
         description: "数据操作类型。",
     }),
     appId: Type.String({ description: "目标空间 ID。" }),
     collection: Type.Optional(Type.String({ description: "目标集合名（query/get/create/update/delete 必填）。" })),
+    path: Type.Optional(Type.String({ description: "空间文件接口返回的相对路径，如 assets/documents/<id>/document.md。删除文档时同时删除其专属图片目录。" })),
+    content: Type.Optional(Type.String({ description: "Markdown 文档正文。" })),
+    expectedVersion: Type.Optional(Type.String({ description: "修改 Markdown 文档前读取的 version。" })),
     id: Type.Optional(Type.String({ description: "记录 ID（get/update/delete 必填；create 可选指定）。" })),
     data: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "记录数据对象（create/update 必填）。" })),
     where: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "query 精确字段过滤条件。" })),
     q: Type.Optional(Type.String({ description: "query 关键词模糊筛选。" })),
     sort: Type.Optional(Type.String({ description: "query 排序字段，前加 '-' 表示倒序（如 order、-createdAt）。" })),
     limit: Type.Optional(Type.Number({ description: "query 最大返回条数。" })),
+    offset: Type.Optional(Type.Integer({ minimum: 0, description: "query 分页偏移量。" })),
+    fields: Type.Optional(Type.Array(Type.String(), { description: "query 只返回指定字段（始终包含 id、createdAt、updatedAt）。" })),
     ops: Type.Optional(
         Type.Array(
             Type.Object({
@@ -250,6 +255,8 @@ export function createSpaceDataTool(resolveStore: () => SpacesStore = getDefault
                             q: rawParams?.q,
                             sort: rawParams?.sort,
                             limit: rawParams?.limit,
+                            offset: rawParams?.offset,
+                            fields: rawParams?.fields,
                         });
                         return okResult(JSON.stringify({ count: records.length, records }, null, 2), {
                             action,
@@ -314,6 +321,25 @@ export function createSpaceDataTool(resolveStore: () => SpacesStore = getDefault
                             applied: res.applied,
                             collections: res.collections,
                         });
+                    }
+                    case "file_list":
+                        return okResult(JSON.stringify(store.listAssets(appId)), { action, appId });
+                    case "file_read_text":
+                        return okResult(JSON.stringify(store.readTextAsset(appId, rawParams.path)), { action, appId });
+                    case "file_create_text": {
+                        const file = store.createTextAsset(appId, rawParams.content);
+                        broadcastSpacesChanged({ appId, kind: "data_changed", collection: "_assets" });
+                        return okResult(JSON.stringify(file), { action, appId });
+                    }
+                    case "file_write_text": {
+                        const file = store.writeTextAsset(appId, rawParams.path, rawParams.content, rawParams.expectedVersion);
+                        broadcastSpacesChanged({ appId, kind: "data_changed", collection: "_assets" });
+                        return okResult(JSON.stringify(file), { action, appId });
+                    }
+                    case "file_delete": {
+                        const result = store.deleteAsset(appId, rawParams.path);
+                        broadcastSpacesChanged({ appId, kind: "data_changed", collection: "_assets" });
+                        return okResult(JSON.stringify(result), { action, appId });
                     }
                     case "kv_get": {
                         const key = String(rawParams?.key ?? "");

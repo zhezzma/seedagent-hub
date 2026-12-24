@@ -2,6 +2,8 @@
  * 空间扩展 HTTP API（挂载在 /api/extensions/spaces）。
  */
 import { Hono, type Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { MAX_IMAGE_BYTES, MAX_TEXT_REQUEST_BYTES } from "./assets.js";
 import { fail, reply, type ExtensionLogger } from "@seedagent/sdk";
 import { broadcastSpacesChanged } from "./events.js";
 import {
@@ -178,11 +180,24 @@ export function createSpacesRoutes(
                 }
                 limit = Number(limitRaw.trim());
             }
+            const offsetRaw = c.req.query("offset");
+            if (offsetRaw !== undefined && !/^\d+$/.test(offsetRaw)) return fail(c, "offset 必须是非负整数", 400);
+            const fieldsRaw = c.req.query("fields");
+            let fields: string[] | undefined;
+            if (fieldsRaw !== undefined) {
+                try {
+                    const parsed: unknown = JSON.parse(fieldsRaw);
+                    if (!Array.isArray(parsed) || !parsed.every(field => typeof field === "string")) return fail(c, "fields 必须是字段名数组", 400);
+                    fields = parsed;
+                } catch { return fail(c, "fields 参数 JSON 格式无效", 400); }
+            }
             const records = store.queryRecords(appId, collection, {
                 where,
                 q: c.req.query("q"),
                 sort: c.req.query("sort"),
                 limit,
+                offset: offsetRaw === undefined ? undefined : Number(offsetRaw),
+                fields,
             });
             return reply(c, { records });
         } catch (err) {
@@ -219,7 +234,7 @@ export function createSpacesRoutes(
         try {
             const appId = c.req.param("appId");
             const collection = c.req.param("collection");
-            const record = store.updateRecord(appId, collection, c.req.param("id"), body);
+            const record = store.updateRecord(appId, collection, c.req.param("id"), body, c.req.query("expectedUpdatedAt"));
             broadcastSpacesChanged({ appId, kind: "data_changed", collection });
             return reply(c, { record });
         } catch (err) {
@@ -238,6 +253,79 @@ export function createSpacesRoutes(
             return handleError(c, err, log);
         }
     });
+
+    // App-scoped documents and raster images. Document images are owned by
+    // one document; deleting the document also removes its image directory.
+    const documentPath = (c: Context) => "assets/documents/" + c.req.param("documentId") + "/document.md";
+    const standaloneImagePath = (c: Context) => "assets/images/" + c.req.param("name");
+    const documentImagePath = (c: Context) => "assets/documents/" + c.req.param("documentId") + "/images/" + c.req.param("name");
+    const textLimit = bodyLimit({ maxSize: MAX_TEXT_REQUEST_BYTES, onError: c => fail(c, "文档请求过大", 413) });
+    const imageLimit = bodyLimit({ maxSize: MAX_IMAGE_BYTES, onError: c => fail(c, "图片超过 10 MiB", 413) });
+    const assetAppId = (c: Context): string => {
+        const id = c.req.param("appId");
+        if (id === undefined) throw new SpaceValidationError("缺少 appId");
+        return id;
+    };
+    const changed = (c: Context) => broadcastSpacesChanged({ appId: assetAppId(c), kind: "data_changed", collection: "_assets" });
+    async function uploadImage(c: Context, owner?: string) {
+        try {
+            const file = store.uploadImage(assetAppId(c), new Uint8Array(await c.req.arrayBuffer()), owner);
+            changed(c);
+            return reply(c, { file }, 201);
+        } catch (err) { return handleError(c, err, log); }
+    }
+    function readAsset(c: Context, path: string) {
+        try {
+            const { asset, bytes } = store.readAsset(assetAppId(c), path);
+            return c.body(new Uint8Array(bytes), 200, {
+                "Content-Type": asset.mime, "Content-Length": String(bytes.length),
+                "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+                "Content-Disposition": "attachment", "Content-Security-Policy": "default-src 'none'; sandbox",
+            });
+        } catch (err) { return handleError(c, err, log); }
+    }
+    function deleteAsset(c: Context, path: string) {
+        try {
+            const result = store.deleteAsset(assetAppId(c), path);
+            changed(c);
+            return reply(c, result);
+        } catch (err) { return handleError(c, err, log); }
+    }
+    app.get("/apps/:appId/assets", c => {
+        try { return reply(c, { files: store.listAssets(c.req.param("appId")) }); }
+        catch (err) { return handleError(c, err, log); }
+    });
+    app.post("/apps/:appId/assets/images", imageLimit, c => uploadImage(c));
+    app.get("/apps/:appId/assets/images/:name", c => readAsset(c, standaloneImagePath(c)));
+    app.delete("/apps/:appId/assets/images/:name", c => deleteAsset(c, standaloneImagePath(c)));
+
+    app.post("/apps/:appId/assets/documents", textLimit, async c => {
+        try {
+            const body = await parseJsonObject(c);
+            if (typeof body?.content !== "string") return fail(c, "content 必须是字符串", 400);
+            const file = store.createTextAsset(c.req.param("appId"), body.content);
+            changed(c);
+            return reply(c, { file }, 201);
+        } catch (err) { return handleError(c, err, log); }
+    });
+    app.get("/apps/:appId/assets/documents/:documentId/document.md/text", c => {
+        try { return reply(c, { file: store.readTextAsset(c.req.param("appId"), documentPath(c)) }); }
+        catch (err) { return handleError(c, err, log); }
+    });
+    app.put("/apps/:appId/assets/documents/:documentId/document.md/text", textLimit, async c => {
+        try {
+            const body = await parseJsonObject(c);
+            if (typeof body?.content !== "string" || typeof body?.expectedVersion !== "string") return fail(c, "content 与 expectedVersion 必须是字符串", 400);
+            const file = store.writeTextAsset(c.req.param("appId"), documentPath(c), body.content, body.expectedVersion);
+            changed(c);
+            return reply(c, { file });
+        } catch (err) { return handleError(c, err, log); }
+    });
+    app.get("/apps/:appId/assets/documents/:documentId/document.md", c => readAsset(c, documentPath(c)));
+    app.delete("/apps/:appId/assets/documents/:documentId/document.md", c => deleteAsset(c, documentPath(c)));
+    app.post("/apps/:appId/assets/documents/:documentId/images", imageLimit, c => uploadImage(c, documentPath(c)));
+    app.get("/apps/:appId/assets/documents/:documentId/images/:name", c => readAsset(c, documentImagePath(c)));
+    app.delete("/apps/:appId/assets/documents/:documentId/images/:name", c => deleteAsset(c, documentImagePath(c)));
 
     // ─── KV 状态 ─────────────────────────────────────────────────────────────
 

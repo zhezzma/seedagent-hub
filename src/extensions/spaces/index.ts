@@ -3,6 +3,7 @@
  */
 import { defineExtension, type Extension } from "@earendil-works/pi-durable";
 import { definePlugin, type ExtensionActivation, type ExtensionContext } from "@seedagent/sdk";
+import { MAX_IMAGE_BYTES, MAX_TEXT_REQUEST_BYTES } from "./assets.js";
 import { configureSpacesEvents, SPACES_CHANGED_EVENT } from "./events.js";
 import { createSpacesRoutes } from "./server-routes.js";
 import { configureSpacesStore, getDefaultSpacesStore } from "./store.js";
@@ -24,6 +25,8 @@ export const activate = definePlugin((ctx: ExtensionContext): ExtensionActivatio
             eventNames: [SPACES_CHANGED_EVENT],
         },
         server: {
+            // Match the bounded asset routes so the host permission gate does not reject valid documents.
+            maxJsonBytes: Math.max(MAX_IMAGE_BYTES, MAX_TEXT_REQUEST_BYTES),
             mountRoutes: (app, basePath) => {
                 app.route(basePath, createSpacesRoutes(getDefaultSpacesStore(), ctx.log));
             },

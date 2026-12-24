@@ -24,6 +24,36 @@ describe("SpacesStore 核心存储、patch 与数据引擎", () => {
         rmSync(dir, { recursive: true, force: true });
     });
 
+    it("分页和字段投影只返回列表元信息，保留原始记录", () => {
+        store.createApp({ id: "notes", name: "Notes", html: "<p>notes</p>" });
+        for (let i = 0; i < 5; i++) store.createRecord("notes", "notes", { title: "note " + i, order: i, content: "long body" });
+        const page = store.queryRecords("notes", "notes", { sort: "-order", offset: 1, limit: 2, fields: ["title"] });
+        expect(page.map(row => row.title)).toEqual(["note 3", "note 2"]);
+        expect(page.every(row => !!row.id && !!row.createdAt && !!row.updatedAt && !("content" in row))).toBe(true);
+        expect(store.getRecord("notes", "notes", page[0].id).content).toBe("long body");
+        const updated = store.updateRecord("notes", "notes", page[0].id, { title: "revised" }, page[0].updatedAt);
+        expect(updated.updatedAt).not.toBe(page[0].updatedAt);
+        expect(() => store.updateRecord("notes", "notes", page[0].id, { title: "stale" }, page[0].updatedAt)).toThrow(SpaceConflictError);
+        expect(store.queryRecords("notes", "notes", { q: "long body", fields: [] })).toHaveLength(5);
+        expect(store.queryRecords("notes", "notes", { offset: 5 })).toEqual([]);
+        for (const offset of [-1, 1.5, Number.MAX_VALUE]) expect(() => store.queryRecords("notes", "notes", { offset })).toThrow(SpaceValidationError);
+        expect(() => store.queryRecords("notes", "notes", { fields: ["__proto__"] })).toThrow(SpaceValidationError);
+    });
+
+    it("千篇笔记只返回一页元信息，正文仍按需读取", () => {
+        store.createApp({ id: "large-notes", name: "Notes", html: "<p>notes</p>" });
+        const content = "# Note\n" + "text ".repeat(800);
+        store.batchData("large-notes", Array.from({ length: 1000 }, (_, index) => ({
+            op: "create" as const, collection: "notes", id: "note-" + index,
+            data: { order: index, title: "Note " + index, content },
+        })));
+        const page = store.queryRecords("large-notes", "notes", { sort: "order", offset: 500, limit: 50, fields: ["title"] });
+        expect(page).toHaveLength(50);
+        expect(page[0].id).toBe("note-500");
+        expect(JSON.stringify(page).length).toBeLessThan(10000);
+        expect(store.getRecord("large-notes", "notes", page[0].id).content).toBe(content);
+    });
+
     it("创建重复 ID 抛出冲突错误，非法参数 fail-fast 抛校验错误", () => {
         const detail = store.createApp({
             id: "notes",

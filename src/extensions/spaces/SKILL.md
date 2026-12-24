@@ -55,10 +55,10 @@ SeedApp.env                                           // { theme: "light" | "dar
 SeedApp.onEnvChange((env) => {})                      // 返回退订函数
 SeedApp.onDataChange((ev) => {})                      // ev: { collection?, kind, ts }，返回退订函数
 
-await SeedApp.db.list(collection, { where?, q?, sort?, limit? })
+await SeedApp.db.list(collection, { where?, q?, sort?, limit?, offset?, fields? })
 await SeedApp.db.get(collection, id)
 await SeedApp.db.create(collection, data)             // 自动分配 id/createdAt/updatedAt
-await SeedApp.db.update(collection, id, patch)
+await SeedApp.db.update(collection, id, patch, { expectedUpdatedAt? }) // 可选版本检查，防止覆盖其他端的修改
 await SeedApp.db.remove(collection, id)
 await SeedApp.db.batch([
   { op: "create", collection, id?, data },
@@ -67,6 +67,16 @@ await SeedApp.db.batch([
   { op: "delete_where", collection, where },  // 单条原子条件级联删除（不受记录数上限限制）
 ])
 
+// 文件均为当前空间相对路径；图片保存原始二进制，Markdown 正文保存 UTF-8 .md
+await SeedApp.files.list()
+const image = await SeedApp.files.upload(file)          // PNG/JPEG/GIF/WebP, <=10 MiB; 独立图片，image.path
+const blob = await SeedApp.files.read(image.path)       // Blob；展示用 URL.createObjectURL，卸载后 revoke
+const doc = await SeedApp.files.createText("# 记录")     // doc.path 为 assets/documents/<id>/document.md；doc.version、doc.content
+const owned = await SeedApp.files.upload(file, doc.path) // 文档专属图片；返回空间相对的完整图片路径
+const current = await SeedApp.files.readText(doc.path)
+await SeedApp.files.writeText(doc.path, markdown, current.version) // 原子写、409 冲突时重新读取
+await SeedApp.files.remove(doc.path)                   // 删除文档及其专属图片目录；独立图片可单独删除
+
 await SeedApp.kv.get(key)
 await SeedApp.kv.set(key, value)
 await SeedApp.kv.remove(key)
@@ -74,8 +84,24 @@ await SeedApp.kv.remove(key)
 SeedApp.ui.toast(msg, type)                           // type: "info" | "success" | "warning" | "error"
 await SeedApp.ui.confirm(message, { title?, danger? })
 await SeedApp.ui.copy(text)
+await SeedApp.ui.renderMarkdown(content)              // 返回带样式的安全 Markdown HTML，直接写入预览容器 innerHTML
+const editor = await SeedApp.ui.mountMarkdownEditor(element, {
+  content: "# 笔记", readonly: false, documentPath: doc.path,
+  onChange: markdown => { /* debounce db.update; markdown is the source of truth */ }
+})
+editor.getMarkdown()
+editor.setMarkdown(markdown)                           // 宿主更新，不触发 onChange
+await editor.insertImage(file)                         // 粘贴/拖入也自动上传；绑定 documentPath 时正文使用 images/… 相对引用
+editor.setReadonly(true)
+await editor.destroy()                                // 切换/卸载前释放
+const dispose = await SeedApp.ui.mountMarkdownPreview(element, markdown, doc.path) // 只读预览；可省略第三个参数，仅解析独立空间图片
+dispose()                                             // 切换或卸载前释放图片 Blob URL
 SeedApp.ui.askAI(prompt)                              // 开启新会话，宿主自动附加当前 appId 并预填指令，等待用户发送
 ```
+
+大集合优先使用分页及字段投影，例如 `db.list("notes", { sort: "-updatedAt", limit: 50, offset: 0, fields: ["title"] })`，返回记录始终包含 id、createdAt、updatedAt。点击后才用 db.get 读取索引记录，再用 files.readText 按 path 读取正文；Markdown 预览直接使用宿主渲染接口，无须引入 CDN。支持普通 Markdown、代码高亮、表格、数学公式；不执行原始 HTML，不解析宿主本地文件，不包含聊天专用交互组件。
+
+可参考同目录 `examples/notebook.md`：笔记集合 `notes` 记录 `title` 与 `path`，正文保存在 assets/documents/<id>/document.md，文档专属图片保存在同目录 images/；正文使用 images/<hash>.<ext> 相对引用。普通独立图片仍保存在 assets/images/。只分页读取标题，选中记录后按 path 读取正文并挂载 Milkdown。AI 可使用 space_data 的 file_list、file_create_text、file_read_text、file_write_text、file_delete 操作文件；修改正文前读取 version，保存后更新笔记索引的标题/时间。删除单篇笔记时移除该文档目录及专属图片，其他文档和独立图片不受影响；删除整个空间时连同全部 assets 一起移除。请使用 `space_app.create` 安装为用户空间，不要把示例数据写入正式目录。
 
 ## 六、空间内的 AI 操作
 
