@@ -11,3 +11,7 @@
 ## 数据存储
 
 每个空间直接对应目录 `<DATA_DIR>/extension-data/spaces/<appId>/`（包含 `manifest.json`、`index.html` 与 `data/*.json`）。
+
+## 页面历史
+
+在空间顶部「源代码与数据 → 历史」可查看最近 12 份 HTML 版本、静态预览或源码，并确认恢复。只有实际修改 HTML 时才归档旧页面；恢复使用当前 `revision` 校验，生成新的版本并保留修改前页面。历史位于 `history/<revision>.html`，恢复不回退 `manifest` 其它字段、数据库集合或 KV。历史预览不运行脚本、不连接空间 RPC、不加载外链。若保存中断且 `manifest.revision` 尚未推进，下次访问会从同版本的快照恢复原页面，再继续操作；不会将未提交的 HTML 当作新版本。

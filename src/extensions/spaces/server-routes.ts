@@ -94,6 +94,35 @@ export function createSpacesRoutes(
         }
     });
 
+    app.get("/apps/:appId/history", (c) => {
+        try {
+            return reply(c, store.listHistory(c.req.param("appId")));
+        } catch (err) {
+            return handleError(c, err, log);
+        }
+    });
+
+    app.get("/apps/:appId/history/:revision", (c) => {
+        try {
+            return reply(c, store.getVersion(c.req.param("appId"), Number(c.req.param("revision"))));
+        } catch (err) {
+            return handleError(c, err, log);
+        }
+    });
+
+    app.post("/apps/:appId/history/:revision/restore", async (c) => {
+        const body = await parseJsonObject(c);
+        if (!body || typeof body.expectedRevision !== "number") return fail(c, "恢复历史版本必须提供 expectedRevision", 400);
+        try {
+            const appId = c.req.param("appId");
+            const detail = store.restoreVersion(appId, Number(c.req.param("revision")), body.expectedRevision);
+            broadcastSpacesChanged({ appId, kind: "ui_updated" });
+            return reply(c, detail);
+        } catch (err) {
+            return handleError(c, err, log);
+        }
+    });
+
     app.delete("/apps/:appId", (c) => {
         try {
             const appId = c.req.param("appId");

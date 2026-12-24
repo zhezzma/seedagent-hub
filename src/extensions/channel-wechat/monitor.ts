@@ -913,7 +913,8 @@ export function createChannelWechatMonitor(deps: ChannelWechatMonitorDeps) {
                         ? ctx.sessions.promptFromTemplate(sessionId, dispatch.invocation.name, dispatch.invocation.args, requestId)
                         : ctx.sessions.skill(sessionId, dispatch.invocation.name, dispatch.invocation.additionalInstructions, { requestId }))
                     : ctx.sessions.prompt(sessionId, text, { images, requestId });
-                await drive;
+                const receipt = await drive;
+                if (receipt.submission.status === "unanswered") throw new Error(receipt.submission.reason);
             }
         } catch (error) {
             // 驱动失败时流式订阅可能还在等 run_end，主动 abort 释放监听，避免悬挂

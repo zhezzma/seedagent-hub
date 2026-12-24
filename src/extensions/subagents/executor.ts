@@ -776,7 +776,7 @@ interface ChildRunCoreParams {
     whenBusy?: "steer" | "followUp";
     /** 可选出参盒：settle 为 done 时回写答案 entry id（字符串化），后台
      *  Reporter 用它做 reported[] 去重（ex23 对位）。 */
-    settledAnswer?: { answer?: string };
+    settledAnswer?: { answer?: string; answerText?: string };
     signal: AbortSignal | undefined;
     onUpdate: OnUpdateCallback | undefined;
     currentResult: SingleResult;
@@ -1045,7 +1045,23 @@ export async function driveChildToSettle(p: ChildRunCoreParams): Promise<void> {
         const records = await collectChildEntries(api, ctx, childId);
         // 恢复路径按继承边界切片：仅统计/返回续跑新增的消息与 usage（条目追加型，
         // 正序前 inheritedEntryCount 条即继承历史）；创建路径 inheritedEntryCount=0 全量。
-        const scopedRecords = inheritedEntryCount > 0 ? records.slice(inheritedEntryCount) : records;
+        let scopedRecords = inheritedEntryCount > 0 ? records.slice(inheritedEntryCount) : records;
+        if (p.detailsMode === "background") {
+            // Another accepted send may have settled or started since this receipt. Never
+            // attribute the child's whole transcript or a newer reply to this submission.
+            const first = settled.entry;
+            const last = settled.status === "done" ? settled.answer : first;
+            scopedRecords = first !== undefined && last !== undefined
+                ? records.filter(entry => entry.id >= first && entry.id <= last)
+                : [];
+            if (p.settledAnswer && settled.status === "done" && settled.answer !== undefined) {
+                const answerEntry = scopedRecords.find(entry => entry.id === settled.answer);
+                p.settledAnswer.answerText = (answerEntry?.model ?? [])
+                    .filter((message): message is AssistantMessage => message.role === "assistant")
+                    .flatMap(message => message.content.filter(block => block.type === "text").map(block => block.text))
+                    .join("\n");
+            }
+        }
         // 运行中 applyLiveProgress 已按条目数预填过 turns（绝对值）；本循环是增量累加，
         // 先归零再计，否则轮询命中过即双重计数（终态以本循环为权威）
         currentResult.usage.turns = 0;
@@ -1108,7 +1124,7 @@ export async function driveChildToSettle(p: ChildRunCoreParams): Promise<void> {
             return;
         }
 
-        if (currentResult.stopReason === "error") {
+        if (p.detailsMode !== "background" && currentResult.stopReason === "error") {
             currentResult.exitCode = 1;
             currentResult.status = "error";
         } else {

@@ -8,6 +8,7 @@ import {
     type TraceDrawerTab,
 } from "@seedagent/sdk/ui";
 import TraceHeaderConfig from "./TraceHeaderConfig.vue";
+import BackgroundChildComposer from "./BackgroundChildComposer.vue";
 
 export {
     effectiveAgentStatus,
@@ -30,6 +31,7 @@ export const extractSubagentTarget = extractTraceTarget;
 export const extractSubagentTask = extractTraceTask;
 
 const traceHeaderModule = defineVueExtensionView(TraceHeaderConfig);
+const traceFooterModule = defineVueExtensionView(BackgroundChildComposer);
 
 export function openSubagentTraceDrawer(
     ctx: ExtensionHostContext,
@@ -37,6 +39,7 @@ export function openSubagentTraceDrawer(
     rows: AgentRowLike[],
     activeSubId?: string,
     allowConfigEdit = true,
+    allowInteraction = false,
 ): void {
     const valid = rows.filter((r) => typeof r.subagentSessionId === "string" && r.subagentSessionId.trim());
     if (!valid.length) return;
@@ -48,7 +51,7 @@ export function openSubagentTraceDrawer(
         status: r.status,
         agentName: r.agent,
         turns: typeof r.usage?.turns === "number" ? r.usage.turns : undefined,
-        meta: { sessionKey, subId: r.subagentSessionId! },
+        meta: { sessionKey, subId: r.subagentSessionId!, ...(allowInteraction && r.bgName ? { background: true } : {}) },
     }));
 
     ctx.ui.openTraceDrawer({
@@ -122,5 +125,6 @@ export function openSubagentTraceDrawer(
             };
         },
         ...(allowConfigEdit ? { headerView: traceHeaderModule } : {}),
+        ...(allowInteraction && valid.some(row => row.bgName) ? { footerView: traceFooterModule } : {}),
     });
 }

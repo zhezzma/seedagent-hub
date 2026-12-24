@@ -1,10 +1,10 @@
 /**
  * 空间（Spaces）持久化仓库：
  * - 目录即真相：<dataDir>/<appId>/{manifest.json, index.html, data/_kv.json, data/<col>.json}
- * - 复用 shared/atomic-write.ts 原子写盘；无总索引文件、无历史快照、无旧数据兼容或静默兜底
+ * - 使用 shared/atomic-write.ts 原子写盘，保留最近 12 份修改前的 HTML；业务数据独立。
  */
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomicSync } from "../../shared/atomic-write.js";
 import {
@@ -18,6 +18,9 @@ import {
     type SpaceCollectionSchema,
     type SpaceDetail,
     type SpaceHtmlEdit,
+    type SpaceHistory,
+    type SpaceVersion,
+    type SpaceVersionSummary,
     type SpaceManifest,
     type SpaceRecord,
     type SpaceSummary,
@@ -48,6 +51,7 @@ export class SpaceConflictError extends Error {
 const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_HTML_BYTES = 1024 * 1024; // 1 MB
 const MAX_BATCH_OPS = 2000;
+const MAX_HISTORY_VERSIONS = 12;
 
 function nowIso(): string {
     return new Date().toISOString();
@@ -220,6 +224,9 @@ export interface SpacesStore {
     getApp(appId: string): SpaceDetail;
     createApp(input: CreateSpaceInput): SpaceDetail;
     updateApp(appId: string, input: UpdateSpaceInput): { detail: SpaceDetail; uiUpdated: boolean; metaUpdated: boolean };
+    listHistory(appId: string): SpaceHistory;
+    getVersion(appId: string, revision: number): SpaceVersion;
+    restoreVersion(appId: string, revision: number, expectedRevision: number): SpaceDetail;
     deleteApp(appId: string): { deleted: true; id: string };
     queryRecords(appId: string, collection: string, opts?: QueryRecordsOptions): SpaceRecord[];
     getRecord(appId: string, collection: string, id: string): SpaceRecord;
@@ -253,6 +260,81 @@ export function createSpacesStore(opts: {
         return join(appDir(appId), "index.html");
     }
 
+    function historyDir(appId: string): string {
+        return join(appDir(appId), "history");
+    }
+
+    function historyPath(appId: string, revision: number): string {
+        return join(historyDir(appId), `${revision}.html`);
+    }
+
+    /** A snapshot at the current manifest revision is the uncommitted HTML write marker.
+     * The manifest revision is the commit point; earlier revisions are normal history.
+     */
+    function recoverUncommittedHtml(id: string, revision: number): void {
+        const marker = historyPath(id, revision);
+        if (!existsSync(marker)) return;
+        try {
+            if (!lstatSync(marker).isFile()) throw new Error("Invalid history marker");
+            const original = readFileSync(marker);
+            assertHtml(original.toString("utf-8"));
+            const file = htmlPath(id);
+            // Crash before replacing index.html: it is already correct, so only remove the marker.
+            if (!existsSync(file) || !readFileSync(file).equals(original)) persistFile(file, original);
+            rmSync(marker, { force: true });
+        } catch (cause) {
+            // Do not advance revision or replace the marker if restoring the previous page fails.
+            throw new Error(`空间 "${id}" 未完成的页面保存恢复失败，已保留 history/${revision}.html`, { cause });
+        }
+    }
+
+    function archiveEntries(id: string, currentRevision: number): SpaceVersionSummary[] {
+        const dir = historyDir(id);
+        if (!existsSync(dir)) return [];
+        const versions: SpaceVersionSummary[] = [];
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+            if (!entry.isFile() || !/^[1-9]\d*\.html$/.test(entry.name)) continue;
+            const revision = Number(entry.name.slice(0, -5));
+            if (!Number.isSafeInteger(revision) || revision >= currentRevision) continue;
+            const stat = statSync(historyPath(id, revision));
+            versions.push({ revision, archivedAt: stat.mtime.toISOString(), bytes: stat.size });
+        }
+        return versions.sort((a, b) => b.revision - a.revision);
+    }
+
+    function listHistory(appId: string): SpaceHistory {
+        const id = assertAppExists(appId);
+        const currentRevision = readManifest(id).revision;
+        return { currentRevision, versions: archiveEntries(id, currentRevision).slice(0, MAX_HISTORY_VERSIONS) };
+    }
+
+    function getVersion(appId: string, revision: number): SpaceVersion {
+        if (!Number.isSafeInteger(revision) || revision < 1) throw new SpaceValidationError("无效的历史版本号");
+        const id = assertAppExists(appId);
+        const entry = listHistory(id).versions.find(version => version.revision === revision);
+        if (!entry) throw new SpaceNotFoundError(`空间 "${id}" 不存在历史版本 ${revision}`);
+        return { ...entry, html: assertHtml(readFileSync(historyPath(id, revision), "utf-8")) };
+    }
+
+    function restoreVersion(appId: string, revision: number, expectedRevision: number): SpaceDetail {
+        if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+            throw new SpaceValidationError("恢复历史版本必须提供有效的 expectedRevision");
+        }
+        // The synchronous update applies the same CAS as source edits. Only HTML is restored.
+        const version = getVersion(appId, revision);
+        return updateApp(appId, { expectedRevision, html: version.html }).detail;
+    }
+
+    function pruneHistory(id: string, currentRevision: number): void {
+        // The page commit is already complete. Failure to remove an older snapshot
+        // must not report a failed page save; only the retained window is accessible.
+        try {
+            for (const old of archiveEntries(id, currentRevision).slice(MAX_HISTORY_VERSIONS)) {
+                try { rmSync(historyPath(id, old.revision), { force: true }); } catch { /* retry next HTML edit */ }
+            }
+        } catch { /* retry next HTML edit */ }
+    }
+
     function dataDirPath(appId: string): string {
         return join(appDir(appId), "data");
     }
@@ -282,6 +364,7 @@ export function createSpacesStore(opts: {
         if (!Number.isSafeInteger(raw.revision) || raw.revision < 1 || typeof raw.updatedAt !== "string" || !Number.isFinite(Date.parse(raw.updatedAt))) {
             throw new SpaceValidationError(`空间 "${id}" 的 manifest.json 缺少有效 revision 或 updatedAt`);
         }
+        recoverUncommittedHtml(id, raw.revision);
         return raw as SpaceManifest;
     }
 
@@ -501,34 +584,41 @@ export function createSpacesStore(opts: {
         }
 
         let htmlBefore: Buffer | undefined;
-        if (input.html !== undefined) {
-            const nextHtml = assertHtml(input.html);
+        let nextHtml: string | undefined;
+        if (input.html !== undefined || input.edits !== undefined) {
             htmlBefore = readFileSync(htmlPath(id));
-            persistFile(htmlPath(id), nextHtml);
-            uiUpdated = true;
-        } else if (input.edits !== undefined) {
-            const currentHtml = readFileSync(htmlPath(id), "utf-8");
-            const nextHtml = applyHtmlEdits(currentHtml, input.edits);
-            htmlBefore = Buffer.from(currentHtml, "utf-8");
-            persistFile(htmlPath(id), nextHtml);
+            nextHtml = input.html !== undefined
+                ? assertHtml(input.html)
+                : applyHtmlEdits(htmlBefore.toString("utf-8"), input.edits!);
             uiUpdated = true;
         }
 
         if (metaUpdated || uiUpdated) {
+            const oldRevision = manifest.revision;
+            const htmlChanged = htmlBefore !== undefined && nextHtml !== undefined && !htmlBefore.equals(Buffer.from(nextHtml));
+            const archive = historyPath(id, oldRevision);
+            let archiveWritten = false;
             manifest.revision += 1;
             manifest.updatedAt = nextUpdatedAt(manifest.updatedAt);
             try {
+                if (htmlChanged) {
+                    // Archive before replacing the source. All operations are synchronous
+                    // under the same revision check; each file uses atomic replacement.
+                    persistFile(archive, htmlBefore!);
+                    archiveWritten = true;
+                    persistFile(htmlPath(id), nextHtml!);
+                }
                 writeManifest(manifest);
             } catch (err) {
-                if (uiUpdated && htmlBefore !== undefined) {
-                    try {
-                        writeFileAtomicSync(htmlPath(id), htmlBefore);
-                    } catch {
-                        // best-effort rollback
+                if (archiveWritten) {
+                    try { recoverUncommittedHtml(id, oldRevision); }
+                    catch (rollbackError) {
+                        throw new AggregateError([err, rollbackError], `空间 "${id}" 页面回滚失败；原 HTML 已保留在 history/${oldRevision}.html`);
                     }
                 }
                 throw err;
             }
+            if (htmlChanged) pruneHistory(id, manifest.revision);
         }
 
         return { detail: getApp(id), uiUpdated, metaUpdated };
@@ -805,6 +895,9 @@ export function createSpacesStore(opts: {
         getApp,
         createApp,
         updateApp,
+        listHistory,
+        getVersion,
+        restoreVersion,
         deleteApp,
         queryRecords,
         getRecord,

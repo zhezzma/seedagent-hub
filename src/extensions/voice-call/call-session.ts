@@ -947,7 +947,10 @@ class ActiveVoiceCall {
 
         if (!this.activeRun) this.setState("thinking");
         try {
-            await this.ctx.sessions.prompt(this.sessionId, text);
+            const receipt = await this.ctx.sessions.prompt(this.sessionId, text);
+            if (receipt.submission.status === "unanswered" && receipt.submission.reason !== "aborted") {
+                throw new Error(receipt.submission.reason);
+            }
         } catch (err) {
             if (this.closed) return;
             if (err instanceof this.ctx.sessions.SessionBusyError) {

@@ -59,10 +59,10 @@ describe("familiar native durable wake", () => {
         now = Date.now();
 
         await open();
-        prompt = vi.fn(async (sessionId: string, text: string) => {
+        prompt = vi.fn(async (sessionId: string, text: string, opts?: { requestId?: string }) => {
             const conversation = await harness.conversation(decodeSessionId(sessionId)!.conversationId as ConversationId, CTX);
-            const submitted = await conversation!.submit({ type: "input", content: text, whenBusy: "reject" }, CTX);
-            await submitted.wait(CTX);
+            const submitted = await conversation!.submit({ type: "input", content: text, whenBusy: "reject", requestId: opts?.requestId }, CTX);
+            return { sessionId, submission: await submitted.wait(CTX) };
         });
         info = vi.fn(async () => ({ busy: false }));
         origin = vi.fn(async () => ({ familiar: { mode: "companion", agentId: "agent" } }));
@@ -112,10 +112,21 @@ describe("familiar native durable wake", () => {
         now = plan.nextRunAt;
         await waitUntil(() => readFamiliarWakePlans(ctx)[0]?.lastRun?.status === "triggered");
         expect(prompt).toHaveBeenCalledTimes(1);
-        expect(prompt.mock.calls[0]).toEqual([sid, expect.stringContaining(FAMILIAR_WAKE_PREFIX)]);
+        expect(prompt.mock.calls[0]).toEqual([sid, expect.stringContaining(FAMILIAR_WAKE_PREFIX), expect.objectContaining({ requestId: expect.stringContaining("familiar:") })]);
         expect(changed).toHaveBeenCalled();
         expect(readFamiliarWakePlans(ctx)[0]!.status).toBe("completed");
         await waitUntil(async () => (await tasks()).every(t => t.state.status === "terminal"));
+    });
+    it("records an unanswered native input as a failed wake, never as triggered", async () => {
+        const plan = await add();
+        prompt.mockImplementationOnce(async () => ({ sessionId: sid, submission: {
+            type: "input", status: "unanswered", id: 1, conversationId: rootId, reason: "aborted",
+        } }));
+        await waitUntil(async () => (await tasks()).some(t => t.state.status === "sleeping"));
+        now = plan.nextRunAt;
+        await waitUntil(() => readFamiliarWakePlans(ctx)[0]?.lastRun?.status === "failed");
+        expect(readFamiliarWakePlans(ctx)[0]?.lastRun?.message).toBe("aborted");
+        expect(prompt).toHaveBeenCalledTimes(1);
     });
     it("allows a wake turn to cancel its own repeat without joining itself", async () => {
         const plan = await add(10);
@@ -126,6 +137,7 @@ describe("familiar native durable wake", () => {
             // Cancellation is of future scheduling; the admitted turn keeps its wake permission guard.
             expect(isFamiliarWakeRunning(sid, ctx)).toBe(true);
             finished = true;
+            return { sessionId: sid, submission: { type: "input", status: "done", id: 1, conversationId: rootId, entry: 2, answer: 3 } };
         });
         await waitUntil(async () => (await tasks()).some(t => t.state.status === "sleeping"));
         now = plan.nextRunAt;
@@ -140,7 +152,9 @@ describe("familiar native durable wake", () => {
     it("cancels a running delivery without awaiting its host reply, including session teardown", async () => {
         const plan = await add(10);
         let deliver!: () => void;
-        prompt.mockImplementationOnce(async () => new Promise<void>(resolve => { deliver = resolve; }));
+        prompt.mockImplementationOnce(async () => new Promise(resolve => { deliver = () => resolve({
+            sessionId: sid, submission: { type: "input", status: "done", id: 1, conversationId: rootId, entry: 2, answer: 3 },
+        }); }));
         await waitUntil(async () => (await tasks()).some(t => t.state.status === "sleeping"));
         now = plan.nextRunAt;
         await waitUntil(() => Boolean(deliver));

@@ -9,6 +9,7 @@ import {
 
 vi.mock("@/extensions/subagents/ui-src/BgAgentsBar.vue", () => ({ default: {} }));
 vi.mock("@/extensions/subagents/ui-src/TraceHeaderConfig.vue", () => ({ default: {} }));
+vi.mock("@/extensions/subagents/ui-src/BackgroundChildComposer.vue", () => ({ default: {} }));
 vi.mock("@seedagent/sdk/ui", async (importOriginal) => importOriginal());
 
 import bgAgentsBarView from "@/extensions/subagents/ui-src/bg-agents-bar.js";
@@ -249,4 +250,31 @@ describe("extension UI regression guards", () => {
 			}
 		}
 	});
+});
+
+describe("background child interaction trace", () => {
+    it("only exposes the optional trace footer for explicitly enabled background rows", () => {
+        const openTraceDrawer = vi.fn();
+        const ctx = { locale: "zh-CN", ui: { openTraceDrawer } } as any;
+        const rows = [
+            { subagentSessionId: "11", agent: "worker", bgName: "background-worker", status: "working" },
+            { subagentSessionId: "12", agent: "assistant", status: "completed" },
+        ];
+        openSubagentTraceDrawer(ctx, "parent-1", rows, undefined, true);
+        const readonly = openTraceDrawer.mock.calls[0][0];
+        expect(readonly.footerView).toBeUndefined();
+        expect(readonly.tabs.every((tab: any) => tab.meta.background === undefined)).toBe(true);
+
+        openSubagentTraceDrawer(ctx, "parent-1", rows, "11", true, true);
+        const writable = openTraceDrawer.mock.calls[1][0];
+        expect(writable.footerView).toBeDefined();
+        expect(writable.activeTabId).toBe("11");
+        expect(writable.tabs.map((tab: any) => tab.meta)).toEqual([
+            { sessionKey: "parent-1", subId: "11", background: true },
+            { sessionKey: "parent-1", subId: "12" },
+        ]);
+
+        openSubagentTraceDrawer(ctx, "parent-1", rows.slice(1), undefined, true, true);
+        expect(openTraceDrawer.mock.calls[2][0].footerView).toBeUndefined();
+    });
 });

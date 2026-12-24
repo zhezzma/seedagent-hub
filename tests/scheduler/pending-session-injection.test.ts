@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExtensionContext } from "@seedagent/sdk";
+import type { ExtensionContext, PromptReceipt } from "@seedagent/sdk";
 import { setSchedulerContext } from "@/extensions/scheduler/ctx.js";
 
 vi.mock("@/extensions/scheduler/delivery-dispatcher.js", () => ({
@@ -18,13 +18,24 @@ vi.mock("@/extensions/scheduler/task-logger.js", () => ({
 import { TaskScheduler } from "@/extensions/scheduler/scheduler.js";
 import { deliveryDispatcher } from "@/extensions/scheduler/delivery-dispatcher.js";
 import { taskLogger } from "@/extensions/scheduler/task-logger.js";
-import type { EntryId, EntryRecord } from "@earendil-works/pi-durable";
+import type { ConversationId, EntryId, EntryRecord, SubmissionId } from "@earendil-works/pi-durable";
 
 const mockAgentHas = vi.fn(() => true);
 const mockGetSessionInfo = vi.fn();
 const mockEnsure = vi.fn();
 const mockResetSession = vi.fn();
-const mockPrompt = vi.fn();
+const mockPrompt = vi.fn<(sessionId: string, prompt: string) => Promise<PromptReceipt>>();
+function answeredReceipt(sessionId: string, answerText = "本轮回复"): PromptReceipt {
+    return {
+        sessionId,
+        submission: {
+            type: "input", status: "done",
+            id: 1 as SubmissionId, conversationId: 1 as ConversationId,
+            entry: 2 as EntryId, answer: 3 as EntryId,
+        },
+        answerText,
+    };
+}
 const mockGetMessages = vi.fn();
 
 beforeEach(() => {
@@ -32,7 +43,7 @@ beforeEach(() => {
     mockGetSessionInfo.mockReset();
     mockEnsure.mockReset();
     mockResetSession.mockReset();
-    mockPrompt.mockReset().mockResolvedValue(undefined);
+    mockPrompt.mockReset().mockImplementation(async sessionId => answeredReceipt(sessionId));
     mockGetMessages.mockReset().mockResolvedValue([]);
     setSchedulerContext({
         id: "scheduler",
@@ -193,7 +204,7 @@ describe("TaskScheduler runJob existingSession 挂起拒绝", () => {
         expect(session.postCustomMessage).not.toHaveBeenCalled();
     });
 
-    it("延续会话（newBranchEachRun=false）多轮历史只截本轮 assistant 回复当摘要", async () => {
+    it("连续会话只使用本次原生提交绑定的确切答案，不扫描历史", async () => {
         mockAgentHas.mockReturnValue(true);
         mockGetSessionInfo.mockResolvedValue({ id: "session-1", agentId: "coder" });
         const session = createIdleSessionMock([]);
@@ -207,6 +218,7 @@ describe("TaskScheduler runJob existingSession 挂起拒绝", () => {
             { role: "assistant", content: [{ type: "text", text: "第2轮最终结论" }] },
         ]);
 
+        mockPrompt.mockImplementationOnce(async sessionId => answeredReceipt(sessionId, "本次提交绑定的确切答案"));
         const dispatchMock = vi.mocked(deliveryDispatcher.dispatch);
         const logMock = vi.mocked(taskLogger.log);
         dispatchMock.mockClear();
@@ -218,14 +230,34 @@ describe("TaskScheduler runJob existingSession 挂起拒绝", () => {
         expect(dispatchMock).toHaveBeenCalledWith(
             RUN_JOB_PARAMS.deliveryTargets,
             expect.objectContaining({
-                resultSnippet: "第2轮步骤一 第2轮最终结论",
+                resultSnippet: "本次提交绑定的确切答案",
             }),
         );
+        expect(mockGetMessages).not.toHaveBeenCalled();
         expect(logMock).toHaveBeenCalledWith(
             RUN_JOB_PARAMS.sourceId,
             expect.objectContaining({
-                result: "第2轮步骤一 第2轮最终结论",
+                result: "本次提交绑定的确切答案",
             }),
         );
     });
+    it("native unanswered receipt rejects and logs failure without delivering previous text", async () => {
+        mockGetSessionInfo.mockResolvedValue({ id: "session-1", agentId: "coder" });
+        mockEnsure.mockResolvedValue(createIdleSessionMock([]));
+        mockGetMessages.mockResolvedValue([{role: "assistant", content: [{type:"text",text:"旧答案"}]}]);
+        mockPrompt.mockImplementationOnce(async sessionId => ({
+            sessionId, submission: {
+                type: "input", status: "unanswered", reason: "aborted",
+                id: 2 as SubmissionId, conversationId: 1 as ConversationId,
+            },
+        }));
+        const scheduler = new TaskScheduler();
+        await expect((scheduler as any).runJob({...RUN_JOB_PARAMS})).rejects.toThrow("aborted");
+        expect((scheduler as any).occupiedSessionIds.has("session-1")).toBe(false);
+        expect(deliveryDispatcher.dispatch).toHaveBeenLastCalledWith(RUN_JOB_PARAMS.deliveryTargets,
+            expect.objectContaining({executionStatus: "FAIL", resultSnippet: "(empty)", error: "aborted"}));
+        expect(taskLogger.log).toHaveBeenLastCalledWith(RUN_JOB_PARAMS.sourceId, expect.objectContaining({error: "aborted"}));
+        expect(mockGetMessages).not.toHaveBeenCalled();
+    });
+
 });

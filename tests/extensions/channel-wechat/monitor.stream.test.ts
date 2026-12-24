@@ -81,9 +81,18 @@ setWechatContext({
         new: async (agentId: string) => (await newSessionMock(agentId)).id,
         ensure: (...args: unknown[]) => sessionOps.ensure(...args),
         get: (...args: unknown[]) => sessionOps.getSession(...args),
-        prompt: (...args: unknown[]) => sessionOps.prompt(...args),
-        promptFromTemplate: (...args: unknown[]) => sessionOps.promptFromTemplate(...args),
-        skill: (...args: unknown[]) => sessionOps.skill(...args),
+        prompt: async (...args: unknown[]) => {
+            await sessionOps.prompt(...args);
+            return { sessionId: String(args[0]), submission: { type: 'input', status: 'done', id: 1, conversationId: 1, entry: 2, answer: 3 } };
+        },
+        promptFromTemplate: async (...args: unknown[]) => {
+            await sessionOps.promptFromTemplate(...args);
+            return { sessionId: String(args[0]), submission: { type: 'input', status: 'done', id: 1, conversationId: 1, entry: 2, answer: 3 } };
+        },
+        skill: async (...args: unknown[]) => {
+            await sessionOps.skill(...args);
+            return { sessionId: String(args[0]), submission: { type: 'input', status: 'done', id: 1, conversationId: 1, entry: 2, answer: 3 } };
+        },
         followUp: (...args: unknown[]) => sessionOps.followUp(...args),
         messages: (...args: unknown[]) => sessionOps.getMessages(...args),
         appendCommandReceipt: (...args: unknown[]) => sessionOps.appendCommandReceipt(...args),

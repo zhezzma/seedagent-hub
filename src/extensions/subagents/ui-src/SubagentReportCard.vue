@@ -50,7 +50,7 @@ function openTrace() {
         agent: props.data?.subagentId || name.value,
         bgName: name.value,
         status: status.value,
-    }], convId, true);
+    }], convId, true, true);
 }
 </script>
 

@@ -11,7 +11,7 @@ import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { link, mkdir, rename, rm, unlink } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { dirname, join, sep } from "node:path";
-import { decodeSessionId } from "@seedagent/sdk";
+import { decodeSessionId, type PromptReceipt } from "@seedagent/sdk";
 import { writeFileAtomicSync } from "../../shared/atomic-write.js";
 import { createSlotLimiter } from "./slot-limiter.js";
 import { getMcpServerContext } from "./ctx.js";
@@ -567,29 +567,6 @@ export function createListAgentsTool(): McpToolDefinition {
     };
 }
 
-function extractLastAssistantMessage(messages: readonly unknown[]): { text: string; timestamp?: number } | null {
-    for (let i = messages.length - 1; i >= 0; i--) {
-        const msg = messages[i] as { role?: unknown; content?: unknown; timestamp?: unknown } | undefined;
-        if (!msg || msg.role !== "assistant") continue;
-        let text = "";
-        if (typeof msg.content === "string") {
-            text = msg.content;
-        } else if (Array.isArray(msg.content)) {
-            text = msg.content
-                .filter((b): b is { type: string; text: string } =>
-                    Boolean(b && typeof b === "object" && (b as { type?: unknown }).type === "text" && typeof (b as { text?: unknown }).text === "string"),
-                )
-                .map((b) => b.text)
-                .join("\n");
-        }
-        return {
-            text,
-            ...(typeof msg.timestamp === "number" ? { timestamp: msg.timestamp } : {}),
-        };
-    }
-    return null;
-}
-
 export function createAskAgentTool(): McpToolDefinition {
     return {
         name: "ask_agent",
@@ -753,11 +730,6 @@ export function createAskAgentTool(): McpToolDefinition {
                 }
 
                 const extCtx = getMcpServerContext();
-                const beforeMessages = await extCtx.sessions.messages(sessionId);
-                const beforeCount = beforeMessages.length;
-                const beforeLastAssistant = extractLastAssistantMessage(beforeMessages);
-                const startedAt = Date.now();
-
                 if (ctx.signal?.aborted) {
                     return { content: [{ type: "text", text: "ask_agent aborted before execution" }], isError: true };
                 }
@@ -765,7 +737,8 @@ export function createAskAgentTool(): McpToolDefinition {
                 let timer: ReturnType<typeof setTimeout> | undefined;
                 let onAbort: (() => void) | undefined;
                 let abortPromise: Promise<unknown> | undefined;
-                let promptPromise: Promise<unknown> | undefined;
+                let promptPromise: Promise<PromptReceipt> | undefined;
+                let receipt: PromptReceipt;
                 try {
                     promptPromise = extCtx.sessions.prompt(sessionId, prompt);
                     void promptPromise.catch(() => {});
@@ -787,7 +760,7 @@ export function createAskAgentTool(): McpToolDefinition {
                         };
                         ctx.signal?.addEventListener("abort", onAbort, { once: true });
                     });
-                    await Promise.race([promptPromise, guardPromise]);
+                    receipt = await Promise.race([promptPromise, guardPromise]);
                 } catch (error) {
                     // 超时/中止触发了 abort 时，先短暂等待收尾完成；若仍未收敛则延迟释放会话锁，避免立即重试撞上 SessionBusyError
                     if (abortPromise && lockedSessionId) {
@@ -838,24 +811,13 @@ export function createAskAgentTool(): McpToolDefinition {
                     if (onAbort) ctx.signal?.removeEventListener("abort", onAbort);
                 }
 
-                const afterMessages = await extCtx.sessions.messages(sessionId);
-                let replyText = "";
-                if (afterMessages.length > beforeCount) {
-                    replyText = extractLastAssistantMessage(afterMessages.slice(beforeCount))?.text ?? "";
+                if (receipt.submission.status === "unanswered") {
+                    return {
+                        content: [{ type: "text", text: `Session: ${sessionId}\n\nAgent input was not answered: ${receipt.submission.reason}` }],
+                        isError: true,
+                    };
                 }
-                if (!replyText) {
-                    // 兜底兼容自动压缩（压缩后消息数可能 <、=== 或 > beforeCount）：按最新 assistant 消息比对时间戳/内容
-                    const candidate = extractLastAssistantMessage(afterMessages);
-                    if (candidate && candidate.text) {
-                        const isNewer =
-                            (candidate.timestamp !== undefined && candidate.timestamp >= startedAt) ||
-                            beforeLastAssistant === null ||
-                            candidate.text !== beforeLastAssistant.text ||
-                            candidate.timestamp !== beforeLastAssistant.timestamp;
-                        if (isNewer) replyText = candidate.text;
-                    }
-                }
-
+                const replyText = receipt.answerText ?? "";
                 if (!replyText) {
                     return {
                         content: [

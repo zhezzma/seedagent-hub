@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExtensionContext } from "@seedagent/sdk";
+import type { ExtensionContext, PromptReceipt } from "@seedagent/sdk";
+import type { ConversationId, EntryId, SubmissionId } from "@earendil-works/pi-durable";
 import { setSchedulerContext } from "@/extensions/scheduler/ctx.js";
 
 vi.mock("@/extensions/scheduler/delivery-dispatcher.js", () => ({
@@ -20,7 +21,18 @@ import { TaskScheduler } from "@/extensions/scheduler/scheduler.js";
 const mockAgentHas = vi.fn(() => true);
 const mockNewSession = vi.fn();
 const mockEnsure = vi.fn();
-const mockPrompt = vi.fn();
+const mockPrompt = vi.fn<(sessionId: string, prompt: string) => Promise<PromptReceipt>>();
+function answeredReceipt(sessionId: string, answerText = "本轮回复"): PromptReceipt {
+    return {
+        sessionId,
+        submission: {
+            type: "input", status: "done",
+            id: 1 as SubmissionId, conversationId: 1 as ConversationId,
+            entry: 2 as EntryId, answer: 3 as EntryId,
+        },
+        answerText,
+    };
+}
 const mockGetMessages = vi.fn();
 const mockGetSessionInfo = vi.fn();
 const mockUpdateMeta = vi.fn();
@@ -30,7 +42,7 @@ beforeEach(() => {
     mockAgentHas.mockReset().mockReturnValue(true);
     mockNewSession.mockReset();
     mockEnsure.mockReset();
-    mockPrompt.mockReset().mockResolvedValue(undefined);
+    mockPrompt.mockReset().mockImplementation(async sessionId => answeredReceipt(sessionId));
     mockGetMessages.mockReset().mockResolvedValue([{ role: "assistant", content: [{ type: "text", text: "完成" }] }]);
     mockGetSessionInfo.mockReset().mockResolvedValue(undefined);
     mockUpdateMeta.mockReset().mockResolvedValue(undefined);

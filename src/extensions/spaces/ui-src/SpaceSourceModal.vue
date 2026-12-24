@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
 import type { SpaceDetail } from "./spaces-shared";
+import SpaceHistoryPanel from "./SpaceHistoryPanel.vue";
 
 const props = defineProps<{
     appId: string;
@@ -10,11 +11,15 @@ const props = defineProps<{
 const ctx = useHostContext();
 const t = (zh: string, en: string) => pickLocaleText(ctx.locale, { zh, en });
 
-const tab = ref<"html" | "manifest" | "data">("html");
+const tab = ref<"html" | "manifest" | "data" | "history">("html");
 const loading = ref(true);
 const saving = ref(false);
 const htmlText = ref("");
 const manifestText = ref("");
+const historyRestoring = ref(false);
+const originalHtml = ref("");
+const originalManifest = ref("");
+const dirty = computed(() => htmlText.value !== originalHtml.value || manifestText.value !== originalManifest.value);
 const loadedRevision = ref<number | null>(null);
 const dataSnapshot = ref<Record<string, unknown>>({});
 const dataLoading = ref(false);
@@ -27,6 +32,8 @@ async function load() {
         loadedRevision.value = detail.manifest.revision ?? null;
         htmlText.value = detail.html;
         manifestText.value = JSON.stringify(detail.manifest, null, 2);
+        originalHtml.value = htmlText.value;
+        originalManifest.value = manifestText.value;
     } catch (err: any) {
         ctx.ui.toast.error(err?.message || String(err));
     } finally {
@@ -64,7 +71,7 @@ async function loadData() {
 watch(tab, (current) => { if (current === "data") void loadData(); });
 
 async function save() {
-    if (saving.value || loading.value || loadedRevision.value === null || tab.value === "data") return;
+    if (saving.value || historyRestoring.value || loading.value || loadedRevision.value === null || (tab.value !== "html" && tab.value !== "manifest")) return;
     saving.value = true;
     try {
         if (tab.value === "html") {
@@ -104,40 +111,53 @@ async function save() {
     }
 }
 
+function onRestored() {
+    ctx.ui.toast.success(t("页面版本已恢复", "Page version restored"));
+    ctx.ui.closeSelf?.();
+}
+
 onMounted(load);
 </script>
 
 <template>
-    <div class="flex flex-col gap-3 h-[68vh]">
-        <div class="flex items-center justify-between gap-2 shrink-0">
+    <div class="flex flex-col gap-3 h-[68vh] min-h-0">
+        <div class="flex flex-wrap items-center justify-between gap-2 shrink-0">
             <div class="join">
                 <button
                     type="button"
                     class="btn btn-xs join-item"
                     :class="tab === 'html' ? 'btn-primary' : 'btn-ghost'"
+                    :disabled="saving || historyRestoring"
                     @click="tab = 'html'"
+                    title="index.html"
                 >
-                    index.html
+                    <span class="hidden sm:inline">index.html</span><span class="sm:hidden">HTML</span>
                 </button>
                 <button
                     type="button"
                     class="btn btn-xs join-item"
                     :class="tab === 'manifest' ? 'btn-primary' : 'btn-ghost'"
+                    :disabled="saving || historyRestoring"
                     @click="tab = 'manifest'"
+                    title="manifest.json"
                 >
-                    manifest.json
+                    <span class="hidden sm:inline">manifest.json</span><span class="sm:hidden">Manifest</span>
                 </button>
                 <button
                     type="button"
                     class="btn btn-xs join-item"
                     :class="tab === 'data' ? 'btn-primary' : 'btn-ghost'"
+                    :disabled="saving || historyRestoring"
                     @click="tab = 'data'"
                 >
                     {{ t("数据", "Data") }}
                 </button>
+                <button type="button" class="btn btn-xs join-item" :class="tab === 'history' ? 'btn-primary' : 'btn-ghost'" :disabled="saving || historyRestoring" @click="tab = 'history'">
+                    {{ t("历史", "History") }}
+                </button>
             </div>
             <button
-                v-if="tab !== 'data'"
+                v-if="tab === 'html' || tab === 'manifest'"
                 type="button"
                 class="btn btn-primary btn-xs"
                 :disabled="saving || loading || loadedRevision === null"
@@ -165,6 +185,8 @@ onMounted(load);
             spellcheck="false"
             class="textarea textarea-bordered flex-1 w-full font-mono text-xs leading-relaxed resize-none"
         />
+
+        <SpaceHistoryPanel v-else-if="tab === 'history'" :app-id="appId" :dirty="dirty" @busy="historyRestoring = $event" @restored="onRestored" />
 
         <pre
             v-else

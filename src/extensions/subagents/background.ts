@@ -33,7 +33,11 @@ import {
     configure,
     defineTask,
     LiveDoc,
+    SubmissionSettled,
+    type SettledSubmissionRecord,
     type ConversationId,
+    type Cursor,
+    type Harness,
     type Session,
     type SubmissionRecord,
     type TaskRuntime,
@@ -63,7 +67,7 @@ import {
     type Skill,
     type SubagentTracePushPayload,
 } from "./executor.js";
-import { createUsageStats, getFinalOutput } from "./utils.js";
+import { createUsageStats } from "./utils.js";
 import type { SingleResult } from "./types.js";
 
 // ─── 事件契约（两仓：改名须与 seedcode 同步）──────────────────────────────
@@ -232,6 +236,8 @@ export interface ReporterInput {
     subagentId: string;
     /** 投递的消息文本（spawn = `Task: ...`；send = 原文）。 */
     message: string;
+    /** Optional stable, child-scoped user interaction request id. */
+    requestId?: string;
     /** send 语义：true = followUp（排在当前答案后），false = steer（加入当前工作）。
      *  spawn 时子会话空闲，两种等价，统一按 false 传。 */
     followUp: boolean;
@@ -246,17 +252,32 @@ export interface ReporterInput {
  *  bg-report:<taskId>，被撤回每重投一次升位 :re<N>）；attempt 升位计数（crash 后
  *  据此重外推同一下一 id，admit 幂等防双投）；lastAttemptAt 投递窗口锚（queued
  *  等待每周期重锚——窗口只兑底连续无法推进，见常量注释）。 */
+type ReportCheckpoint = {
+    report: string;
+    reportBody: string;
+    status: "completed" | "error";
+    requestId: string;
+    attempt: number;
+    lastAttemptAt: number;
+};
 type ReporterState =
     | { phase: "deliver" }
-    | {
-          phase: "report";
-          report: string;
-          reportBody: string;
-          status: "completed" | "error";
-          requestId: string;
-          attempt: number;
-          lastAttemptAt: number;
-      };
+    | { phase: "drive" }
+    | ({ phase: "report" } & ReportCheckpoint)
+    | ({ phase: "report-settled" } & ReportCheckpoint);
+
+function childRequestId(input: ReporterInput, taskId: unknown): string {
+    return input.requestId ?? `bg:${String(taskId)}`;
+}
+function reportSignalKey(attempt: number): string {
+    return `report-settled:${attempt}`;
+}
+function reportDelivered() {
+    return { status: "terminal", outcome: { status: "completed", result: null } } as const;
+}
+function reportFailed(message: string) {
+    return { status: "terminal", outcome: { status: "failed", error: { message } } } as const;
+}
 
 /** 后台子代理消息回传格式（两仓契约：客户端按此前缀识别报告气泡，改名须两仓同步）：
  *  `[bg-subagent-report] name=<name> status=<completed|error>\n（本轮输入：<摘要>）\n<答案全文>`。
@@ -301,6 +322,34 @@ function taskRuntimeAsChildRunApi<I, S extends { phase: string }, R>(
 }
 
 /** 一条后台消息的投递与回传任务。 */
+async function finishReportSettlement(
+    runtime: TaskRuntime<ReporterInput, ReporterState, null, object>,
+    checkpoint: ReportCheckpoint,
+    receipt: SettledSubmissionRecord,
+    ctx: Context,
+): Promise<void> {
+    // A report is delivered once its transcript entry is placed; the parent model may
+    // still fail or abort afterwards. Only a definite withdrawal before placement can retry.
+    if (receipt.entry !== undefined) {
+        await runtime.commit(() => reportDelivered(), ctx);
+        return;
+    }
+    const nextAttempt = checkpoint.attempt + 1;
+    // Waiting in the parent's durable queue is not a failed delivery window. The
+    // withdrawal is a definite new observation of a never-placed input.
+    const windowAnchor = runtime.now();
+    if (receipt.status === "unanswered" && receipt.reason === "aborted"
+        && nextAttempt < REPORT_DELIVER_MAX_ATTEMPTS) {
+        await runtime.commit(() => ({
+            status: "running",
+            checkpoint: { ...checkpoint, phase: "report", attempt: nextAttempt,
+                requestId: `bg-report:${String(runtime.taskId)}:re${nextAttempt}`, lastAttemptAt: windowAnchor },
+        }), ctx);
+        return;
+    }
+    await runtime.commit(() => reportFailed(receipt.status === "unanswered" ? receipt.reason : "Report not placed"), ctx);
+}
+
 export const BackgroundReporter = defineTask<ReporterInput, ReporterState, null>({
     name: "seed.subagent.bg-reporter",
     version: 1,
@@ -310,6 +359,24 @@ export const BackgroundReporter = defineTask<ReporterInput, ReporterState, null>
         // crash 后 resume 重进本相：requestId（bg:<taskId>）幂等找回同一 submission，
         // driveChildToSettle 的轮询/收集自然续上。
         deliver: async (reporter, runtime, ctx) => {
+            const input = reporter.input;
+            const child = await runtime.conversation(Number(input.conversationId) as ConversationId, ctx);
+            if (!child) {
+                await runtime.commit(() => reportFailed("Subagent conversation is unavailable"), ctx);
+                return;
+            }
+            await runtime.commit(async tx => {
+                await child.admit(tx, {
+                    type: "input", content: input.message,
+                    requestId: childRequestId(input, runtime.taskId),
+                    whenBusy: input.followUp ? "followUp" : "steer",
+                });
+                return { status: "running", checkpoint: { phase: "drive" } };
+            }, ctx);
+        },
+        // Reobtaining the same native submission handle is idempotent and lets the existing
+        // progress/stall monitor wait on its actual settlement instead of guessing from a child tip.
+        drive: async (reporter, runtime, ctx) => {
             const input = reporter.input;
             const api = taskRuntimeAsChildRunApi(runtime);
             const childId = Number(input.conversationId) as ConversationId;
@@ -325,7 +392,7 @@ export const BackgroundReporter = defineTask<ReporterInput, ReporterState, null>
                 startedAt: Date.now(),
                 lastActivityAt: Date.now(),
             };
-            const settledAnswer: { answer?: string } = {};
+            const settledAnswer: { answer?: string; answerText?: string } = {};
 
             await driveChildToSettle({
                 api,
@@ -342,7 +409,7 @@ export const BackgroundReporter = defineTask<ReporterInput, ReporterState, null>
                 stallTimeoutMs: getStallTimeoutMs(),
                 startedAt: Date.now(),
                 submissionContent: input.message,
-                requestId: `bg:${String(runtime.taskId)}`,
+                requestId: childRequestId(input, runtime.taskId),
                 whenBusy: input.followUp ? "followUp" : "steer",
                 settledAnswer,
                 currentResult: result,
@@ -356,11 +423,11 @@ export const BackgroundReporter = defineTask<ReporterInput, ReporterState, null>
             let reportBody: string | undefined;
             let reportStatus: "completed" | "error" | undefined;
             if (result.status === "completed") {
-                reportBody = getFinalOutput(result.messages) || "(无输出)";
+                reportBody = settledAnswer.answerText || "(无输出)";
                 report = buildReportText(input.name, "completed", reportBody, input.message);
                 reportStatus = "completed";
             } else if (result.status === "error") {
-                reportBody = result.errorMessage || getFinalOutput(result.messages) || "(无输出)";
+                reportBody = result.errorMessage || "(无输出)";
                 report = buildReportText(
                     input.name,
                     "error",
@@ -386,8 +453,10 @@ export const BackgroundReporter = defineTask<ReporterInput, ReporterState, null>
                 const alreadyReported = report !== undefined
                     && settledAnswer.answer !== undefined
                     && agent?.reported.includes(settledAnswer.answer) === true;
-                if (report === undefined || reportBody === undefined || reportStatus === undefined || alreadyReported || !agent) {
-                    return { status: "terminal", outcome: { status: "completed", result: null } };
+                if (alreadyReported) return reportDelivered();
+                if (result.status === "aborted") return { status: "terminal", outcome: { status: "aborted" } };
+                if (report === undefined || reportBody === undefined || reportStatus === undefined || !agent) {
+                    return reportFailed("Background report unavailable");
                 }
                 if (settledAnswer.answer !== undefined) agent.reported.push(settledAnswer.answer);
                 // 无界增长防线：去重窗口只需覆盖在飞 Reporter（同答案多路汇流发生在
@@ -425,96 +494,33 @@ export const BackgroundReporter = defineTask<ReporterInput, ReporterState, null>
         // 子会话已 settle、注册表有记录）。
         report: async (reporter, runtime, ctx) => {
             const checkpoint = reporter.state.checkpoint;
-            const { report, requestId, attempt, lastAttemptAt } = checkpoint;
-            // 未尝试哨兵（lastAttemptAt <= 0）按当前时刻起锚，确保 deliver→report 间停机超窗后仍至少尝试首次投递一次
-            const windowAnchor = lastAttemptAt > 0 ? lastAttemptAt : runtime.now();
-
-            // 查当前 requestId 的投递状态（读取型事务，闭包捕获——TaskRuntime.commit
-            // 返回 void，与工具面 api.commit 不同）
-            let record: SubmissionRecord | undefined;
-            await runtime.commit(async (tx) => {
-                record = await tx.submissionByRequest(runtime.conversationId, requestId);
-                return undefined; // 读取型事务：状态不变
+            const { report, requestId, attempt } = checkpoint;
+            const windowAnchor = checkpoint.lastAttemptAt > 0 ? checkpoint.lastAttemptAt : runtime.now();
+            let existing: SubmissionRecord | undefined;
+            await runtime.commit(async tx => {
+                existing = await tx.submissionByRequest(runtime.conversationId, requestId);
+                return undefined;
             }, ctx);
-
-            // 已送达：entry 已进 transcript（placed/done/unanswered 带 entry——
-            // run 被中止的 placed input 也结算 unanswered 带 entry，条目仍在）
-            if (record !== undefined && record.entry !== undefined) {
-                await runtime.commit(
-                    () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
-                    ctx,
-                );
+            if (existing?.entry !== undefined) {
+                await runtime.commit(() => reportDelivered(), ctx);
                 return;
             }
-
-            // 主会话忙：报告仍在队列（下一边界自会放置并驱动消化），短睡再查。
-            // 排队是健康等待——重锚投递窗口（窗口只兑底连续无法推进，见常量注释）
-            if (record !== undefined && record.status === "queued") {
-                await runtime.commit(
-                    () => ({
-                        status: "sleeping",
-                        until: runtime.now() + REPORT_DELIVER_INTERVAL_MS,
-                        checkpoint: { ...checkpoint, requestId, attempt, lastAttemptAt: runtime.now() },
-                    }),
-                    ctx,
-                );
+            if (existing?.status === "unanswered") {
+                await finishReportSettlement(runtime, checkpoint, existing, ctx);
                 return;
             }
-
-            // 触顶放弃：queued 重锚使窗口对「反复撤回+保忙」模式不再有界——
-            // attempt 上限兜底（触顶走超窗同款 warn 放弃）
-            if (attempt >= REPORT_DELIVER_MAX_ATTEMPTS) {
-                getSubagentContext().log.warn(
-                    `[subagents] 后台报告投递重试触顶放弃（name: ${reporter.input.name}；requestId: ${requestId}；attempt: ${attempt}）`,
-                );
-                await runtime.commit(
-                    () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
-                    ctx,
-                );
+            if (attempt >= REPORT_DELIVER_MAX_ATTEMPTS || runtime.now() - windowAnchor >= REPORT_DELIVER_WINDOW_MS) {
+                await runtime.commit(() => reportFailed("Background report delivery exhausted"), ctx);
                 return;
             }
-
-            // 超窗放弃：连续无法推进（会话句柄不可达等真不可恢复）超窗口才
-            // 放弃——queued 已在上面重锚短路，被撤回重投后落队同样重锚（含
-            // crash 停机：唤醒时若仍 queued，停机时间不烧窗口）；窗口按墙钟
-            // 计、含停机时间只对非 queued 路径成立（无记录/被撤回/句柄不可达
-            // + >2 分钟停机 → 唤醒即超窗，报告可从子会话 transcript 追溯）；
-            // 丢的只是交付通知
-            if (runtime.now() - windowAnchor >= REPORT_DELIVER_WINDOW_MS) {
-                getSubagentContext().log.warn(
-                    `[subagents] 后台报告投递超窗放弃（name: ${reporter.input.name}；requestId: ${requestId}；attempt: ${attempt}）`,
-                );
-                await runtime.commit(
-                    () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
-                    ctx,
-                );
-                return;
-            }
-
-            // 无记录（首投/crash 前未落）→ 按当前 requestId 投（幂等安全）；
-            // unanswered 且无 entry（被撤回）→ 升位重投：旧 id 已永久作废，
-            // 下一 id 由 attempt 确定（crash 后重进本相重外推同一 id，admit
-            // 幂等防双投）
-            const isResubmit = record !== undefined;
-            const nextRequest = isResubmit
-                ? `bg-report:${String(runtime.taskId)}:re${attempt + 1}`
-                : requestId;
             const main = await runtime.conversation(runtime.conversationId, ctx);
             if (!main) {
-                // 句柄不可达：短睡重试（以 windowAnchor 落盘钉住窗口起点，后续不重锚——连续无法推进烧窗口，超窗兑底放弃）
-                await runtime.commit(
-                    () => ({
-                        status: "sleeping",
-                        until: runtime.now() + REPORT_DELIVER_INTERVAL_MS,
-                        checkpoint: { ...checkpoint, requestId, attempt, lastAttemptAt: windowAnchor },
-                    }),
-                    ctx,
-                );
+                await runtime.commit(() => ({
+                    status: "sleeping", until: runtime.now() + REPORT_DELIVER_INTERVAL_MS,
+                    checkpoint: { ...checkpoint, lastAttemptAt: windowAnchor },
+                }), ctx);
                 return;
             }
-            // 按扩展设置「后台交付模式」投递（默认 steer 立即插入：主会话当前工具轮结束后
-            // postTools 边界即注入，不打断正在执行的工具；可选 followUp 排队等待：主会话本轮
-            // 全结束后 final 边界交付）。投递时刻实时读取，改设置即刻对后续交付生效。
             const deliveryMode = getSubagentBackgroundDeliveryMode();
             const statusValue: "completed" | "error" = checkpoint.status;
             const inputSummary = reporter.input.message
@@ -538,16 +544,27 @@ export const BackgroundReporter = defineTask<ReporterInput, ReporterState, null>
                     await getSubagentContext().sessions?.ensure?.(reporter.input.parentSessionId);
                 } catch { /* best effort */ }
             }
-            const submission = await main.submit(
-                {
-                    type: "input",
-                    content: report,
-                    entry: { kind: SUBAGENT_REPORT_KIND, data: entryData as any },
-                    whenBusy: deliveryMode,
-                    requestId: nextRequest,
-                },
-                ctx,
-            );
+            const draft = {
+                type: "input" as const, content: report,
+                entry: { kind: SUBAGENT_REPORT_KIND, data: entryData as any },
+                whenBusy: deliveryMode, requestId,
+                notify: { taskId: runtime.taskId, key: reportSignalKey(attempt) },
+            };
+            if (existing?.status === "queued") {
+                // An earlier deployed reporter already admitted this request without notify.
+                // There is no new admission: retrieve the native handle by its exact request id.
+                const submission = await main.submit(draft, ctx);
+                await finishReportSettlement(runtime, checkpoint, await submission.wait(ctx), ctx);
+                return;
+            }
+            await runtime.commit(async tx => {
+                await main.admit(tx, draft);
+                return {
+                    status: "sleeping",
+                    signals: [SubmissionSettled.key(reportSignalKey(attempt))],
+                    checkpoint: { ...checkpoint, phase: "report-settled", lastAttemptAt: windowAnchor },
+                };
+            }, ctx);
             try {
                 getSubagentContext().events.broadcast(
                     {
@@ -558,30 +575,33 @@ export const BackgroundReporter = defineTask<ReporterInput, ReporterState, null>
                     },
                 );
             } catch { /* best effort：刷新页面 attach 快照线兑底 */ }
-            // 投出即查：idle 落位（entry 已进 transcript）当场终态，不空等一拍
-            const submitted = await submission.status(ctx);
-            if (submitted.entry !== undefined) {
-                await runtime.commit(
-                    () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
-                    ctx,
-                );
+        },
+        "report-settled": async (reporter, runtime, ctx) => {
+            const checkpoint = reporter.state.checkpoint;
+            const signal = await runtime.readSignal(SubmissionSettled, reportSignalKey(checkpoint.attempt), ctx);
+            if (signal?.kind !== "value") {
+                await runtime.commit(() => reportFailed("Missing native report settlement"), ctx);
                 return;
             }
-            // queued（主会话忙，下一拍经 queued 分支重锚）：短睡再查，窗口兑底；投出即重锚 lastAttemptAt
-            await runtime.commit(
-                () => ({
-                    status: "sleeping",
-                    until: runtime.now() + REPORT_DELIVER_INTERVAL_MS,
-                    checkpoint: isResubmit
-                        ? { ...checkpoint, requestId: nextRequest, attempt: attempt + 1, lastAttemptAt: runtime.now() }
-                        : { ...checkpoint, requestId, attempt, lastAttemptAt: runtime.now() },
-                }),
-                ctx,
-            );
+            const receipt = signal.value;
+            if (receipt.conversationId !== runtime.conversationId || receipt.requestId !== checkpoint.requestId) {
+                await runtime.commit(() => reportFailed("Report received an unrelated settlement"), ctx);
+                return;
+            }
+            await finishReportSettlement(runtime, checkpoint, receipt, ctx);
         },
     },
-    abort: async (_reporter, runtime, ctx) => {
-        await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx);
+    abort: async (reporter, runtime, ctx) => {
+        await runtime.commit(async tx => {
+            if (reporter.state.checkpoint.phase === "deliver" || reporter.state.checkpoint.phase === "drive") {
+                const agent = lookupAgent(await tx.doc(BackgroundAgents, runtime.conversationId), reporter.input.name);
+                if (agent?.conversationId === reporter.input.conversationId) {
+                    agent.lastStatus = "aborted";
+                    agent.lastActivityAt = Date.now();
+                }
+            }
+            return { status: "terminal", outcome: { status: "aborted" } };
+        }, ctx);
     },
 });
 
@@ -629,7 +649,7 @@ function toBgTraceResult(item: {
 }
 
 /** 收集后台状态快照、覆写目标工人的即时状态（消除登记/中止竞态）并双线推送。 */
-async function collectAndEmitStatus(
+export async function collectAndEmitStatus(
     reader: StatusReader,
     conversationId: ConversationId,
     ctx: Context,
@@ -645,6 +665,32 @@ async function collectAndEmitStatus(
 
 /** 后台动作执行（spawn/send/stop/status）。
  *  前三个只提交 commit（立即返回，不等待子会话）；status 只读。 */
+/** Cancel native reporter tasks that have not yet admitted their child input.
+ * Admission and the deliver -> drive checkpoint share a native commit. Marking
+ * the reporter closes the late-admission window; the following child abort
+ * catches inputs that won the race. No host agent lease is held during joins. */
+async function cancelPendingDeliveries(harness: Harness, parentId: ConversationId, childId: ConversationId, ctx: Context): Promise<void> {
+    const ids = await harness.commit(async tx => {
+        const ids = [];
+        let cursor: Cursor | undefined;
+        do {
+            const page = await tx.scanTasks({ conversationId: parentId, kind: BackgroundReporter.definition.name }, 64, cursor);
+            for (const task of page.items) {
+                if (task.state.status === "terminal" || task.state.status === "completing") continue;
+                const checkpoint = "checkpoint" in task.state ? task.state.checkpoint as ReporterState | undefined : undefined;
+                if ((task.input as unknown as ReporterInput).conversationId === String(childId)
+                    && (!checkpoint || checkpoint.phase === "deliver")) ids.push(task.id);
+            }
+            cursor = page.next;
+        } while (cursor !== undefined);
+        return ids;
+    }, ctx);
+    await Promise.all(ids.map(async id => {
+        await harness.abortTask(id, ctx);
+        await harness.waitForTask(id, ctx);
+    }));
+}
+
 export async function runBackgroundAction(
     api: ToolExecutionApi,
     ctx: Context,
@@ -725,6 +771,9 @@ export async function runBackgroundAction(
         const childId = Number(agent.conversationId) as ConversationId;
         const handle = await api.conversation(childId, ctx);
         if (!handle) return { text: `后台子代理 "${name}" 的会话句柄获取失败。`, isError: true };
+        const harness = await getSubagentContext().sessions.withSessionDocs(parentSessionId, async harness => harness);
+        if (!harness) return { text: "Parent session is unavailable", isError: true };
+        await cancelPendingDeliveries(harness, api.conversationId, childId, ctx);
         await handle.abort(ctx);
         // 状态推送（Reporter settle 时还会再推一次带终态的快照）
         try {
@@ -1058,11 +1107,8 @@ export async function listBackgroundAgents(sessionId: string): Promise<Backgroun
     );
 }
 
-/** HTTP 停止入口：停掉后台子代理的当前工作（会话保留，仍可 send）。
- *  与工具 stop 动作同语义（handle.abort 普通遍历：子会话进行中的 generation
- *  被中止、Reporter 不受牵连、aborted 无报告）。doc 读 + abort 都在
- *  withDockedBranchDocs 回调内（harness 只在此缝可达；abort 等待子会话
- *  idle——scheduler 结算路径不取 agent 锁，持锁等待无死锁）。 */
+/** Stop current managed child work, retaining its conversation for future sends.
+ * Resolve identity under the host lease, then abort/join native tasks outside it. */
 export async function stopBackgroundAgent(
     sessionId: string,
     name: string,
@@ -1079,17 +1125,17 @@ export async function stopBackgroundAgent(
             const childId = Number(agent.conversationId) as ConversationId;
             const handle = await harness.conversation(childId, BACKGROUND_CONTEXT);
             if (!handle) return { ok: false as const, message: `后台子代理 "${name}" 的会话句柄获取失败。` };
-            await handle.abort(BACKGROUND_CONTEXT);
-            // 停止即 aborted（与工具 stop 分支同构：abort 后 collect 有竞态，覆写
-            // 终态；按钮线直接吃本返回体，不修则面板停止后显示旧终态）
-            const agents = (await collectBackgroundStatus(harness, conversationId, BACKGROUND_CONTEXT))
-                .map(a => a.name === name ? { ...a, status: "aborted" as const } : a);
-            return { ok: true as const, agents };
+            return { ok: true as const, harness, conversationId, childId, handle };
         },
     );
-    if (!result) return { ok: false, message: "会话不存在或已删除。" };
-    if (result.ok) emitBackgroundState(sessionId, result.agents);
-    return result;
+    if (!result) return { ok: false, message: "会话不存在或已删除" };
+    if (!result.ok) return result;
+    await cancelPendingDeliveries(result.harness, result.conversationId, result.childId, BACKGROUND_CONTEXT);
+    await result.handle.abort(BACKGROUND_CONTEXT);
+    const agents = (await collectBackgroundStatus(result.harness, result.conversationId, BACKGROUND_CONTEXT))
+        .map(a => a.name === name ? { ...a, status: "aborted" as const } : a);
+    emitBackgroundState(sessionId, agents);
+    return { ok: true, agents };
 }
 
 // ─── attach 快照线（面板初始状态；goal 扩展同模式）────────────────────────

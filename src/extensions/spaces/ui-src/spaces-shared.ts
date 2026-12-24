@@ -154,6 +154,13 @@ html, body {
 `;
 }
 
+/** A static historical preview deliberately has no space instance or RPC bridge. */
+export function assembleHistoryPreview(rawHtml: string, themeVars: Record<string, string>): string {
+    // Install the policy before any historical markup (including external styles/images).
+    const policy = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
+    return `<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}"><style>${buildThemeCssText(themeVars)}</style>${rawHtml.replace(/^\s*<!doctype[^>]*>/i, "")}`;
+}
+
 function safeJsonForScript(value: unknown): string {
     return JSON.stringify(value).replace(/</g, "\\u003c");
 }

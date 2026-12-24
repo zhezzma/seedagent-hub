@@ -129,6 +129,8 @@ function openRowTrace(row?: AgentRowLike) {
         key,
         sortedRows.value,
         row?.subagentSessionId,
+        true,
+        isBackground.value,
     );
 }
 

@@ -98,7 +98,7 @@ function createVoiceTestCtx(configInit?: Record<string, unknown>, rawConfig = fa
         ? { ...(configInit ?? {}) }
         : createDefaultVoiceConfig(configInit);
     const outbound: FakeOutboundWs[] = [];
-    const promptSpy = vi.fn(async () => undefined);
+    const promptSpy = vi.fn(async (sessionId: string) => ({ sessionId, submission: { type: "input", status: "done", id: 1, conversationId: 1, entry: 2, answer: 3 } }));
     const steerSpy = vi.fn(async () => undefined);
     const abortSpy = vi.fn(async () => undefined);
     const ensureSpy = vi.fn(async () => undefined);

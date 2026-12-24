@@ -596,9 +596,8 @@ export class TaskScheduler {
                     }
                     const interactiveMap = await ctx.host.contracts.getInteractiveTools(resolved.agentId);
                     const interactiveNames = new Set(Object.keys(interactiveMap));
-                    const entries = await ctx.sessions.withDockedBranchDocs(sessionId, async (_harness, branchConvId) => {
-                        return await ctx.sessions.branchEntries(resolved.agentId, branchConvId as ConversationId);
-                    });
+                    const branch = await ctx.sessions.withDockedBranchDocs(sessionId, async (_harness, branchConvId) => branchConvId);
+                    const entries = branch === undefined ? undefined : await ctx.sessions.branchEntries(resolved.agentId, branch as ConversationId);
                     if (entries && ctx.sessions.isInteractiveHang(entries, interactiveNames)) {
                         throw new Error("Session 正在等待用户输入，已拒绝注入定时任务");
                     }
@@ -627,29 +626,9 @@ export class TaskScheduler {
             if (resolved.mode === "newSession" || source === "heartbeat") {
                 this.markSessionOrigin(sessionId, originInfo);
             }
-            await ctx.sessions.prompt(sessionId, prompt);
-
-            const messages = (await ctx.sessions.messages(sessionId)) as Array<Record<string, unknown>>;
-            // 仅截取本轮回复：newBranchEachRun=false 延续会话时 getMessages 包含全部历史，
-            // 直接全量拼接会永远截到第 1 轮旧回复；按最后一条 user 消息界定当前轮起点，
-            // 若无 user 消息则回退扫描全部消息以兼容既有行为。
-            let lastUserIdx = -1;
-            for (let i = messages.length - 1; i >= 0; i -= 1) {
-                if ((messages[i] as { role?: unknown })?.role === "user") {
-                    lastUserIdx = i;
-                    break;
-                }
-            }
-            const turnMessages = lastUserIdx >= 0 ? messages.slice(lastUserIdx + 1) : messages;
-            resultSnippet = turnMessages
-                .filter((m: any) => m.role === "assistant")
-                .map((m: any) => {
-                    if (typeof m.content === "string") return m.content;
-                    if (Array.isArray(m.content)) return m.content.filter((b: any) => b.type === "text").map((b: any) => b.text).join(" ");
-                    return "";
-                })
-                .join(" ")
-                .slice(0, 500);
+            const receipt = await ctx.sessions.prompt(sessionId, prompt);
+            if (receipt.submission.status === "unanswered") throw new Error(receipt.submission.reason);
+            resultSnippet = (receipt.answerText ?? "").slice(0, 500);
         } catch (err) {
             status = "FAIL";
             errorMsg = err instanceof Error ? err.message : String(err);

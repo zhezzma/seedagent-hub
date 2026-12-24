@@ -27,6 +27,7 @@ import {
 import { SubagentProfile } from "./subagent-docs.js";
 import { listBackgroundAgents, stopBackgroundAgent } from "./background.js";
 import { getSubagentConfig, putSubagentConfig } from "./child-config.js";
+import { readInteraction, sendInteraction } from "./interaction.js";
 
 const CTX: ChordContext = BACKGROUND_CONTEXT;
 const LIST_SNAPSHOT_CONCURRENCY = 16;
@@ -284,6 +285,27 @@ export function createSubagentTraceRoutes(): Hono {
             return reply(c, result.config);
         } catch (err: unknown) {
             return fail(c, err instanceof Error ? err.message : String(err), 500);
+        }
+    });
+
+    app.get("/sessions/:sessionId/subagents/:subId/interaction", async (c: Context) => {
+        try {
+            const result = await readInteraction(c.req.param("sessionId")!, c.req.param("subId")!, c.req.query("requestId"));
+            return result.ok ? reply(c, result.view) : fail(c, result.error, result.status);
+        } catch (error) {
+            if (isAgentConfigNotFoundError(error)) return fail(c, "Subagent interaction not found", 404);
+            return fail(c, String(error), 500);
+        }
+    });
+    app.post("/sessions/:sessionId/subagents/:subId/interaction", async (c: Context) => {
+        let input: Parameters<typeof sendInteraction>[2];
+        try { input = await c.req.json(); } catch { return fail(c, "Invalid interaction request", 400); }
+        try {
+            const result = await sendInteraction(c.req.param("sessionId")!, c.req.param("subId")!, input);
+            return result.ok ? reply(c, result.view, result.view.status === "accepted" ? 202 : 200) : fail(c, result.error, result.status);
+        } catch (error) {
+            if (isAgentConfigNotFoundError(error)) return fail(c, "Subagent interaction not found", 404);
+            return fail(c, String(error), 500);
         }
     });
 

@@ -43,6 +43,21 @@ export interface SpaceDetail {
     collectionCounts: Record<string, number>;
 }
 
+export interface SpaceVersionSummary {
+    revision: number;
+    archivedAt: string;
+    bytes: number;
+}
+
+export interface SpaceHistory {
+    currentRevision: number;
+    versions: SpaceVersionSummary[];
+}
+
+export interface SpaceVersion extends SpaceVersionSummary {
+    html: string;
+}
+
 export interface SpaceRecord {
     id: string;
     createdAt: string;

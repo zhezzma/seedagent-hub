@@ -14,8 +14,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionContext } from "@seedagent/sdk";
-import { setSubagentContext } from "@/extensions/subagents/ctx.js";
+import { encodeSessionId, type ExtensionContext } from "@seedagent/sdk";
+import { getSubagentContext, setSubagentContext } from "@/extensions/subagents/ctx.js";
 
 const { getAgentMock, wsBroadcastMock } = vi.hoisted(() => ({
     getAgentMock: vi.fn(),
@@ -28,6 +28,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { fauxProvider, fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
 import {
+    configure,
     createRegistry,
     defineDoc,
     defineExtension,
@@ -37,6 +38,8 @@ import {
     type ConversationId,
 } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { sendInteraction, readInteraction } from "@/extensions/subagents/interaction.js";
 
 const configManager = {
     getExtensionSetting: (_ext: string, _key: string): unknown => undefined,
@@ -107,8 +110,8 @@ beforeEach(() => {
 });
 
 import { extension } from "@/extensions/subagents/index.js";
-import { BackgroundReporter, runBackgroundAction } from "@/extensions/subagents/background.js";
-import { BackgroundAgents } from "@/extensions/subagents/subagent-docs.js";
+import { BackgroundAnchor, BackgroundReporter, runBackgroundAction, stopBackgroundAgent } from "@/extensions/subagents/background.js";
+import { BackgroundAgents, SubagentProfile } from "@/extensions/subagents/subagent-docs.js";
 
 const CTX: Context = BACKGROUND_CONTEXT;
 
@@ -183,7 +186,7 @@ type RouteMap = Record<string, AssistantMessage>;
  * 窗口（报告排队/撤回/重投用例）；与 abort 信号竞速（faux factory 不感知
  * signal，需自行 race，否则 abort 的 waitForIdle 挂死）。
  */
-function routeResponses(routes: RouteMap, hangOnToolResult?: Promise<void>): FauxResponseStep[] {
+function routeResponses(routes: RouteMap, hangOnToolResult?: Promise<void>, holdText?: string): FauxResponseStep[] {
     const route: FauxResponseStep = async (request, options) => {
         const last = request.messages.findLast((message) => message.role !== "system")!;
         const content = typeof last.content === "string"
@@ -191,6 +194,13 @@ function routeResponses(routes: RouteMap, hangOnToolResult?: Promise<void>): Fau
             : last.content;
         const text = content.flatMap((part: { type: string; text?: string }) =>
             part.type === "text" ? [part.text ?? ""] : []).join("");
+        if (holdText && text === holdText && hangOnToolResult) {
+            await Promise.race([
+                hangOnToolResult,
+                new Promise<never>((_, reject) => options?.signal?.addEventListener("abort",
+                    () => reject(new Error("faux gate aborted")), { once: true })),
+            ]);
+        }
         if (last.role === "toolResult") {
             if (hangOnToolResult) {
                 await Promise.race([
@@ -214,19 +224,19 @@ function routeResponses(routes: RouteMap, hangOnToolResult?: Promise<void>): Fau
 async function openHarness(
     routes: RouteMap,
     hangOnToolResult?: Promise<void>,
-    options?: { fakeClock?: boolean },
+    options?: { fakeClock?: boolean; sqlite?: string; holdText?: string },
 ): Promise<Fixture> {
     const models = createModels();
     const faux = fauxProvider();
     models.setProvider(faux.provider);
-    faux.setResponses(routeResponses(routes, hangOnToolResult));
+    faux.setResponses(routeResponses(routes, hangOnToolResult, options?.holdText));
 
     const registry = createRegistry();
     registry.install(extension);
 
     const fakeNow = { value: Date.now() };
     const harness = await Harness.open(
-        new MemoryStorage(),
+        options?.sqlite ? await openNodeSqliteStorage(options.sqlite) : new MemoryStorage(),
         { models, registry, ...(options?.fakeClock ? { now: () => fakeNow.value } : {}), conversationCreated: seedConversationSetup },
         CTX,
     );
@@ -234,6 +244,10 @@ async function openHarness(
     await root.commit(async (tx) => {
         (await tx.doc(SeedAgentIdentity)).agentId = "coder";
     }, CTX);
+    Object.assign(getSubagentContext().sessions, {
+        withSessionDocs: async (_id: string, cb: (h: Harness, id: ConversationId) => unknown) => cb(harness, root.id),
+        withDockedBranchDocs: async (_id: string, cb: (h: Harness, id: ConversationId) => unknown) => cb(harness, root.id),
+    });
     return {
         harness,
         rootId: root.id,
@@ -1050,7 +1064,7 @@ describe("subagents 后台保留键防线（写侧）", () => {
 describe("BackgroundReporter report 相首次投递窗口锚回归（停机 ≥2 分钟不跳过首次投递）", () => {
     function makeReportHarness(opts: {
         now: () => number;
-        main?: { submit: ReturnType<typeof vi.fn> } | undefined;
+        main?: { admit: ReturnType<typeof vi.fn> } | undefined;
         existingRecord?: unknown;
     }) {
         const committed: unknown[] = [];
@@ -1093,14 +1107,12 @@ describe("BackgroundReporter report 相首次投递窗口锚回归（停机 ≥2
     }
 
     it("lastAttemptAt=0（deliver 转 report 初始哨兵）：即使停机超 2 分钟恢复，首次进入 report 相仍至少尝试投递一次", async () => {
-        const submit = vi.fn(async () => ({
-            status: async () => ({ entry: 999 }),
-        }));
+        const admit = vi.fn(async () => 999);
         // 模拟 deliver 落盘后停机 10 分钟（远超 2 分钟窗口）才恢复进入 report 相
         const now = 1_700_000_000_000 + 10 * 60_000;
         const { runtime, baseReporter, committed } = makeReportHarness({
             now: () => now,
-            main: { submit },
+            main: { admit },
         });
 
         await (BackgroundReporter.definition.phases.report as unknown as (r: unknown, rt: unknown, ctx: Context) => Promise<void>)(
@@ -1109,18 +1121,19 @@ describe("BackgroundReporter report 相首次投递窗口锚回归（停机 ≥2
             CTX,
         );
 
-        expect(submit).toHaveBeenCalledTimes(1);
-        expect(submit).toHaveBeenCalledWith(
+        expect(admit).toHaveBeenCalledTimes(1);
+        expect(admit).toHaveBeenCalledWith(
+            expect.any(Object),
             expect.objectContaining({
                 type: "input",
                 requestId: "bg-report:42",
                 content: baseReporter.state.checkpoint.report,
+                notify: { taskId: 42, key: "report-settled:0" },
             }),
-            CTX,
         );
-        expect(committed.at(-1)).toEqual({
-            status: "terminal",
-            outcome: { status: "completed", result: null },
+        expect(committed.at(-1)).toMatchObject({
+            status: "sleeping",
+            checkpoint: { phase: "report-settled", requestId: "bg-report:42" },
         });
     });
 
@@ -1153,9 +1166,207 @@ describe("BackgroundReporter report 相首次投递窗口锚回归（停机 ≥2
             state: { checkpoint: firstSleep.checkpoint },
         };
         await runReport(nextReporter, runtime, CTX);
-        expect(committed.at(-1)).toEqual({
+        expect(committed.at(-1)).toMatchObject({
             status: "terminal",
-            outcome: { status: "completed", result: null },
+            outcome: { status: "failed" },
         });
     });
+});
+
+
+describe("native background interaction receipts", () => {
+    it("cancels accepted-before-admission input and permits a new explicit send (SQLite)", async () => {
+        const dir = seedWorkspace();
+        const fixture = await openHarness({
+            "fresh input": fauxAssistantMessage([fauxText("fresh answer")]),
+            "second input": fauxAssistantMessage([fauxText("second answer")]),
+        }, new Promise<void>(() => {}), { sqlite: join(dir, "native.sqlite"), holdText: "hold child" });
+        const { harness, rootId } = fixture;
+        const sessionId = encodeSessionId("coder", rootId);
+        try {
+            const ctx = getSubagentContext();
+            Object.assign(ctx.sessions, {
+                readMeta: (_reader: unknown, cid: ConversationId) => ({ ownerSessionId: String(cid), deleted: false }),
+                getOwnerSessionId: (meta: { ownerSessionId: string }) => meta.ownerSessionId,
+            });
+            Object.assign(ctx.host, { isShuttingDown: () => false });
+            Object.assign(ctx.agents, { isExtensionDisabled: () => false });
+            const childId = await harness.commit(async tx => {
+                const anchor = await tx.createTask(BackgroundAnchor, null, {
+                    ownership: { kind: "conversation" }, conversationId: rootId, background: true,
+                });
+                const child = await tx.createConversation({ ownership: { kind: "task", taskId: anchor } });
+                Object.assign(await tx.doc(SubagentProfile, child.id), {
+                    parentSessionId: sessionId, parentConversationId: String(rootId), parentAgentId: "coder",
+                    subagentId: "researcher", slot: "bg:" + String(anchor), name: "Researcher", systemPrompt: "Worker",
+                    skills: { type: "none" },
+                });
+                await configure(tx, child.id, { model: { provider: "faux", modelId: "faux-1" }, instructions: "Worker" });
+                (await tx.doc(BackgroundAgents, rootId)).agents.reader = {
+                    conversationId: String(child.id), subagentId: "researcher", name: "Researcher", createdAt: Date.now(), reported: [],
+                };
+                return child.id;
+            }, CTX);
+            const send = (requestId: string, message: string) => sendInteraction(sessionId, String(childId), { requestId, message, followUp: true });
+            const read = (requestId: string) => readInteraction(sessionId, String(childId), requestId);
+            const first = await send("stopped", "must never run");
+            expect(first).toMatchObject({ ok: true, view: {status: "accepted"} });
+            expect(await send("stopped", "must never run")).toEqual(first);
+            expect(await harness.commit(tx => tx.submissionByRequest(childId, "bg-ui:stopped"), CTX)).toBeUndefined();
+            expect(await stopBackgroundAgent(sessionId, "reader")).toMatchObject({ok: true});
+            expect(await read("stopped")).toMatchObject({ok:true, view:{status:"unanswered", reason:"aborted"}});
+            expect(await send("stopped", "must never run")).toMatchObject({ok:true, view:{status:"unanswered", reason:"aborted"}});
+            expect(await harness.commit(tx => tx.submissionByRequest(childId, "bg-ui:stopped"), CTX)).toBeUndefined();
+            expect(await send("fresh", "fresh input")).toMatchObject({ok:true});
+            harness.resume();
+            expect(await until(async () => {
+                const result = await read("fresh");
+                return result.ok && result.view.status === "done";
+            })).toBe(true);
+            expect(await read("fresh")).toMatchObject({ok:true, view:{status:"done", submission:{requestId:"bg-ui:fresh"}}});
+            const child = await harness.conversation(childId, CTX);
+            const page = await child!.entries({}, 100, undefined, CTX);
+            expect(JSON.stringify(page.items)).toContain("fresh answer");
+            expect(JSON.stringify(page.items)).not.toContain("must never run");
+            // Concurrent UI requests preserve separate native IDs and exact answer entries.
+            const results = await Promise.all([send("concurrent1", "fresh input"), send("concurrent2", "second input")]);
+            expect(results.every(result => result.ok)).toBe(true);
+            expect(await until(async () => {
+                const [a,b] = await Promise.all([read("concurrent1"), read("concurrent2")]);
+                return a.ok && b.ok && a.view.status === "done" && b.view.status === "done";
+            })).toBe(true);
+            const [a,b] = await harness.commit(async tx => {
+                const first = await tx.submissionByRequest(childId, "bg-ui:concurrent1");
+                const second = await tx.submissionByRequest(childId, "bg-ui:concurrent2");
+                return [await tx.entry(first!.answer!), await tx.entry(second!.answer!)];
+            }, CTX);
+            expect(a!.id).not.toBe(b!.id);
+            expect(JSON.stringify(a!.model)).toContain("fresh answer");
+            expect(JSON.stringify(b!.model)).toContain("second answer");
+
+            // Stop after an input is actually placed must abort the native run.
+            expect(await send("placed", "hold child")).toMatchObject({ok:true});
+            expect(await until(async () => (await read("placed")).ok &&
+                (await harness.commit(tx => tx.submissionByRequest(childId, "bg-ui:placed"), CTX))?.status === "placed")).toBe(true);
+            expect(await stopBackgroundAgent(sessionId, "reader")).toMatchObject({ok:true});
+            expect(await until(async () => {
+                const receipt = await read("placed");
+                return receipt.ok && receipt.view.status === "unanswered";
+            })).toBe(true);
+            expect(await read("placed")).toMatchObject({ok:true, view:{status:"unanswered", submission:{reason:"aborted"}}});
+            // Scheduler is active: let native admission and stop race deliberately.
+            for (let i=0;i<3;i++) {
+                const requestId="race"+i;
+                expect(await send(requestId,"hold child")).toMatchObject({ok:true});
+                expect(await stopBackgroundAgent(sessionId,"reader")).toMatchObject({ok:true});
+                expect(await until(async()=>{
+                    const result=await read(requestId);
+                    return result.ok&&result.view.status==="unanswered";
+                })).toBe(true);
+                const native=await harness.commit(tx=>tx.submissionByRequest(childId,"bg-ui:"+requestId),CTX);
+                if (native) expect(native).toMatchObject({status:"unanswered",reason:"aborted"});
+            }
+
+
+            // The parent dock moving to a different branch cannot grant send rights.
+            const other = await harness.createConversation({ownership:{kind:"ownerless"}, agent:{model:{provider:"faux",modelId:"faux-1"}}}, CTX);
+            const currentLease = ctx.sessions.withDockedBranchDocs;
+            Object.assign(ctx.sessions, {
+                withDockedBranchDocs: async (_id: string, cb: (h: Harness, id: ConversationId) => unknown) => cb(harness, other.id),
+            });
+            expect(await read("fresh")).toMatchObject({ok:true,view:{canSend:false,status:"done"}});
+            expect(await send("wrong-branch", "not authorized")).toMatchObject({ok:false,status:409});
+            Object.assign(ctx.sessions,{withDockedBranchDocs:currentLease});
+            // Simulate a deleted/recreated Agent DB between preflight and admission;
+            // a different Harness can contain numerically identical conversation IDs.
+            const sameIds = await openHarness({}, undefined, {sqlite:join(dir,"replacement.sqlite")});
+            try {
+                expect(sameIds.rootId).toBe(rootId);
+                await sameIds.harness.commit(async tx => {
+                    const anchor = await tx.createTask(BackgroundAnchor, null, {ownership:{kind:"conversation"},conversationId:rootId,background:true});
+                    const child = await tx.createConversation({ownership:{kind:"task",taskId:anchor}});
+                    expect(child.id).toBe(childId);
+                    Object.assign(await tx.doc(SubagentProfile,child.id), {
+                        parentSessionId:sessionId,parentConversationId:String(rootId),parentAgentId:"coder",
+                        subagentId:"researcher",slot:"bg:"+String(anchor),name:"Researcher",systemPrompt:"New worker",
+                        skills:{type:"none"},
+                    });
+                    (await tx.doc(BackgroundAgents,rootId)).agents.reader = {
+                        conversationId:String(child.id),subagentId:"researcher",name:"Researcher",createdAt:Date.now(),reported:[],
+                    };
+                },CTX);
+                let leases=0;
+                Object.assign(ctx.sessions,{
+                    withDockedBranchDocs: async (_id:string, cb:(h:Harness,id:ConversationId)=>unknown) => cb(++leases===1?harness:sameIds.harness,rootId),
+                });
+                expect(await send("old-db","do not send to replacement")).toMatchObject({ok:false,status:409});
+                expect(await sameIds.harness.commit(tx=>tx.submissionByRequest(childId,"bg-ui:old-db"),CTX)).toBeUndefined();
+                expect(await sameIds.harness.commit(async tx=>(await tx.scanTasks({conversationId:rootId,kind:BackgroundReporter.definition.name},10)).items,CTX)).toHaveLength(0);
+            } finally {
+                await sameIds.close();
+            }
+        } finally {
+            await fixture.close();
+            rmSync(dir,{recursive:true,force:true});
+        }
+    }, 20_000);
+    it("resumes a sleeping native report after reopening SQLite without replaying the child", async () => {
+        const dir = seedWorkspace();
+        const db = join(dir, "restart.sqlite");
+        let fixture = await openHarness({"child once":fauxAssistantMessage([fauxText("only one answer")])},
+            new Promise<void>(()=>{}), {sqlite:db,holdText:"hold parent"});
+        const rootId=fixture.rootId;
+        const sessionId=encodeSessionId("coder",rootId);
+        const ctx=getSubagentContext();
+        Object.assign(ctx.sessions,{
+            readMeta:(_reader:unknown,cid:ConversationId)=>({ownerSessionId:String(cid),deleted:false}),
+            getOwnerSessionId:(meta:{ownerSessionId:string})=>meta.ownerSessionId,
+        });
+        Object.assign(ctx.host,{isShuttingDown:()=>false});
+        Object.assign(ctx.agents,{isExtensionDisabled:()=>false});
+        const mode = vi.spyOn(configManager,"getExtensionSetting").mockImplementation((_ext,key)=>key==="backgroundDeliveryMode"?"followUp":undefined);
+        try {
+            const root=await fixture.harness.conversation(rootId,CTX);
+            const childId=await fixture.harness.commit(async tx=>{
+                const anchor=await tx.createTask(BackgroundAnchor,null,{ownership:{kind:"conversation"},conversationId:rootId,background:true});
+                const child=await tx.createConversation({ownership:{kind:"task",taskId:anchor}});
+                Object.assign(await tx.doc(SubagentProfile,child.id),{
+                    parentSessionId:sessionId,parentConversationId:String(rootId),parentAgentId:"coder",
+                    subagentId:"researcher",slot:"bg:"+String(anchor),name:"Researcher",systemPrompt:"Worker",skills:{type:"none"},
+                });
+                await configure(tx,child.id,{model:{provider:"faux",modelId:"faux-1"},instructions:"Worker"});
+                (await tx.doc(BackgroundAgents,rootId)).agents.reader={
+                    conversationId:String(child.id),subagentId:"researcher",name:"Researcher",createdAt:Date.now(),reported:[],
+                };
+                return child.id;
+            },CTX);
+            const parentHeld=await root!.submit({type:"input",content:"hold parent",requestId:"parent-held"},CTX);
+            expect(parentHeld).toBeDefined();
+            expect(await until(async()=> (await fixture.harness.commit(tx=>tx.submissionByRequest(rootId,"parent-held"),CTX))?.status==="placed")).toBe(true);
+            const accepted=await sendInteraction(sessionId,String(childId),{message:"child once",requestId:"restart",followUp:true});
+            expect(accepted).toMatchObject({ok:true,view:{reporterId:expect.any(String)}});
+            if (!accepted.ok) throw new Error("registration failed");
+            const reporterId=Number(accepted.view.reporterId) as any;
+            expect(await until(async()=>{
+                const task=await fixture.harness.getTask(reporterId,CTX);
+                return task?.state.status==="sleeping"&&(task.state.checkpoint as {phase?:string})?.phase==="report-settled";
+            })).toBe(true);
+            const before=await fixture.harness.commit(tx=>tx.submissionByRequest(childId,"bg-ui:restart"),CTX);
+            expect(before?.status).toBe("done");
+            await fixture.close();
+            fixture=await openHarness({},undefined,{sqlite:db});
+            fixture.harness.resume();
+            expect(await until(async()=>(await fixture.harness.getTask(reporterId,CTX))?.state.status==="terminal")).toBe(true);
+            const after=await fixture.harness.commit(tx=>tx.submissionByRequest(childId,"bg-ui:restart"),CTX);
+            expect(after).toEqual(before);
+            const transcript=await parentTranscriptText(fixture);
+            expect(transcript.user.filter(content=>content.includes("[bg-subagent-report]") && content.includes("only one answer"))).toHaveLength(1);
+            expect((await fixture.harness.getTask(reporterId,CTX))?.state).toMatchObject({status:"terminal",outcome:{status:"completed"}});
+        } finally {
+            mode.mockRestore();
+            await fixture.close();
+            rmSync(dir,{recursive:true,force:true});
+        }
+    },20_000);
+
 });

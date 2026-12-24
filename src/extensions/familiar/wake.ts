@@ -253,12 +253,17 @@ async function dispatchOccurrence(input: WakeTaskInput, ctx: ExtensionContext, n
         try {
             // The native task owns scheduling only. The SDK dispatches to the active chat branch,
             // runs host hooks and waits for the turn; no host agent lock or durable transaction is held here.
-            await ctx.sessions.prompt(input.sessionId,
+            const receipt = await ctx.sessions.prompt(input.sessionId,
                 `${FAMILIAR_WAKE_PREFIX} ${plan.id}\n` +
                 "This is a scheduled wake, not a new human message. Execute only the previously authorized task. " +
                 "Do not create another wake plan or invent further authorization. Report meaningful results in this conversation.\n" +
                 (plan.eventId ? "If the referenced event cannot be read, stop without acting.\n" : "") +
-                `Title: ${plan.title}\n${plan.activityId ? `Linked activity: ${plan.activityId}\n` : ""}Task: ${plan.prompt}`);
+                `Title: ${plan.title}\n${plan.activityId ? `Linked activity: ${plan.activityId}\n` : ""}Task: ${plan.prompt}`,
+                { requestId: `familiar:${plan.id}:${input.scheduleId}:${originalRunAt}` });
+            if (receipt.submission.status === "unanswered") {
+                status = "failed";
+                message = receipt.submission.reason.slice(0, 300);
+            }
         } catch (err) {
             busy = Boolean(ctx.sessions.SessionBusyError && err instanceof ctx.sessions.SessionBusyError);
             status = "failed";

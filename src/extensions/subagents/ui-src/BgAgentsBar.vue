@@ -71,7 +71,7 @@ const openTrace = (agent: BackgroundAgentEntry) => {
         bgName: agent.name,
         task: agent.task,
         status: agent.status,
-    }], agent.conversationId, true);
+    }], agent.conversationId, true, true);
 };
 </script>
 
