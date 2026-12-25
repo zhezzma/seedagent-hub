@@ -40,3 +40,24 @@
 - 扩展全量：`npm test`
 - 构建指定扩展：`node scripts/build-official.mjs --only <extension-id>`（先按需构建 SDK）。
 - 扩展客户端联调：在相邻 SeedCode 仓库执行 `npm run test:e2e`，复用新构建的扩展与隔离服务。不要拿本机正式扩展配置做自动化测试。
+
+## 本机 PC 开发热更新（Windows）
+
+- 本仓库 `D:\Workspace\seedagent-hub`；SeedAgent SDK 来自相邻 `D:\Workspace\seedagent\packages\sdk`。初次或 SDK 变更，运行 `npm run sync:sdk`（生成受 gitignore 的本地副本）、按需 `npm ci`、`npm run build:sdk`；SDK 不变可直接增量构建。指定扩展：`node scripts/build-official.mjs --only <扩展目录名>`（多个用逗号分隔）；输出 `dist/extensions/<扩展ID>/` 和 `dist/<扩展ID>.tgz`，全量构建才用 `npm run build`，免去每次编译所有官方扩展。
+- **已安装官方扩展的本机开发覆盖**：仅用户授权且确认服务/相关会话空闲、无其他构建时，复制本次构建的单个扩展包文件到 `D:\Applications\seedcode\data\extensions\<扩展ID>`。不要把源码目录复制过去，不覆盖整个 extensions、不删除或伪造 `.seedagent-install.json`，保留 extension-data/配置/启用状态。以下示例只覆盖 subagents，实际任务改为真实已安装扩展 ID：
+
+  ```powershell
+  $id = 'subagents'
+  $src = "D:\Workspace\seedagent-hub\dist\extensions\$id"
+  $dst = "D:\Applications\seedcode\data\extensions\$id"
+  $marker = Join-Path $dst '.seedagent-install.json'
+  if (!(Test-Path "$src\package.json") -or !(Test-Path $marker)) { throw '扩展构建或安装路径错误' }
+  $before = (Get-FileHash -LiteralPath $marker).Hash
+  robocopy $src $dst /E /XF .seedagent-install.json
+  if ($LASTEXITCODE -ge 8) { throw '扩展覆盖失败' }
+  if ((Get-FileHash -LiteralPath $marker).Hash -ne $before) { throw '安装元数据发生变化' }
+  ```
+
+  对比实际部署的 entry（常见 `index.cjs`）、package.json 和 UI 产物哈希与本次构建；然后若修改扩展后端/声明/工具或 UI manifest，使用 `& 'D:\Applications\seedcode\data\restart-desktop.ps1'` 重启当前本机实例（不构建宿主），检查 `data\logs\restart-desktop.log` 末行退出码、实际本机 `http://127.0.0.1:<实际端口>/api/health` 及扩展功能，再刷新客户端。不假定只刷新就会重新加载 Node 扩展；纯 UI 静态产物且未改 manifest/后端时，可先重新加载扩展页验证，必要时重启。此为本机开发覆盖，不是官方发行版安装，市场完整更新可能覆盖开发包。
+- 尚未安装或已属 local 来源的扩展，可经客户端扩展中心的本地 `.tgz` 上传，按真实 preview→install 风险确认流程执行，宿主原子更新会自动重载扩展；已有 official 来源不可拿 local 包强装（宿主会拒绝 source conflict），不要为热更新卸载官方扩展/修改来源或发布远程 Release。
+- 本机端口通常 18789（实际以客户端为准），统一回环 `127.0.0.1`。只改 Hub 扩展通常不需重构建 SeedAgent/SeedCode EXE 或 Android APK；公共 SDK/宿主协议或客户端原生/页面契约同时修改时，分别按相邻仓 AGENTS.md 进行相应构建。自动化测试使用独立数据和端口；不复制 `extension-data`、`.env`、凭据，不手动执行启动同步脚本/远程发布或将开发产物同步至远程 Linux。
