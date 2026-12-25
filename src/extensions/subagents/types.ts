@@ -17,7 +17,12 @@ export type UsageStats = AgentTraceUsageStats;
 /** 子代理当前的运行状态 */
 export type SubagentStatus = AgentTraceStatus;
 
-export interface SingleResult {
+interface ModelSnapshot {
+    selectedModelRef?: string;
+    actualModelRef?: string;
+}
+
+export interface SingleResult extends ModelSnapshot {
     agent: string;
     task: string;
     exitCode: number;
@@ -55,7 +60,7 @@ export interface SingleResult {
     bgName?: string;
 }
 
-export type SubagentDetailsResult = AgentTraceDetailsResult;
+export type SubagentDetailsResult = AgentTraceDetailsResult & ModelSnapshot;
 export type BackgroundTraceEntry = AgentTraceBackgroundEntry;
 export type SubagentDetails = AgentTraceDetails;
 export type DisplayItem = AgentTraceDisplayItem;

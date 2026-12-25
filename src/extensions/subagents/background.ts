@@ -27,6 +27,7 @@
  * emitExtensionEvent 瞬态扇出）+ 快照线（sharedExtensionEvents 注册 source，
  * attach/刷新时经 withSessionDocs 只读缝重建——goal 扩展同模式）。
  */
+import type { ModelSelectionResult } from "../../shared/model-selection.js";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
     AgentDoc,
@@ -609,6 +610,7 @@ export const BackgroundReporter = defineTask<ReporterInput, ReporterState, null>
 // ─── 工具动作面（index.ts execute 的 background 分支转调）──────────────────
 
 type BackgroundTraceResult = {
+    selectedModelRef?: string;
     agent: string;
     subagentSessionId: string;
     task?: string;
@@ -700,6 +702,7 @@ export async function runBackgroundAction(
         parentSession: ParentSessionModel | undefined;
         subagents: SubagentConfig[];
         action: "spawn" | "send" | "stop" | "status";
+        modelOverride?: ModelSelectionResult;
         /** spawn：已解析的子代理配置 id（预设或动态 ephemeral）。 */
         agentId?: string;
         name?: string;
@@ -912,7 +915,9 @@ export async function runBackgroundAction(
         return { text: `Unknown subagent: "${opts.agentId}". Available: ${available}.`, isError: true };
     }
 
-    const { config, resolvedLevel } = resolveSubagentRuntimeConfig(parentAgentId, subagent, parentSession);
+    const { config, resolvedLevel } = resolveSubagentRuntimeConfig(
+        parentAgentId, subagent, parentSession, opts.modelOverride,
+    );
     const installedExtensions = resolveInstalledExtensions(api);
     const excludedExtensions = await loadNoSubsessionExtensions();
     // 子代理可见技能快照：事务外取好传入（同前台创建点；rerun 幂等/复用分支不重写，
@@ -963,6 +968,7 @@ export async function runBackgroundAction(
             // 不是本次调用携带的（文案明示被忽略的那个）
             return { kind: "reused" as const, conversationId: existing.conversationId, subagentId: existing.subagentId };
         }
+        if (opts.modelOverride?.ok === false) return { kind: "invalid" as const, message: opts.modelOverride.message };
         // 自动命名：bg-1/bg-2/…会话内递增；跳过与现存/历史名字冲突的编号
         // （以 state.agents 的键为权威来源，显式起过的名字占住编号不回收）
         let effectiveName = name;
@@ -1033,9 +1039,12 @@ export async function runBackgroundAction(
         });
         state.reporters[String(api.taskId)] = String(reporterId);
         pruneReporters(state);
-        return { kind: "created" as const, conversationId: String(child.id), name: effectiveName };
+        const selected = childAgent.model;
+        return { kind: "created" as const, conversationId: String(child.id), name: effectiveName,
+            selectedModelRef: selected && `${selected.provider}/${selected.modelId}` };
     }, ctx);
 
+    if (spawned.kind === "invalid") return { text: spawned.message, isError: true };
     if (spawned.kind === "already") {
         // 崩溃重放幂等分支：name 未知（缺省自动命名场景），带 agents 供客户端
         // 面板刷新；无定位键不造 traceResults 行（bg 名在重放帧里不可靠）；
@@ -1084,10 +1093,13 @@ export async function runBackgroundAction(
             text: `已在后台启动任务 ${effectiveName}（agent="${subagent.id}"）：「${message.slice(0, 200)}」。完成后自动回传报告；期间可继续其他工作。${usageHint}`,
             agents,
             // 现态/bgName 随行：启动即 working（卡片行与状态条同源不漂移）
-            traceResults: [toBgTraceResult({
-                name: effectiveName as string, subagentId: subagent.id, conversationId: spawned.conversationId,
-                task: message.slice(0, 200), status: target?.status, lastActivityAt: target?.lastActivityAt,
-            })],
+            traceResults: [{
+                ...toBgTraceResult({
+                    name: effectiveName as string, subagentId: subagent.id, conversationId: spawned.conversationId,
+                    task: message.slice(0, 200), status: target?.status, lastActivityAt: target?.lastActivityAt,
+                }),
+                selectedModelRef: spawned.selectedModelRef,
+            }],
         };
     } catch {
         return {

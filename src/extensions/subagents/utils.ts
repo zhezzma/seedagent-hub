@@ -123,6 +123,8 @@ export function toStreamResult(r: SingleResult): SubagentDetailsResult {
         messages: [],
         usage: r.usage,
         model: r.model,
+        selectedModelRef: r.selectedModelRef,
+        actualModelRef: r.actualModelRef,
         stopReason: r.stopReason,
         errorMessage: r.errorMessage,
         step: r.step,

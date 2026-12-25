@@ -1,3 +1,4 @@
+import { installTestPool, workerProvider } from "./model-pool-fixture.js";
 /**
  * subagents 前台模式集成测试（官方 example 22 对位）：真实 Harness + MemoryStorage
  * + faux provider + 本仓 subagents extension。
@@ -116,6 +117,7 @@ async function openHarness(responses: FauxResponseStep[]): Promise<Fixture> {
     const models = createModels();
     const faux = fauxProvider();
     models.setProvider(faux.provider);
+    models.setProvider(workerProvider());
     faux.setResponses(responses);
 
     const registry = createRegistry();
@@ -187,6 +189,30 @@ describe("subagents 前台模式（真实 Harness，example 22 对位）", () =>
         if (dataRoot.startsWith(join(tmpdir(), "seedagent-fg-"))) {
             rmSync(dataRoot, { recursive: true, force: true });
         }
+    });
+
+    it.each(["Dev", "", "other/hidden"])('dynamic model "%s" selects a provider or rejects before creation', async model => {
+        installTestPool();
+        const call = fauxToolCall("subagent", {
+            mode: "foreground", agent: { name: "worker", systemPrompt: "test", model }, message: "test",
+        });
+        const fixture = await openHarness([fauxAssistantMessage([call], { stopReason: "toolUse" }), fauxAssistantMessage("ok"), fauxAssistantMessage("end")]);
+        try {
+            const root = (await fixture.harness.conversation(fixture.rootId, CTX))!;
+            await (await root.submit({ type: "input", content: "start" }, CTX)).wait(CTX);
+            const id = await findChildConversation(fixture.harness, fixture.rootId);
+            if (model === "Dev") {
+                expect(id).toBeDefined();
+                const child = (await fixture.harness.conversation(id!, CTX))!;
+                expect((await child.agent(CTX)).model).toEqual({ provider: "worker", modelId: "x/y" });
+                const results = await collectSubagentEndResults(fixture.harness, fixture.rootId);
+                await (results as unknown as { __refresh: () => Promise<void> }).__refresh();
+                expect(results[0]).toMatchObject({ selectedModelRef: "worker/x/y", actualModelRef: "worker/x/y" });
+            } else {
+                expect(id).toBeUndefined();
+                expect(JSON.stringify((await root.entries({}, 20, undefined, CTX)).items)).toContain("本次未创建子代理");
+            }
+        } finally { await fixture.close(); }
     });
 
     it("e2e：tool call 建 durable 子会话，子代理回答回流父会话", async () => {

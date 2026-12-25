@@ -26,6 +26,7 @@ import { defineExtension, defineTool, section, type Extension, type ToolExecutio
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { ALL_THINKING_LEVELS, definePlugin, encodeSessionId, type ExtensionActivation, type ExtensionContext } from "@seedagent/sdk";
+import { formatModelCatalog, getAvailablePool, readPoolSettings, resolvePoolModel } from "./model-pool.js";
 import { getSubagentContext, setSubagentContext } from "./ctx.js";
 import { loadSubagentsForAgent } from "./subagent-config-loader.js";
 import { getSubagentDefaultExtensions } from "./extension-mounts.js";
@@ -80,13 +81,14 @@ const EphemeralSubagentDef = Type.Object({
     name: Type.String({ description: "被创建的临时子代理名称/代号。仅在本次工具调用中生效，不会写入磁盘。" }),
     systemPrompt: Type.String({ description: "临时子代理的系统提示词。必须清楚写出它的角色、边界、产出格式；这是动态子代理最关键的字段。" }),
     description: Type.Optional(Type.String({ description: "可选的一句话用途说明，帮助模型理解这个临时子代理为什么存在。" })),
+    model: Type.Optional(Type.String({ description: "仅新建动态子代理：池内别名或完整 provider/modelId。省略时继承主会话当前模型。" })),
     thinkingLevel: Type.Optional(Type.String({ enum: [...ALL_THINKING_LEVELS], description: "可选思考程度（off/minimal/low/medium/high/xhigh/max）；未提供时按 父 session → 父 agent → 系统默认 顺序回退。" })),
 }, { additionalProperties: false });
 
 const AgentTarget = Type.Union([
     Type.String({ description: "要调用的本地【预设子代理】的名称或 ID (通常是在可用列表中返回的)" }),
     EphemeralSubagentDef
-], { description: "二选一：1) 预设子代理传字符串 ID/名称；2) 一次性临时子代理直接传对象 {name, systemPrompt, description?, thinkingLevel?}。" });
+], { description: "二选一：1) 预设子代理传字符串 ID/名称；2) 一次性临时子代理直接传对象 {name, systemPrompt, description?, model?, thinkingLevel?}。" });
 
 // NOTE: 不能用 Type.Union 做参数 schema（顶层 anyOf 会被 function calling API 拒绝），
 // 用 Type.Object + 运行时按 mode/action 校验字段组合。
@@ -138,12 +140,13 @@ function buildSubagentDescription(): string {
         "将任务委派给具有独立上下文的专属子代理。两种模式：前台（缺省，同步等待结果）/ 后台（mode:\"background\"，立即返回，完成后自动回传 [bg-subagent-report] 消息）。",
         "最简形态：{\"agent\":\"<子代理ID>\",\"message\":\"任务...\"}（mode/action 全省，前台执行）。",
         "动态子代理（无预设时内联配置）：{\"agent\":{\"name\":\"temp_worker\",\"systemPrompt\":\"...\"},\"message\":\"...\"}。",
+        "仅新建动态子代理可指定 agent.model。用户点名优先，按模型池说明选择；指定项不可用时报告并暂停该委派，未经同意不得替换或改用继承。",
         "并行 = 同一轮发多个前台调用（无需特殊参数）；串行 = 依次调用，自行把上一步结果写进下一个 message。",
         "恢复或继续前台子代理（action:\"resume\"，仅前台，fork 承接完整历史）：{\"action\":\"resume\"} 列出当前分支运行过的全部前台子代理及状态（running/completed/error/aborted/interrupted、是否无输出、续跑链）；{\"action\":\"resume\",\"session\":\"<子会话id>\",\"message\":\"...\"} 按 id 精确续跑或追问（每次前台返回末尾均附 session=<id>）；{\"action\":\"resume\",\"agent\":\"<标识>\",\"message\":\"...\"} 按名续跑（多候选时列出要求传 session）。不仅限错误/中止，已完成但未完整汇报或需要追问的前台子代理均可继续；沿用该子代理当前的模型/思考档，用量只统计续跑新增。",
         "后台模式（mode:\"background\"，长任务不阻塞当前对话）：{\"mode\":\"background\",\"agent\":\"<子代理ID>\",\"message\":\"任务...\"} 启动后台任务（action:\"spawn\" 可省）；name 可选——缺省自动编号 bg-1/bg-2…（返回文案与报告署名可见），每次 spawn 一个新任务（重复执行同一 prompt 互不干扰）；显式传 name（如 \"reader\"）= 长期持有一个工人：同 name 再次 spawn 幂等复用（消息投给它，有之前记忆，本次 agent 配置被忽略）。",
         "后台工人管理：{\"mode\":\"background\",\"action\":\"send\",\"name\":\"bg-1\",\"message\":\"追加消息\",\"followUp\":false} 追加消息（缺省 steer 加入当前工作；followUp:true 排在其当前回答之后——工人出错的续跑也用 send，它有完整记忆）；{\"action\":\"stop\",\"name\":\"bg-1\"} 停止其当前工作（会话保留，仍可 send）；{\"action\":\"status\"} 列出全部后台工人及状态。",
         "选择建议：需要结果才能继续当前推理用前台；任务耗时长、可并行、想继续对话用后台。收到 [bg-subagent-report] 输入时：若你正处于多步主线任务中途，先吸收报告内容并据此继续完成当前主线任务，最后统一向用户汇报；若当前已无其他待办则直接消化并告知用户。报告首行附（本轮输入：…）标注该报告回应的是哪条消息——若你最近 send 过消息而报告标注里没有它，说明这是更早轮次的产出，新消息的回答仍在途中，不要重复派活。",
-        "可用子代理以调用时校验为准：传错 id 时错误信息会列出全部可用预设子代理；也可在 agent 传 {name, systemPrompt, thinkingLevel?} 对象创建动态子代理。",
+        "可用子代理以调用时校验为准：传错 id 时错误信息会列出全部可用预设子代理；也可在 agent 传 {name, systemPrompt, model?, thinkingLevel?} 对象创建动态子代理。",
     ].join(" ");
 }
 
@@ -172,7 +175,7 @@ function coerceAgentTarget(value: AgentTargetValue, field: string): { value?: Ag
     const parsed = parseJsonString(trimmed, field, '{"name":"...","systemPrompt":"..."}（动态子代理）或 "预设子代理ID"（字符串）');
     if (parsed.error) return { error: parsed.error };
     if (!Value.Check(AgentTarget, parsed.parsed)) {
-        return { error: `${field} 解析后不是合法 agent。预设子代理应为字符串 ID；动态子代理应为 {name, systemPrompt, description?, thinkingLevel?}。` };
+        return { error: `${field} 解析后不是合法 agent。预设子代理应为字符串 ID；动态子代理应为 {name, systemPrompt, description?, model?, thinkingLevel?}。` };
     }
     return { value: parsed.parsed as AgentTargetValue };
 }
@@ -230,6 +233,11 @@ export function createSubagentTool(): ToolRegistration<typeof SubagentParams> {
 
             // 加载当前 agent 的所有子代理
             const subagents = loadSubagentsForAgent(parentAgentId);
+
+            async function prepareModel(target?: AgentTargetValue) {
+                if (!target || typeof target === "string" || target.model === undefined) return undefined;
+                return resolvePoolModel(target.model, await getAvailablePool());
+            }
 
             function resolveAgentId(agentTarget: Static<typeof AgentTarget>): string {
                 if (typeof agentTarget === "string") {
@@ -324,14 +332,14 @@ export function createSubagentTool(): ToolRegistration<typeof SubagentParams> {
                     const isError = result.exitCode !== 0 || result.stopReason === "error" || result.stopReason === "aborted";
                     if (isError) {
                         return {
-                            output: [{ type: "text", text: `恢复失败 (${result.agent}): ${appendRuntimeModelNote(errorMsg(result), result.model, result.subagentSessionId)}` }],
+                            output: [{ type: "text", text: `恢复失败 (${result.agent}): ${appendRuntimeModelNote(errorMsg(result), result.actualModelRef, result.subagentSessionId)}` }],
                             details: makeDetails("foreground", "resume")([result]),
                             isError: true,
                             usage: aggregateResultUsage([result]),
                         };
                     }
                     return {
-                        output: [{ type: "text", text: `已从 ${result.resumedFrom} 恢复续跑 (${result.agent})：\n${appendRuntimeModelNote(getFinalOutput(result.messages) || "(无输出)", result.model, result.subagentSessionId)}` }],
+                        output: [{ type: "text", text: `已从 ${result.resumedFrom} 恢复续跑 (${result.agent})：\n${appendRuntimeModelNote(getFinalOutput(result.messages) || "(无输出)", result.actualModelRef, result.subagentSessionId)}` }],
                         details: makeDetails("foreground", "resume")([result]),
                         usage: aggregateResultUsage([result]),
                     };
@@ -473,6 +481,7 @@ export function createSubagentTool(): ToolRegistration<typeof SubagentParams> {
                         subagents,
                         action,
                         agentId: resolvedAgentId,
+                        modelOverride: await prepareModel(agent.value),
                         name: params.name,
                         message: params.message,
                         parentSessionId,
@@ -551,19 +560,19 @@ export function createSubagentTool(): ToolRegistration<typeof SubagentParams> {
                     signal,
                     onUpdate,
                     parentSessionId,
-                    { api, context, slot: "single", emitTrace: (payload) => emitSubagentTrace(parentSessionId, payload) },
+                    { api, context, slot: "single", modelOverride: await prepareModel(agent.value), emitTrace: (payload) => emitSubagentTrace(parentSessionId, payload) },
                 );
                 const isError = result.exitCode !== 0 || result.stopReason === "error" || result.stopReason === "aborted";
                 if (isError) {
                     return {
-                        output: [{ type: "text", text: `前台执行失败 (${resolvedAgentId}): ${appendRuntimeModelNote(errorMsg(result), result.model, result.subagentSessionId)}` }],
+                        output: [{ type: "text", text: `前台执行失败 (${resolvedAgentId}): ${appendRuntimeModelNote(errorMsg(result), result.actualModelRef, result.subagentSessionId)}` }],
                         details: makeDetails("foreground", "spawn")([result]),
                         isError: true,
                         usage: aggregateResultUsage([result]),
                     };
                 }
                 return {
-                    output: [{ type: "text", text: appendRuntimeModelNote(getFinalOutput(result.messages) || "(无输出)", result.model, result.subagentSessionId) }],
+                    output: [{ type: "text", text: appendRuntimeModelNote(getFinalOutput(result.messages) || "(无输出)", result.actualModelRef, result.subagentSessionId) }],
                     details: makeDetails("foreground", "spawn")([result]),
                     usage: aggregateResultUsage([result]),
                 };
@@ -596,7 +605,9 @@ const subagentCatalog = section(
         const agentId = await getSubagentContext().sessions.readAgentId(input.read, context);
         if (!agentId) return undefined;
         const subagents = loadSubagentsForAgent(agentId);
-        if (subagents.length === 0) return undefined;
+        const settings = readPoolSettings();
+        const models = formatModelCatalog(settings, await getAvailablePool(settings));
+        if (subagents.length === 0) return models || undefined;
         // description 单行化：手编 YAML block scalar 可能带换行，会打断列表格式
         const lines = subagents.map((a) => `- "${a.id}"（${a.name}）：${String(a.description).replace(/\s*\n\s*/g, " ")}`);
         // 标题风格与 secret-vault 系统块对齐（tag:false，标题作为内容首行直出）
@@ -605,6 +616,7 @@ const subagentCatalog = section(
             "",
             "当前可用的预设子代理（subagent 工具的 agent 字段传 id 委派）：",
             ...lines,
+            ...(models ? ["", models] : []),
         ].join("\n");
     },
     { tag: false },

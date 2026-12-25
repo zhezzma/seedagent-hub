@@ -111,6 +111,20 @@ describe("runSingleAgent 无 v4 侧车双写 + 实时 SSE 轨迹推送（F18a）
         });
     });
 
+    it("replays the original slot even when the requested pool entry is no longer authorized", async () => {
+        const fixture = makeFakeApi({
+            agentId: "coder", scanFindsExisting: true,
+            children: [{ id: "child-1", settlement: { status: "done" }, entries: [
+                assistantEntry("e1", { role: "assistant", content: [{ type: "text", text: "original answer" }] }),
+            ] }],
+        });
+        const result = await runSingleAgent("coder", undefined, [subagent], "reviewer", "review", undefined,
+            undefined, undefined, "coder-1", { api: fixture.api, context: fixture.context, slot: "single",
+                modelOverride: { ok: false, message: "revoked" } });
+        expect(result.exitCode).toBe(0);
+        expect(JSON.stringify(result.messages)).toContain("original answer");
+    });
+
     it("不再写 DATA_DIR/subagents/ 侧车文件，但完整扇出 ext.subagent_trace 增量与终态", async () => {
         const { result, fixture } = await runForeground("coder-1");
 

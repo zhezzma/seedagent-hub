@@ -1,3 +1,4 @@
+import { installTestPool, workerProvider } from "./model-pool-fixture.js";
 /**
  * subagents 后台模式集成测试（官方 example 23 对位）：真实 Harness +
  * MemoryStorage + faux provider（路由式响应，消除父子请求顺序竞态）+ 本仓
@@ -232,6 +233,7 @@ async function openHarness(
     const models = createModels();
     const faux = fauxProvider();
     models.setProvider(faux.provider);
+    models.setProvider(workerProvider());
     faux.setResponses(routeResponses(routes, hangOnToolResult, options?.holdText));
 
     const registry = createRegistry();
@@ -337,6 +339,33 @@ describe("subagents 后台模式（真实 Harness，example 23 对位）", () =>
         if (dataRoot.startsWith(join(tmpdir(), "seedagent-bg-"))) {
             rmSync(dataRoot, { recursive: true, force: true });
         }
+    });
+
+    it.each(["Dev", "", "other/hidden"])('dynamic model "%s" selects a provider or rejects before creation', async model => {
+        installTestPool();
+        const call = fauxToolCall("subagent", {
+            mode: "background", agent: { name: "worker", systemPrompt: "test", model }, message: "test",
+        });
+        const fixture = await openHarness({ "start": fauxAssistantMessage([call], { stopReason: "toolUse" }) });
+        try {
+            const root = (await fixture.harness.conversation(fixture.rootId, CTX))!;
+            await (await root.submit({ type: "input", content: "start" }, CTX)).wait(CTX);
+            const id = (await findBackgroundChild(fixture)).id;
+            if (model === "Dev") {
+                expect(id).toBeDefined();
+                const child = (await fixture.harness.conversation(id!, CTX))!;
+                expect((await child.agent(CTX)).model).toEqual({ provider: "worker", modelId: "x/y" });
+                const details = await toolResultDetailsByText(fixture, "已在后台启动");
+                expect(details.results[0].selectedModelRef).toBe("worker/x/y");
+                expect(details.results[0].actualModelRef).toBeUndefined();
+            } else {
+                expect(id).toBeUndefined();
+                expect(JSON.stringify((await root.entries({}, 20, undefined, CTX)).items)).toContain("本次未创建子代理");
+                const bg = await fixture.harness.snapshot(BackgroundAgents, fixture.rootId, CTX);
+                expect(Object.keys(bg?.reporters ?? {})).toEqual([]);
+                expect(Object.keys(bg?.agents ?? {})).toEqual([]);
+            }
+        } finally { await fixture.close(); }
     });
 
     it("e2e：spawn（缺省 name 自动 bg-1）立即返回，报告自动回传并驱动新 run", async () => {
@@ -707,7 +736,7 @@ it("任务优先：重复执行同 prompt → bg-1/bg-2 各自报告；显式 na
             mode: "background", action: "spawn", agent: "researcher", name: "keeper", message: "写火山",
         }, { id: "call-dup-3" });
         const spawnNamedAgain = fauxToolCall("subagent", {
-            mode: "background", action: "spawn", agent: "researcher", name: "keeper", message: "再写一篇湖泊",
+            mode: "background", action: "spawn", agent: { name: "other", systemPrompt: "ignored", model: "unavailable" }, name: "keeper", message: "再写一篇湖泊",
         }, { id: "call-dup-4" });
         const fixture = await openHarness({
             "第一次": fauxAssistantMessage([spawnA], { stopReason: "toolUse" }),

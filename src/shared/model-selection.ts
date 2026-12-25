@@ -62,7 +62,7 @@ function catalogFromEntries(entries: unknown[]): ModelCatalogMap {
     return out;
 }
 
-function groupsFromEntries(entries: unknown[]): ModelGroupOption[] {
+export function groupsFromEntries(entries: unknown[]): ModelGroupOption[] {
     const out: ModelGroupOption[] = [];
     for (const item of entries as Array<{ provider?: unknown; models?: unknown }>) {
         if (typeof item?.provider !== "string") continue;

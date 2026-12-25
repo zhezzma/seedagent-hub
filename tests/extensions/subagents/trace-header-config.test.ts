@@ -139,4 +139,12 @@ describe("TraceHeaderConfig 与 trace-helpers 契约校验", () => {
         expect(helpersSrc).toContain("turns: typeof r.usage?.turns === \"number\" ? r.usage.turns : undefined");
         expect(helpersSrc).toContain("if (eventSessionKey && eventSessionKey !== sessionKey) return;");
     });
+
+    it("实际模型按宿主抽屉同款游标跟踪：重载先清空、最新一次拉取胜出、头部只读 meta.actualModelRef", () => {
+        expect(helpersSrc).toContain("advanceTraceModelCursor(");
+        expect(helpersSrc).toContain("if (offset === 0) observed.delete(tabId);");
+        expect(helpersSrc).toContain("seq === fetchSeq.get(tabId)");
+        expect(helpersSrc).not.toMatch(/observed\.get\([^)]*\)\?\.index/);
+        expect(headerSrc).toContain("?.actualModelRef");
+    });
 });

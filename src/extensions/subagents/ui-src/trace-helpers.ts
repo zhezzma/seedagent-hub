@@ -1,3 +1,4 @@
+import { reactive } from "vue";
 import {
     defineVueExtensionView,
     extractTraceTarget,
@@ -9,6 +10,7 @@ import {
 } from "@seedagent/sdk/ui";
 import TraceHeaderConfig from "./TraceHeaderConfig.vue";
 import BackgroundChildComposer from "./BackgroundChildComposer.vue";
+import { advanceTraceModelCursor, type TraceModelCursor } from "./trace-model-cursor";
 
 export {
     effectiveAgentStatus,
@@ -44,6 +46,15 @@ export function openSubagentTraceDrawer(
     const valid = rows.filter((r) => typeof r.subagentSessionId === "string" && r.subagentSessionId.trim());
     if (!valid.length) return;
 
+    // Per drawer, per child: the model of the newest assistant message the drawer is showing.
+    const observed = reactive(new Map<string, TraceModelCursor>());
+    const fetchSeq = new Map<string, number>();
+    function observe(tabId: string, offset: number, entries: unknown[], total?: number, reset = false) {
+        if (!valid.some(r => r.subagentSessionId === tabId)) return;
+        const seen = observed.get(tabId);
+        const next = advanceTraceModelCursor(seen, offset, entries, total, reset);
+        if (next !== seen && next) observed.set(tabId, next);
+    }
     const tabs: TraceDrawerTab[] = valid.map((r) => ({
         id: r.subagentSessionId!,
         label: r.bgName || r.agent || r.subagentSessionId!,
@@ -51,7 +62,7 @@ export function openSubagentTraceDrawer(
         status: r.status,
         agentName: r.agent,
         turns: typeof r.usage?.turns === "number" ? r.usage.turns : undefined,
-        meta: { sessionKey, subId: r.subagentSessionId!, ...(allowInteraction && r.bgName ? { background: true } : {}) },
+        meta: { sessionKey, subId: r.subagentSessionId!, get actualModelRef() { return observed.get(r.subagentSessionId!)?.ref; }, ...(allowInteraction && r.bgName ? { background: true } : {}) },
     }));
 
     ctx.ui.openTraceDrawer({
@@ -59,10 +70,15 @@ export function openSubagentTraceDrawer(
         tabs,
         activeTabId: activeSubId || tabs[0].id,
         fetchEntries: async (tabId, offset) => {
+            // Same rules as the host drawer: a reload from 0 clears the projection at once and only the newest fetch may apply.
+            const seq = (fetchSeq.get(tabId) ?? 0) + 1;
+            fetchSeq.set(tabId, seq);
+            if (offset === 0) observed.delete(tabId);
             const res = await ctx.api.ext<{ entries?: unknown[]; total?: number; status?: string; done?: boolean; turns?: number }>(
                 `/sessions/${encodeURIComponent(sessionKey)}/subagents/${encodeURIComponent(tabId)}?offset=${offset}`,
                 { silent: true },
             );
+            if (seq === fetchSeq.get(tabId) && Array.isArray(res?.entries)) observe(tabId, offset, res.entries, res.total, offset === 0);
             return {
                 entries: Array.isArray(res?.entries) ? res.entries : [],
                 total: typeof res?.total === "number" ? res.total : undefined,
@@ -86,6 +102,7 @@ export function openSubagentTraceDrawer(
                 } | undefined;
                 const subId = p?.subId;
                 if (!subId) return;
+                if (Array.isArray(p.entries) && typeof p.baseOffset === "number") observe(subId, p.baseOffset, p.entries, p.total);
                 onDelta(subId, {
                     entries: Array.isArray(p?.entries) ? p.entries : undefined,
                     baseOffset: typeof p?.baseOffset === "number" ? p.baseOffset : undefined,

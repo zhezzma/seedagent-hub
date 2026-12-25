@@ -49,7 +49,8 @@ const submittedAction = computed(() => {
 const cardAborted = computed(() => props.state === "error" && isToolCardAborted(props.result, props.errorMessage));
 const fallbackTask = computed(() => extractSubagentTask(props.args));
 
-const rawRows = computed<AgentRowLike[]>(() => {
+type ModelRow = AgentRowLike & { selectedModelRef?: string; actualModelRef?: string };
+const rawRows = computed<ModelRow[]>(() => {
     const valid = extractAgentTraceResults(props.details);
     if (valid.length === 0) return [];
     const singleFallbackTask = valid.length === 1 ? fallbackTask.value : "";
@@ -213,6 +214,11 @@ function openRowTrace(row?: AgentRowLike) {
                         </span>
                         <EyeIcon v-if="row.subagentSessionId" class="w-3.5 h-3.5 opacity-50" />
                     </div>
+                </div>
+                <div v-if="row.selectedModelRef || (!isBackground && row.actualModelRef)"
+                    class="flex flex-wrap gap-x-3 gap-y-1 pl-5 text-[11px] text-base-content/70 break-all">
+                    <span v-if="row.selectedModelRef">{{ tr("创建模型", "Selected") }}: {{ row.selectedModelRef }}</span>
+                    <span v-if="!isBackground && row.actualModelRef">{{ tr("实际模型", "Actual") }}: {{ row.actualModelRef }}</span>
                 </div>
                 <!-- 移动端副行：承载续跑来源、运行中工具名与任务摘要，避免在窄屏被挤成 0px -->
                 <div v-if="row.resumedFrom || (row.status === 'tool_running' && row.currentTool) || row.task"

@@ -1,3 +1,4 @@
+import { installTestPool } from "./model-pool-fixture.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { loadSubagentsForAgentMock, runSingleAgentMock, loadDefaultExtensionsMock } = vi.hoisted(() => ({
@@ -88,6 +89,13 @@ describe("subagent tool parameter coercion（官方 execute(args, api, context) 
         vi.clearAllMocks();
         loadSubagentsForAgentMock.mockReturnValue([]);
         runSingleAgentMock.mockResolvedValue(successResult());
+    });
+
+    it.each([true, false])("resolves a qualified dynamic model (JSON: %s)", async json => {
+        installTestPool();
+        const agent = { name: "a", systemPrompt: "test", model: "dev" };
+        await createSubagentTool().execute({ agent: json ? JSON.stringify(agent) : agent, message: "test" }, fakeApi(), CTX);
+        expect(runSingleAgentMock.mock.calls[0]?.[9]?.modelOverride).toEqual({ ok: true, provider: "worker", model: "x/y" });
     });
 
     it("single 模式会解析 stringified agent 对象", async () => {

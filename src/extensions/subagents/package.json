@@ -37,6 +37,14 @@
         "src": "./ui-src/bg-agents-bar.ts"
       },
       {
+        "id": "model-mentions",
+        "slot": "headless",
+        "mode": "bundle",
+        "order": 10,
+        "entry": "./ui/model-mentions.mjs",
+        "src": "./ui-src/model-mentions.ts"
+      },
+      {
         "id": "subagent-report",
         "slot": "message-block",
         "match": {

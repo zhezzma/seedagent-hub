@@ -1,3 +1,4 @@
+import { installTestPool } from "./model-pool-fixture.js";
 /**
  * subagents 扩展官方形态契约测试（pi-durable 1.0.0，Task 11c 复活）：
  *  - `export const extension`（defineExtension 五字段之 name/tools/sections）：
@@ -144,6 +145,21 @@ describe("subagent-catalog section（父会话可用子代理列表注入）", (
     }
 
     const catalog = () => extension.sections!.find((s) => s.key === "subagent-catalog")!;
+
+    it("exposes authorized models without presets and includes only used tag guidance once", async () => {
+        const config = installTestPool();
+        const render = () => catalog().render(fakeInput({ hasSubagentTool: true, agentId: "coder" }), CTX);
+        const text = await render();
+        expect(text).toContain("worker/x/y");
+        expect(text).toContain("worker/b");
+        expect(text).not.toContain("hidden");
+        expect(text?.match(/按现有规范 补测试/g)).toHaveLength(1);
+        expect(text).not.toContain("深度推理");
+        const saved = config.get();
+        Object.assign(config, { get: () => ({ ...saved, autoSelectModel: false }) });
+        expect(await render()).toContain("Dev");
+        expect(await render()).not.toContain("按现有规范");
+    });
 
     it("subagent 工具不在场 → undefined（子代理会话/fork 会话不注入列表）", async () => {
         loadSubagentsMock.mockReturnValue([{ id: "reviewer", name: "R", description: "d" } as never]);

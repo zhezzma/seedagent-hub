@@ -21,6 +21,7 @@ const props = defineProps<{ tab: TraceDrawerTab }>();
 const ctx = useHostContext();
 const tr = (zh: string, en: string) => pickLocaleText(ctx.locale, { zh, en });
 
+const actualModelRef = computed(() => (props.tab?.meta as { actualModelRef?: string } | undefined)?.actualModelRef);
 const availableModels = useAvailableModels(ctx);
 const runtimeConfig = ref<SubagentRuntimeConfig | null>(null);
 const configError = ref("");
@@ -153,6 +154,7 @@ watch(configKey, (key) => {
             @select="onThinkingLevelSelect"
         />
 
+        <span v-if="actualModelRef" class="break-all text-base-content/70">{{ tr("实际模型", "Actual") }}: {{ actualModelRef }}</span>
         <span v-if="configError" class="text-error truncate max-w-[240px]" :title="configError">
             {{ configError }}
         </span>

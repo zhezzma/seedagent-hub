@@ -13,6 +13,14 @@ const { state } = vi.hoisted(() => ({
     },
 }));
 
+const entry = { provider: 'p', model: 'x/y', alias: 'Dev', enabled: true, tags: ['coding'] };
+const groups = [{ provider: 'p', models: ['x/y', 'b'] }];
+let stored: Record<string, unknown>;
+let authorized: typeof groups;
+let offline: boolean;
+let writes: number;
+const put = (body: object) => buildApp().request('/api/extensions/subagents/settings', { method: 'PUT', body: JSON.stringify(body) });
+
 function buildApp(): Hono {
     const app = new Hono();
     app.route("/api/extensions/subagents", createSubagentSettingsRoutes());
@@ -21,6 +29,10 @@ function buildApp(): Hono {
 
 describe("subagents settings routes", () => {
     beforeEach(() => {
+        stored = {};
+        authorized = groups;
+        offline = false;
+        writes = 0;
         state.disabledExtensions = [];
         state.storedDefaultExtensions = [];
         state.storedDeliveryMode = undefined;
@@ -30,14 +42,24 @@ describe("subagents settings routes", () => {
             id: "subagents",
             log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
             paths: { logsDir: "/tmp/seedagent-settings-routes-logs" },
+            models: {
+                listCatalog: async () => [...groups, { provider: 'other', models: ['x/y'] }],
+                listAuthorizedCatalog: async ({ type }: { type: string }) => {
+                    if (offline) throw new Error('offline');
+                    return type === 'chat' ? authorized : [];
+                },
+            },
             config: {
                 get: () => ({
+                    ...stored,
                     defaultExtensions: state.storedDefaultExtensions,
                     backgroundDeliveryMode: state.storedDeliveryMode,
                     stallTimeoutMinutes: state.storedStallTimeoutMinutes,
                 }),
                 update: (updater: (cur: Record<string, unknown>) => Record<string, unknown>) => {
-                    const next = updater({
+                    writes++;
+                    const next = stored = updater({
+                        ...stored,
                         defaultExtensions: state.storedDefaultExtensions,
                         backgroundDeliveryMode: state.storedDeliveryMode,
                         stallTimeoutMinutes: state.storedStallTimeoutMinutes,
@@ -63,6 +85,39 @@ describe("subagents settings routes", () => {
                 },
             },
         } as unknown as ExtensionContext);
+    });
+
+    it('preserves omitted fields and exposes only enabled authorized models to mentions', async () => {
+        const read = async (path: string) => (await (await buildApp().request(`/api/extensions/subagents/${path}`)).json()).payload;
+        expect(await read('settings')).toMatchObject({ autoSelectModel: true, modelPool: [], customTags: [], tagDescriptionOverrides: {},
+            modelGroups: [{ provider: 'p' }], unavailableGroups: [{ provider: 'other' }] });
+        const rows = [entry, { ...entry, model: 'b', alias: 'off', enabled: false }];
+        expect((await put({ modelPool: rows, defaultExtensions: ['Tasklist'], autoSelectModel: false })).status).toBe(200);
+        expect(writes).toBe(1);
+        await put({ stallTimeoutMinutes: 5 });
+        expect(await read('settings')).toMatchObject({ autoSelectModel: false, modelPool: rows, defaultExtensions: ['tasklist'] });
+        expect(await read('model-pool')).toEqual({ models: [{ provider: 'p', model: 'x/y', alias: 'Dev' }] });
+        authorized = [];
+        expect(await read('model-pool')).toEqual({ models: [] });
+        expect((await put({ modelPool: rows })).status).toBe(200);
+        offline = true;
+        expect((await put({ modelPool: [{ ...entry, enabled: false }] })).status).toBe(200);
+        expect((await put({ modelPool: [entry] })).status).toBe(400);
+        expect((await put({ modelPool: [] })).status).toBe(200);
+    });
+
+    it('rejects invalid rows and dangling custom tags before writing unrelated fields', async () => {
+        const customTags = [{ id: 'doc', name: '文档' }];
+        expect((await put({ customTags, modelPool: [{ ...entry, tags: ['doc'] }] })).status).toBe(200);
+        for (const patch of [
+            { customTags: [] }, { customTags: [{ id: 'doc', name: '编程开发' }] }, { tagDescriptionOverrides: { doc: 'x' } },
+            { modelPool: [entry, { ...entry, alias: 'other' }] }, { autoSelectModel: 'false' },
+            { modelPool: [entry, { ...entry, model: 'b', alias: '  dev ' }] },
+            ...[{ provider: 'other' }, { model: '' }, { alias: 'p/b' }, { tags: ['missing'] }, { enabled: 1 }]
+                .map(change => ({ modelPool: [{ ...entry, ...change }] })),
+        ]) expect((await put({ ...patch, backgroundDeliveryMode: 'followUp' })).status, JSON.stringify(patch)).toBe(400);
+        expect(writes).toBe(1);
+        expect(state.storedDeliveryMode).toBeUndefined();
     });
 
     it("GET /settings returns mountable extensions excluding disabled and no-subsession entries", async () => {

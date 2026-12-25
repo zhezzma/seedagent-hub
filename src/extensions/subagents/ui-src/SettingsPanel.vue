@@ -3,6 +3,10 @@ import { computed, onMounted, ref } from "vue";
 import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
 import ExtensionSettingsShell from "../../../shared/ui/ExtensionSettingsShell.vue";
 
+import ModelPoolEditor from "./ModelPoolEditor.vue";
+import { firstIncompleteRow, newPoolRow, serializeRows, type PoolDraft } from "./model-pool-editor";
+import type { PoolCatalog, PoolSettings } from "../model-pool-types";
+
 type BackgroundDeliveryMode = "steer" | "followUp";
 
 interface MountableExtension {
@@ -10,7 +14,7 @@ interface MountableExtension {
     name: string;
 }
 
-interface SubagentSettingsPayload {
+interface SubagentSettingsPayload extends PoolCatalog, PoolSettings {
     availableExtensions: MountableExtension[];
     defaultExtensions: string[];
     backgroundDeliveryMode: BackgroundDeliveryMode;
@@ -34,6 +38,9 @@ const stallTimeoutInput = ref<string | number>("");
 const defaultStallTimeoutMinutes = ref(10);
 const filterQuery = ref("");
 const savedSnapshot = ref("");
+const catalog = ref<PoolCatalog>({ modelGroups: [], unavailableGroups: [], builtinTags: [] });
+const pool = ref<PoolDraft>({ autoSelectModel: true, customTags: [], tagDescriptionOverrides: {}, modelPool: [] });
+const poolPayload = computed(() => ({ ...pool.value, modelPool: serializeRows(pool.value.modelPool) }));
 
 const filteredExtensions = computed(() => {
     const q = filterQuery.value.trim().toLowerCase();
@@ -45,6 +52,7 @@ const filteredExtensions = computed(() => {
 
 function currentSnapshot(): string {
     return JSON.stringify({
+        ...poolPayload.value,
         defaultExtensions: [...defaultExtensions.value].sort(),
         backgroundDeliveryMode: backgroundDeliveryMode.value,
         stallTimeoutInput: String(stallTimeoutInput.value ?? "").trim(),
@@ -65,6 +73,9 @@ function applyPayload(data: SubagentSettingsPayload) {
         data.stallTimeoutMinutes === null || data.stallTimeoutMinutes === undefined
             ? ""
             : String(data.stallTimeoutMinutes);
+    const { modelGroups, unavailableGroups, builtinTags, autoSelectModel, customTags, tagDescriptionOverrides, modelPool } = data;
+    catalog.value = { modelGroups, unavailableGroups, builtinTags };
+    pool.value = { autoSelectModel, customTags, tagDescriptionOverrides, modelPool: modelPool.map(newPoolRow) };
     savedSnapshot.value = currentSnapshot();
 }
 
@@ -108,6 +119,12 @@ async function loadSettings() {
 
 async function saveSettings() {
     if (saving.value) return;
+    const missing = firstIncompleteRow(pool.value.modelPool);
+    if (missing) {
+        statusKind.value = "error";
+        statusMessage.value = tr(`请为第 ${missing} 行选择模型或移除该行`, `Select a model for row ${missing} or remove it`);
+        return;
+    }
     const rawStall = String(stallTimeoutInput.value ?? "").trim();
     let stallTimeoutMinutes: number | null = null;
     if (rawStall !== "") {
@@ -129,6 +146,7 @@ async function saveSettings() {
         const data = await ctx.api.ext<SubagentSettingsPayload>("/settings", {
             method: "PUT",
             body: {
+                ...poolPayload.value,
                 defaultExtensions: defaultExtensions.value,
                 backgroundDeliveryMode: backgroundDeliveryMode.value,
                 stallTimeoutMinutes,
@@ -162,6 +180,9 @@ onMounted(() => {
         @retry="loadSettings"
         @save="saveSettings"
     >
+        <ModelPoolEditor v-model="pool" :catalog="catalog" />
+        <div class="divider my-0" />
+
         <!-- 动态子代理默认扩展集 -->
         <section class="space-y-2">
             <div class="flex items-center justify-between gap-2">

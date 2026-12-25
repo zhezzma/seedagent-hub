@@ -31,6 +31,7 @@
  *   提示词；fork 的 profile 带 resumedFrom 链；与创建路径共用 driveChildToSettle
  *   驱动核心（看门狗/实时推送/终态判定），见 runResumedAgent。
  */
+import type { ModelSelectionResult } from "../../shared/model-selection.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { AgentState, AgentChange, ConversationHandle, ConversationId, EntryId, EntryRecord, RunFailure, TaskId, ToolExecutionApi, Tx } from "@earendil-works/pi-durable";
 import { AgentDoc, configure, InboxDoc, LiveDoc, type InboxState, type LiveState } from "@earendil-works/pi-durable";
@@ -401,6 +402,7 @@ export function resolveSubagentRuntimeConfig(
     parentAgentId: string,
     subagent: SubagentConfig,
     parentSession?: ParentSessionModel,
+    override?: ModelSelectionResult,
 ): { config: AgentConfig; resolvedLevel: string | undefined } {
     const parentConfig = loadParentConfig(parentAgentId);
     const wd = parentConfig?.workspaceDir;
@@ -451,6 +453,10 @@ export function resolveSubagentRuntimeConfig(
     // 覆盖模型（如果 subagent 指定了）
     if (subagent.model) {
         config.defaultModel = subagent.model;
+    }
+    if (override?.ok) {
+        config.defaultProvider = override.provider;
+        config.defaultModel = override.model;
     }
 
     // 覆盖思考程度（如果 subagent 指定了）
@@ -724,6 +730,7 @@ function pushStatusLine(
 
 /** 前台运行依赖（durable 工具执行面；由工具 execute 闭包注入）。 */
 export interface SubagentRunDeps {
+    modelOverride?: ModelSelectionResult;
     /** 发起调用的工具任务的执行 API（commit/scan/conversation/details/output）。 */
     api: ToolExecutionApi;
     /** 工具调用上下文（abort 级联信号 + 操作上下文）。 */
@@ -1079,6 +1086,7 @@ export async function driveChildToSettle(p: ChildRunCoreParams): Promise<void> {
                     if (msg.usage) addUsageToStats(currentResult.usage, msg.usage);
                     // 运行模型取末条 assistant：中途换模型后如实反映，不破模板初值兑底（无 assistant 时保留）
                     if (msg.model) currentResult.model = msg.model;
+                    currentResult.actualModelRef = msg.provider && msg.model ? `${msg.provider}/${msg.model}` : undefined;
                     if (msg.stopReason) currentResult.stopReason = msg.stopReason;
                     if (msg.stopReason === "error" && msg.errorMessage) {
                         currentResult.errorMessage = msg.errorMessage;
@@ -1607,9 +1615,10 @@ export async function runResumedAgent(
             // 必须在整份复制之后，否则复制会把刚写的值盖掉
             await refreshSubagentInstructions(tx, fork.id, forkSkills, { installedExtensions, excludedExtensions, ctx });
             // 草稿代理的嵌套值（model）在提交 settle 后不可读，出事务前深拷贝脱离
-            return { forkId: fork.id, model: structuredCloneJSON(forkAgentState.model) };
+            return { forkId: fork.id, model: structuredCloneJSON(forkAgentState.model), created: true };
         }, ctx);
 
+        if (forked.created && forked.model) currentResult.selectedModelRef = `${forked.model.provider}/${forked.model.modelId}`;
         await driveChildToSettle({
             api,
             ctx,
@@ -1957,7 +1966,9 @@ export async function runSingleAgent(
 
     try {
         // 1. 幂等找/建子会话 + 同事务配置（官方前台模式核心事务；单次读父配置 + 单次 normalizeThinkingLevel）
-        const { config, resolvedLevel } = resolveSubagentRuntimeConfig(parentAgentId, subagent, parentSession);
+        const { config, resolvedLevel } = resolveSubagentRuntimeConfig(
+            parentAgentId, subagent, parentSession, deps.modelOverride,
+        );
         currentResult.status = "thinking";
 
         const installedExtensions = resolveInstalledExtensions(api);
@@ -1966,7 +1977,7 @@ export async function runSingleAgent(
         // 创建时定格（rerun/复用分支不重写；send/复用/resume 边界刷新见 refreshSubagentInstructions）。
         const subagentSkills = await loadSubagentSkills(parentAgentId, normalizeSubagentSkillsPolicy(subagent.skills));
 
-        const childId = await api.commit(async (tx) => {
+        const creation = await api.commit(async (tx) => {
             // 幂等找：本工具任务名下、profile.slot 匹配的子会话（replay/rerun 复用）。
             // scan 命中的必是本扩展创建的子会话（profile 文档已在场，无新建副作用）；
             // 单次调用任务项上限 8（MAX_PARALLEL_TASKS），50 条/页绰绰有余，仍带翻页兜底。
@@ -1984,7 +1995,8 @@ export async function runSingleAgent(
                 scanCursor = page.next;
                 if (scanCursor === undefined) break;
             }
-            if (found !== undefined) return found;
+            if (found !== undefined) return { childId: found, replay: true };
+            if (deps.modelOverride?.ok === false) return { error: deps.modelOverride.message };
 
             // 建：ownership 归属本工具任务（abort 级联的 owner 边沿）+ 身份/配置同事务落位。
             // createConversation 内建 createAgent：task-owned 子会话复制父会话 agent
@@ -2010,9 +2022,13 @@ export async function runSingleAgent(
                 model: change.model ?? childAgent.model,
             });
             await configure(tx, child.id, { ...change, instructions });
-            return child.id;
+            const selected = childAgent.model;
+            return { childId: child.id, selectedModelRef: selected && `${selected.provider}/${selected.modelId}` };
         }, ctx);
 
+        if (creation.childId === undefined) throw new Error(creation.error);
+        const { childId } = creation;
+        currentResult.selectedModelRef = creation.selectedModelRef;
         // 子会话 run 驱动核心：details 报告/看门狗轮询/提交等待/收集/终态判定
         await driveChildToSettle({
             api,

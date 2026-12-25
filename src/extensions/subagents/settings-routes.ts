@@ -1,14 +1,13 @@
 import { Hono, type Context } from "hono";
 import { fail, reply } from "@seedagent/sdk";
-import { parseJsonBody } from "../../shared/model-selection.js";
+import { groupsFromEntries, listAuthorizedModelGroups, parseJsonBody, type ModelGroupOption } from "../../shared/model-selection.js";
+import { builtinTags, getAvailablePool, modelRefs, parsePoolSettings, readPoolSettings } from "./model-pool.js";
+import { normalizeExtensionIdList } from "./subagent-config-loader.js";
 import { getSubagentContext, normalizeExtensionIdSet } from "./ctx.js";
 import {
     getSubagentBackgroundDeliveryMode,
     getSubagentDefaultExtensions,
     getSubagentStallTimeoutMinutes,
-    setSubagentBackgroundDeliveryMode,
-    setSubagentDefaultExtensions,
-    setSubagentStallTimeoutMinutes,
     DEFAULT_STALL_TIMEOUT_MINUTES,
     type BackgroundDeliveryMode,
 } from "./extension-mounts.js";
@@ -62,16 +61,29 @@ function parseStallTimeoutMinutes(
 export function createSubagentSettingsRoutes(): Hono {
     const app = new Hono();
 
-    app.get("/settings", async (c: Context) => {
-        const availableExtensions = await listMountableExtensions();
+    const authorized = () => listAuthorizedModelGroups(getSubagentContext().models, { type: "chat" });
+    async function settings(groups: ModelGroupOption[]) {
+        const models = getSubagentContext().models;
+        const allowed = modelRefs(groups);
+        const catalog = await models.listCatalog({ type: "chat" }).then(groupsFromEntries).catch(() => []);
+        const unavailableGroups = catalog.map(({ provider, models }) => ({
+            provider, models: models.filter(m => !allowed.has(`${provider}/${m.id}`)),
+        })).filter(group => group.models.length);
         const stallTimeoutMinutes = getSubagentStallTimeoutMinutes();
-        return reply(c, {
-            availableExtensions,
+        return {
+            ...readPoolSettings(), builtinTags, modelGroups: groups, unavailableGroups,
+            availableExtensions: await listMountableExtensions(),
             defaultExtensions: getSubagentDefaultExtensions(),
             backgroundDeliveryMode: getSubagentBackgroundDeliveryMode(),
             stallTimeoutMinutes: stallTimeoutMinutes ?? null,
             defaultStallTimeoutMinutes: DEFAULT_STALL_TIMEOUT_MINUTES,
-        });
+        };
+    }
+
+    app.get("/settings", async c => reply(c, await settings(await authorized())));
+    app.get("/model-pool", async c => {
+        const pool = await getAvailablePool();
+        return reply(c, { models: pool.map(({ provider, model, alias }) => ({ provider, model, alias })) });
     });
 
     app.put("/settings", async (c: Context) => {
@@ -102,26 +114,27 @@ export function createSubagentSettingsRoutes(): Hono {
             return fail(c, parsedStall.message, 400);
         }
 
-        // 所有校验通过后再原子写入，避免非法字段导致部分变更落盘
-        if (rawExtensions !== undefined) {
-            setSubagentDefaultExtensions(rawExtensions);
-        }
-        if (parsedMode !== undefined) {
-            setSubagentBackgroundDeliveryMode(parsedMode);
-        }
-        if (parsedStall?.ok) {
-            setSubagentStallTimeoutMinutes(parsedStall.value);
-        }
+        const groups = await authorized();
+        const patch: Record<string, unknown> = {};
+        if (rawExtensions !== undefined) patch.defaultExtensions = normalizeExtensionIdList(rawExtensions);
+        if (parsedMode !== undefined) patch.backgroundDeliveryMode = parsedMode;
+        if (parsedStall?.ok) patch.stallTimeoutMinutes = parsedStall.value;
 
-        const availableExtensions = await listMountableExtensions();
-        const updatedStall = getSubagentStallTimeoutMinutes();
-        return reply(c, {
-            availableExtensions,
-            defaultExtensions: getSubagentDefaultExtensions(),
-            backgroundDeliveryMode: getSubagentBackgroundDeliveryMode(),
-            stallTimeoutMinutes: updatedStall ?? null,
-            defaultStallTimeoutMinutes: DEFAULT_STALL_TIMEOUT_MINUTES,
-        });
+        // Await the host before reading current bindings, then validate and commit without yielding.
+        const previous = readPoolSettings();
+        if (Object.keys(previous).some(key => Object.hasOwn(body, key))) {
+            const next = parsePoolSettings({ ...previous, ...body });
+            if (!next.ok) return fail(c, next.message, 400);
+            const allowed = modelRefs(groups);
+            for (const row of next.value.modelPool) {
+                if (allowed.has(`${row.provider}/${row.model}`)) continue;
+                const old = previous.modelPool.find(m => m.provider === row.provider && m.model === row.model);
+                if (!old || (row.enabled && !old.enabled)) return fail(c, `模型不可用：${row.provider}/${row.model}`, 400);
+            }
+            Object.assign(patch, next.value);
+        }
+        if (Object.keys(patch).length) getSubagentContext().config.update(current => ({ ...current, ...patch }));
+        return reply(c, await settings(groups));
     });
 
     return app;

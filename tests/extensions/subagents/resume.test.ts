@@ -16,6 +16,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@seedagent/sdk";
 import { setSubagentContext } from "@/extensions/subagents/ctx.js";
+import { getSubagentContext } from "@/extensions/subagents/ctx.js";
+import { installTestPool } from "./model-pool-fixture.js";
 
 const { getAgentMock } = vi.hoisted(() => ({ getAgentMock: vi.fn() }));
 
@@ -157,6 +159,7 @@ function seedWorkspace(): string {
 
 interface Fixture {
     faux: ReturnType<typeof fauxProvider>;
+    worker: ReturnType<typeof fauxProvider>;
     harness: InstanceType<typeof Harness>;
     rootId: ConversationId;
     close: () => Promise<void>;
@@ -167,6 +170,9 @@ async function openHarness(responses: FauxResponseStep[], fauxModels?: FauxModel
     const faux = fauxProvider(fauxModels ? { models: fauxModels } : {});
     models.setProvider(faux.provider);
     faux.setResponses(responses);
+    // 模型池用例的第二个提供商（worker/x/y）；其余用例不会请求它
+    const worker = fauxProvider({ provider: "worker", api: "worker-api", models: [{ id: "x/y" }] });
+    models.setProvider(worker.provider);
 
     const registry = createRegistry();
     registry.install(extension);
@@ -186,6 +192,7 @@ async function openHarness(responses: FauxResponseStep[], fauxModels?: FauxModel
     }, CTX);
     return {
         faux,
+        worker,
         harness,
         rootId: root.id,
         close: async () => { await harness.close(CTX); },
@@ -224,7 +231,7 @@ async function findAssistantByText(
     harness: InstanceType<typeof Harness>,
     convId: ConversationId,
     needle: string,
-): Promise<{ model?: string } | undefined> {
+): Promise<{ model?: string; provider?: string } | undefined> {
     const conv = (await harness.conversation(convId, CTX))!;
     const page = await conv.entries({}, 50, undefined, CTX);
     return page.items.flatMap((e) => e.model ?? []).find((m: any) => {
@@ -233,7 +240,7 @@ async function findAssistantByText(
             : (Array.isArray(m.content) ? m.content : [])
                 .filter((c: any) => c.type === "text").map((c: any) => c.text ?? "").join("");
         return text.includes(needle);
-    });
+    }) as { model?: string; provider?: string } | undefined;
 }
 
 describe("subagents 恢复续跑（action:\"resume\"）", () => {
@@ -835,6 +842,56 @@ describe("subagents 恢复续跑（action:\"resume\"）", () => {
             expect(forkAgentState?.thinkingLevel).toBe("high");
         } finally {
             await fixture.close();
+        }
+    }, 30_000);
+
+    it("动态子代理：池别名改绑并撤销旧模型授权后 resume，仍按源子会话模型续跑且不重新选模", async () => {
+        const ctx = getSubagentContext();
+        const previous = { models: ctx.models, config: ctx.config };
+        installTestPool();
+        let fixture: Fixture | undefined;
+        try {
+            fixture = await openHarness([
+                fauxAssistantMessage([fauxToolCall("subagent", { agent: { name: "pool_worker", systemPrompt: "test", model: "Dev" }, message: "池内任务" }, { id: "call-p1" })], { stopReason: "toolUse" }),
+                fauxAssistantMessage(fauxText("收到失败")),
+                fauxAssistantMessage([fauxToolCall("subagent", { action: "resume", agent: "pool_worker" }, { id: "call-p2" })], { stopReason: "toolUse" }),
+                fauxAssistantMessage(fauxText("父：续跑结果已收到")),
+            ]);
+            fixture.worker.setResponses([
+                fauxAssistantMessage([fauxText("(未产出)")], { stopReason: "error", errorMessage: "429 too many requests" }),
+                fauxAssistantMessage(fauxText("按源模型续跑完成。")),
+            ]);
+            await (await fixture.harness.conversation(fixture.rootId, CTX))!
+                .submit({ type: "input", content: "委派任务" }, CTX)
+                .then((s) => s.wait(CTX));
+            await fixture.harness.waitForIdle(CTX);
+            const sourceId = (await listNonRootConversations(fixture.harness, fixture.rootId))[0];
+            expect((await fixture.harness.snapshot(AgentDoc, sourceId, CTX))?.model).toMatchObject({ provider: "worker", modelId: "x/y" });
+
+            // 别名 Dev 改绑到另一个模型，且 x/y 不再授权：resume 若重新解析就会失败或换模
+            Object.assign(ctx, {
+                models: { ...ctx.models, listAuthorizedCatalog: async () => [{ provider: "worker", models: ["b"] }] },
+                config: { ...ctx.config, get: () => ({ modelPool: [{ provider: "worker", model: "b", enabled: true, alias: "Dev", tags: [] }] }) },
+            });
+            await (await fixture.harness.conversation(fixture.rootId, CTX))!
+                .submit({ type: "input", content: "恢复子代理" }, CTX)
+                .then((s) => s.wait(CTX));
+            await fixture.harness.waitForIdle(CTX);
+
+            const nonRoot = await listNonRootConversations(fixture.harness, fixture.rootId);
+            expect(nonRoot).toHaveLength(2);
+            const forkId = nonRoot.find((id) => String(id) !== String(sourceId))!;
+            expect((await fixture.harness.snapshot(AgentDoc, forkId, CTX))?.model).toMatchObject({ provider: "worker", modelId: "x/y" });
+            expect(await findAssistantByText(fixture.harness, forkId, "按源模型续跑完成")).toMatchObject({ provider: "worker", model: "x/y" });
+            const results = await readToolResults(fixture.harness, fixture.rootId);
+            expect(results).toHaveLength(2);
+            for (const result of results) {
+                expect((result.details as { results?: Array<Record<string, unknown>> })?.results?.[0])
+                    .toMatchObject({ selectedModelRef: "worker/x/y", actualModelRef: "worker/x/y" });
+            }
+        } finally {
+            await fixture?.close();
+            Object.assign(ctx, previous);
         }
     }, 30_000);
 

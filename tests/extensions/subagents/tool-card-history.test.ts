@@ -19,6 +19,20 @@ async function renderCard(mode: "background" | "single", action: string, state: 
 }
 
 describe("background submission tool-card snapshots", () => {
+    it("distinguishes creation, actual response and missing historical metadata", async () => {
+        const render = (mode: string, extra: object) => renderToString(createSSRApp(SubagentToolCard, {
+            toolName: "subagent", state: "success", args: { agent: { model: "obsolete" } },
+            details: { mode, action: "spawn", results: [{ agent: "w", status: "completed", subagentSessionId: "42", ...extra }] },
+        }));
+        const refs = { selectedModelRef: "p/a", actualModelRef: "q/b" };
+        const fg = await render("foreground", refs);
+        expect(fg).toContain("p/a");
+        expect(fg).toContain("q/b");
+        const bg = await render("background", refs);
+        expect(bg).toContain("p/a");
+        expect(bg).not.toContain("q/b");
+        expect(await render("foreground", { model: "old" })).not.toMatch(/obsolete|实际模型|创建模型/);
+    });
     it("does not show an accepted background spawn or send as a live running task", async () => {
         const spawn = await renderCard("background", "spawn", "success");
         expect(spawn).toContain("subagent: background-worker 已启动");
