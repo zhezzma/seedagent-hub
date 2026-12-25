@@ -175,9 +175,14 @@ onBeforeUnmount(() => {
                             <button type="button" class="btn btn-ghost btn-xs" @click="togglePin(app)">
                                 {{ app.pinned ? t("取消置顶", "Unpin") : t("置顶", "Pin") }}
                             </button>
-                            <button type="button" class="btn btn-ghost btn-xs gap-1" @click="openAiEdit(app)">
-                                <SparklesIcon class="w-4 h-4 text-primary" />
-                                <span>{{ t("AI 改", "AI Edit") }}</span>
+                            <button
+                                type="button"
+                                class="btn btn-ghost btn-xs btn-square text-base-content"
+                                :title="t('AI 改', 'AI Edit')"
+                                :aria-label="t('AI 改', 'AI Edit')"
+                                @click="openAiEdit(app)"
+                            >
+                                <SparklesIcon class="w-4 h-4" aria-hidden="true" />
                             </button>
                             <button
                                 type="button"

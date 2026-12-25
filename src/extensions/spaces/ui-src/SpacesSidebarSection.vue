@@ -377,7 +377,7 @@ onBeforeUnmount(() => {
             <div class="group/space-section flex items-center gap-1 px-2.5 py-0.5">
                 <button
                     type="button"
-                    class="group/space-toggle flex items-center gap-1 flex-1 min-w-0 text-left text-xs font-medium text-base-content/50 hover:text-base-content transition-colors cursor-pointer py-0.5"
+                    class="group/space-toggle flex items-center gap-1 flex-1 min-w-0 text-left text-sm font-medium text-base-content/50 hover:text-base-content transition-colors cursor-pointer py-0.5"
                     :aria-expanded="expanded"
                     @click="toggleExpanded"
                 >

@@ -88,12 +88,12 @@ function openSourceModal() {
             <div data-seed-ext-scope="spaces" class="flex items-center gap-1">
                 <button
                     type="button"
-                    class="btn btn-ghost btn-xs gap-1 rounded-lg"
+                    class="btn btn-ghost btn-circle btn-xs text-base-content"
                     :title="t('让 AI 修改这个空间', 'Edit with AI')"
+                    :aria-label="t('让 AI 修改这个空间', 'Edit with AI')"
                     @click="openAiEdit"
                 >
-                    <SparklesIcon class="w-4 h-4 text-primary" />
-                    <span class="hidden sm:inline">{{ t("AI 修改", "Edit with AI") }}</span>
+                    <SparklesIcon class="w-4 h-4" aria-hidden="true" />
                 </button>
                 <button
                     type="button"

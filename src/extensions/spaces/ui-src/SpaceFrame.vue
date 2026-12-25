@@ -406,11 +406,12 @@ watch(
             <span class="truncate flex-1" :title="runtimeError">{{ runtimeError }}</span>
             <button
                 type="button"
-                class="btn btn-xs btn-error btn-outline gap-1 shrink-0"
+                class="btn btn-ghost btn-xs btn-circle text-base-content shrink-0"
+                :title="t('让 AI 修复', 'Fix with AI')"
+                :aria-label="t('让 AI 修复', 'Fix with AI')"
                 @click="askAiToFix"
             >
-                <SparklesIcon class="w-3.5 h-3.5" />
-                <span>{{ t("让 AI 修复", "Fix with AI") }}</span>
+                <SparklesIcon class="w-3.5 h-3.5" aria-hidden="true" />
             </button>
             <button
                 type="button"
