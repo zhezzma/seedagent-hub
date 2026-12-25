@@ -8,7 +8,7 @@ import { localDaemon, type RemoteTerminal, type TerminalOptions, type KeptTermin
 import { TerminalStore, type TerminalRow } from "@/extensions/project-runtime/terminal-store.js";
 import { selectProjectPorts } from "@/extensions/project-runtime/ports.js";
 import { createTerminalRoutes } from "@/extensions/project-runtime/terminal-routes.js";
-import type { TerminalEngine } from "@/extensions/project-runtime/terminal-engine.js";
+import { TERMINAL_ENGINE_VERSION, type TerminalEngine } from "@/extensions/project-runtime/terminal-engine.js";
 
 let dir: string;
 let cwd: string;
@@ -46,7 +46,7 @@ function fakeEngine(){
     const handles=new Map<string,{native:KeptTerminal;resolve:(code:number)=>void}>();
     const writes:Array<string|Uint8Array>=[];
     const engine:TerminalEngine={
-        status:()=>({available:true,supported:true,installing:false,version:"1.11.0"}),
+        status:()=>({available:true,supported:true,installing:false,version:TERMINAL_ENGINE_VERSION}),
         install:async()=>engine.status(),
         open:async(input)=>{
             opts=input;const id="native"+(++count);
@@ -309,7 +309,7 @@ describe("Project runtime terminals",()=>{
         expect(fake.handles.size).toBe(0);expect(fake.writes).toHaveLength(0);
     });
     it("opens the actual Windows ConPTY, sends text, resizes and closes it",async()=>{
-        const vendor=join(dir,"vendor","1.11.0");mkdirSync(vendor,{recursive:true});
+        const vendor=join(dir,"vendor",TERMINAL_ENGINE_VERSION);mkdirSync(vendor,{recursive:true});
         const bin=join(vendor,process.platform==="win32"?"pi-env.exe":"pi-env");
         copyFileSync(localDaemon(),bin);if(process.platform!=="win32")chmodSync(bin,0o755);
         const store=build();

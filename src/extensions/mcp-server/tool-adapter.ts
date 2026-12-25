@@ -100,6 +100,9 @@ export function createMcpToolExecutionApi(
         taskId: 0 as unknown as ToolExecutionApi["taskId"],
         conversationId: 0 as unknown as ToolExecutionApi["conversationId"],
         callId: `mcp-${Date.now()}`,
+        // pi-durable 1.12.0：调用方标记。MCP 状态化执行等价模型直调（无上层工具链），
+        // 标 model 也让 bash 等工具跳过 programOutput 的溢出文件回读。
+        caller: "model",
         wake: undefined,
         checkpoint: undefined,
         registry: undefined as unknown as ToolExecutionApi["registry"],

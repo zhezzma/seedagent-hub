@@ -14,10 +14,10 @@
         "test": "npm run build:sdk && vitest run"
     },
     "dependencies": {
-        "@earendil-works/chord": "1.11.0",
-        "@earendil-works/pi-ai": "1.11.0",
-        "@earendil-works/pi-codemode": "1.11.0",
-        "@earendil-works/pi-durable": "1.11.0",
+        "@earendil-works/chord": "1.12.0",
+        "@earendil-works/pi-ai": "1.12.0",
+        "@earendil-works/pi-codemode": "1.12.0",
+        "@earendil-works/pi-durable": "1.12.0",
         "@hono/node-server": "2.1.13",
         "@seedagent/sdk": "file:packages/sdk",
         "es-module-lexer": "2.3.2",
@@ -36,7 +36,7 @@
     },
     "devDependencies": {
         "@agentclientprotocol/sdk": "^2.15.0",
-        "@earendil-works/pi-env": "1.11.0",
+        "@earendil-works/pi-env": "1.12.0",
         "@heroicons/vue": "^2.2.0",
         "@tailwindcss/vite": "^4.3.5",
         "@types/node": "^25.6.2",

@@ -5,6 +5,7 @@
  * - Strict JSON body parsing helper for Hono settings routes
  */
 import { fail, type ExtensionModelsDomain } from "@seedagent/sdk";
+import { compareProviders } from "@earendil-works/pi-ai/providers/preferred";
 import type { Context } from "hono";
 
 export const SECRET_FIELD_MASK = "••••••••（已保存，未修改则保持不变）";
@@ -81,7 +82,9 @@ export function groupsFromEntries(entries: unknown[]): ModelGroupOption[] {
         }
         out.push({ provider: item.provider, models });
     }
-    out.sort((a, b) => a.provider.localeCompare(b.provider));
+    // pi-ai 1.12.0 上游排序：preferred partner（radius/openrouter）优先，其余按字母序
+    //（本函数纯同步无 registry，name 回退 id，与旧按 id 排序行为一致）。
+    out.sort((a, b) => compareProviders({ id: a.provider, name: a.provider }, { id: b.provider, name: b.provider }));
     return out;
 }
 
