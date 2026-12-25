@@ -26,7 +26,7 @@ const ctx = useHostContext();
 const t = (zh: string, en: string) => pickLocaleText(ctx.locale, { zh, en });
 
 const COLLAPSE_STORAGE_KEY = "seedagent.spaces.sidebarExpanded";
-const MAX_VISIBLE = 5;
+const MAX_VISIBLE = 4;
 
 function readExpanded(): boolean {
     try {
@@ -84,6 +84,44 @@ function openHome() {
     navigateToSpacesHome(ctx, props.closeSidebar);
 }
 
+// 浮层以实际可见视口为边界，而不是键盘弹出或缩放前的布局视口。
+// 先隐藏并约束大小，再按真实 DOM 高度定位，避免假定菜单固定高度。
+type Bounds = Pick<DOMRectReadOnly, "left" | "top" | "width" | "height">;
+
+function visualBounds(): Bounds {
+    const viewport = window.visualViewport;
+    return {
+        left: viewport?.offsetLeft ?? 0,
+        top: viewport?.offsetTop ?? 0,
+        width: viewport?.width ?? window.innerWidth,
+        height: viewport?.height ?? window.innerHeight,
+    };
+}
+
+function floatingStyle(preferredWidth: number, x: number, y: number, measuredHeight?: number): Record<string, string> {
+    const viewport = visualBounds();
+    const { width, height } = viewport;
+    const marginX = Math.min(8, width / 4);
+    const marginY = Math.min(8, height / 4);
+    const left = viewport.left + marginX;
+    const top = viewport.top + marginY;
+    const availableWidth = Math.max(0, width - 2 * marginX);
+    const availableHeight = Math.max(0, height - 2 * marginY);
+    const panelWidth = Math.min(preferredWidth, availableWidth);
+    const panelHeight = Math.min(measuredHeight ?? availableHeight, availableHeight);
+    const panelTop = Math.max(top, Math.min(y, top + availableHeight - panelHeight));
+    return {
+        position: "fixed",
+        boxSizing: "border-box",
+        left: `${Math.max(left, Math.min(x, left + availableWidth - panelWidth))}px`,
+        top: `${panelTop}px`,
+        width: `${panelWidth}px`,
+        // A later list update may grow the popup; constrain it from its final top.
+        maxHeight: `${Math.max(0, top + availableHeight - panelTop)}px`,
+        visibility: measuredHeight === undefined ? "hidden" : "visible",
+    };
+}
+
 // ─── 窄栏折叠态右侧浮层 ───────────────────────────────────────────────────────
 const collapsedBtnRef = ref<HTMLElement | null>(null);
 const popoverPanelRef = ref<HTMLElement | null>(null);
@@ -91,21 +129,21 @@ const popoverOpen = ref(false);
 const popoverStyle = ref<Record<string, string>>({});
 
 function togglePopover() {
-    popoverOpen.value = !popoverOpen.value;
     if (popoverOpen.value) {
-        void nextTick(() => {
-            const rect = collapsedBtnRef.value?.getBoundingClientRect();
-            if (!rect) return;
-            const top = Math.max(8, Math.min(rect.top, window.innerHeight - 260));
-            popoverStyle.value = {
-                position: "fixed",
-                left: `${rect.right + 8}px`,
-                top: `${top}px`,
-                width: "220px",
-                maxHeight: `${Math.max(180, window.innerHeight - top - 12)}px`,
-            };
-        });
+        closePopover();
+        return;
     }
+    const rect = collapsedBtnRef.value?.getBoundingClientRect();
+    if (!rect) return;
+    closeItemMenu();
+    const x = rect.right + 8;
+    const y = rect.top;
+    popoverStyle.value = floatingStyle(220, x, y);
+    popoverOpen.value = true;
+    void nextTick(() => {
+        if (!popoverOpen.value || !popoverPanelRef.value) return;
+        updateFloatingPosition();
+    });
 }
 
 function closePopover() {
@@ -131,15 +169,18 @@ function openItemMenu(app: SpaceSummary, ev: MouseEvent) {
         closeItemMenu();
         return;
     }
-    menuTrigger = ev.type === "click" ? ev.currentTarget as HTMLElement : null;
+    menuTrigger = ev.type === "click" && ev.currentTarget instanceof HTMLElement ? ev.currentTarget : null;
+    closePopover();
+    const rect = menuTrigger?.getBoundingClientRect();
+    const x = ev.detail === 0 && rect ? rect.right : ev.clientX;
+    const y = ev.detail === 0 && rect ? rect.bottom : ev.clientY;
+    menuStyle.value = floatingStyle(144, x, y);
     menuApp.value = app;
-    const x = Math.min(ev.clientX, window.innerWidth - 156);
-    const y = Math.min(ev.clientY, window.innerHeight - 140);
-    menuStyle.value = {
-        position: "fixed",
-        left: `${Math.max(8, x)}px`,
-        top: `${Math.max(8, y)}px`,
-    };
+    void nextTick(() => {
+        if (menuApp.value?.id !== app.id || !menuPanelRef.value) return;
+        if (menuTrigger) updateFloatingPosition();
+        else menuStyle.value = floatingStyle(144, x, y, menuPanelRef.value.getBoundingClientRect().height);
+    });
 }
 
 function closeItemMenu() {
@@ -216,22 +257,48 @@ async function removeApp(app: SpaceSummary) {
 }
 
 function onGlobalPointerDown(ev: PointerEvent) {
-    const target = ev.target as Node | null;
-    if (popoverOpen.value) {
-        if (!popoverPanelRef.value?.contains(target) && !collapsedBtnRef.value?.contains(target)) {
-            popoverOpen.value = false;
-        }
+    // Trigger buttons live inside the extension shadow root, so document-level
+    // event.target can be retargeted to the extension host.
+    const path = ev.composedPath();
+    const inside = (el: HTMLElement | null) => el !== null && path.includes(el);
+    if (popoverOpen.value && !inside(popoverPanelRef.value) && !inside(collapsedBtnRef.value)) {
+        closePopover();
     }
-    if (menuApp.value && !menuPanelRef.value?.contains(target) && !menuTrigger?.contains(target)) {
+    if (menuApp.value && !inside(menuPanelRef.value) && !inside(menuTrigger)) {
         closeItemMenu();
     }
 }
 
-// Pointer events inside a space iframe do not bubble to the host document.
-function onWindowBlur() {
-    closeItemMenu();
+function closeMenus() {
     closePopover();
+    closeItemMenu();
 }
+
+function updateFloatingPosition() {
+    // Follow the anchor on scroll/resize. A delayed scroll event when tapping a
+    // newly visible row must not dismiss its menu or leave it outside the viewport.
+    if (popoverOpen.value) {
+        const anchor = collapsedBtnRef.value;
+        if (!anchor?.isConnected) return closePopover();
+        const rect = anchor.getBoundingClientRect();
+        const height = popoverPanelRef.value?.getBoundingClientRect().height;
+        if (height !== undefined) popoverStyle.value = floatingStyle(220, rect.right + 8, rect.top, height);
+    } else if (menuApp.value) {
+        // Free-position context menus have no persistent button anchor.
+        if (!menuTrigger?.isConnected) return closeItemMenu();
+        const rect = menuTrigger.getBoundingClientRect();
+        const height = menuPanelRef.value?.getBoundingClientRect().height;
+        if (height !== undefined) menuStyle.value = floatingStyle(144, rect.right, rect.bottom, height);
+    }
+}
+
+function onViewportScroll(ev: Event) {
+    // Menus scroll independently when the viewport is shorter than their contents.
+    const path = ev.composedPath();
+    if ((popoverPanelRef.value && path.includes(popoverPanelRef.value)) || (menuPanelRef.value && path.includes(menuPanelRef.value))) return;
+    updateFloatingPosition();
+}
+
 
 function onGlobalKeydown(ev: KeyboardEvent) {
     if (ev.key !== "Escape") return;
@@ -239,7 +306,7 @@ function onGlobalKeydown(ev: KeyboardEvent) {
         closeItemMenu();
         ev.stopPropagation();
     } else if (popoverOpen.value) {
-        popoverOpen.value = false;
+        closePopover();
         ev.stopPropagation();
     }
 }
@@ -257,7 +324,12 @@ let unsubEvents: (() => void) | null = null;
 onMounted(() => {
     void fetchApps();
     document.addEventListener("pointerdown", onGlobalPointerDown, true);
-    window.addEventListener("blur", onWindowBlur);
+    // Pointer events inside a space iframe do not bubble to the host document.
+    window.addEventListener("blur", closeMenus);
+    window.addEventListener("resize", updateFloatingPosition);
+    window.addEventListener("scroll", onViewportScroll, true);
+    window.visualViewport?.addEventListener("resize", updateFloatingPosition);
+    window.visualViewport?.addEventListener("scroll", updateFloatingPosition);
     document.addEventListener("keydown", onGlobalKeydown);
     unsubEvents = ctx.events.on<SpacesChangedPayload>(
         SPACES_CHANGED_EVENT,
@@ -271,7 +343,11 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
     document.removeEventListener("pointerdown", onGlobalPointerDown, true);
-    window.removeEventListener("blur", onWindowBlur);
+    window.removeEventListener("blur", closeMenus);
+    window.removeEventListener("resize", updateFloatingPosition);
+    window.removeEventListener("scroll", onViewportScroll, true);
+    window.visualViewport?.removeEventListener("resize", updateFloatingPosition);
+    window.visualViewport?.removeEventListener("scroll", updateFloatingPosition);
     document.removeEventListener("keydown", onGlobalKeydown);
     unsubEvents?.();
 });
@@ -288,6 +364,7 @@ onBeforeUnmount(() => {
                 :class="{ 'bg-base-300 text-primary shadow-sm': Boolean(activeAppId) || isHomeActive }"
                 :title="t('空间', 'Spaces')"
                 :aria-label="t('空间', 'Spaces')"
+                :aria-expanded="popoverOpen"
                 @click.stop="togglePopover"
             >
                 <Squares2X2Icon class="w-5 h-5" />
@@ -364,6 +441,8 @@ onBeforeUnmount(() => {
                                 type="button"
                                 class="btn btn-ghost btn-xs min-h-0 h-5 px-1 rounded-full opacity-100 lg:opacity-0 lg:group-hover:opacity-100 transition-opacity"
                                 :title="t('更多', 'More')"
+                                :aria-label="t('更多', 'More')"
+                                :aria-expanded="menuApp?.id === app.id"
                                 @click="openItemMenu(app, $event)"
                             >
                                 <EllipsisVerticalIcon class="w-3.5 h-3.5" />
@@ -377,7 +456,7 @@ onBeforeUnmount(() => {
                         class="flex items-center justify-between px-2.5 py-1 rounded-xl text-xs text-base-content/55 hover:text-base-content hover:bg-base-300/70 transition-colors cursor-pointer"
                         @click="openHome"
                     >
-                        <span>{{ t(`查看全部空间 (${apps.length})`, `All Spaces (${apps.length})`) }}</span>
+                        <span>{{ t("查看更多", "View more") }}</span>
                         <ChevronRightIcon class="w-3.5 h-3.5" />
                     </button>
                 </template>
@@ -391,7 +470,7 @@ onBeforeUnmount(() => {
                 ref="popoverPanelRef"
                 data-seed-ext-scope="spaces"
                 :style="popoverStyle"
-                class="z-[160] rounded-xl border border-base-300 bg-base-100 p-1.5 shadow-xl overflow-y-auto flex flex-col gap-0.5"
+                class="z-[160] rounded-xl border border-base-300 bg-base-100 p-1.5 shadow-xl overflow-y-auto overflow-x-hidden flex flex-col gap-0.5 [&>*]:shrink-0"
             >
                 <div class="flex items-center justify-between px-2 py-1 text-xs font-semibold text-base-content/60">
                     <span>{{ t("空间", "Spaces") }}</span>
@@ -400,7 +479,7 @@ onBeforeUnmount(() => {
                     {{ t("暂无空间", "No spaces yet") }}
                 </div>
                 <button
-                    v-for="app in apps"
+                    v-for="app in visibleApps"
                     :key="app.id"
                     type="button"
                     class="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-lg text-sm text-left transition-colors cursor-pointer"
@@ -420,8 +499,9 @@ onBeforeUnmount(() => {
                     class="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-lg text-xs text-base-content/70 hover:bg-base-200 cursor-pointer text-left"
                     @click="openHome"
                 >
-                    <Squares2X2Icon class="w-3.5 h-3.5" />
-                    <span>{{ t("管理全部空间", "Manage All Spaces") }}</span>
+                    <ChevronRightIcon v-if="hasMore" class="w-3.5 h-3.5" />
+                    <Squares2X2Icon v-else class="w-3.5 h-3.5" />
+                    <span>{{ hasMore ? t("查看更多", "View more") : t("管理全部空间", "Manage All Spaces") }}</span>
                 </button>
             </div>
         </Teleport>
@@ -433,7 +513,7 @@ onBeforeUnmount(() => {
                 ref="menuPanelRef"
                 data-seed-ext-scope="spaces"
                 :style="menuStyle"
-                class="menu fixed z-[165] p-1.5 shadow-xl bg-base-100 rounded-xl w-36 border border-base-300 text-sm"
+                class="menu fixed z-[165] p-1.5 shadow-xl bg-base-100 rounded-xl border border-base-300 text-sm flex-nowrap overflow-y-auto overflow-x-hidden [&>li]:shrink-0"
                 @click.stop
             >
                 <li>

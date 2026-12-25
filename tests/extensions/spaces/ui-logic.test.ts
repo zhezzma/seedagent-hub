@@ -113,8 +113,13 @@ describe("spaces UI 纯逻辑与沙箱安全契约", () => {
         expect(sidebarSrc).toContain("function onGlobalKeydown");
         expect(sidebarSrc).toContain('document.addEventListener("pointerdown", onGlobalPointerDown, true)');
         expect(sidebarSrc).toContain('document.removeEventListener("pointerdown", onGlobalPointerDown, true)');
-        expect(sidebarSrc).toContain('window.addEventListener("blur", onWindowBlur)');
-        expect(sidebarSrc).toContain('window.removeEventListener("blur", onWindowBlur)');
+        expect(sidebarSrc).toContain('window.addEventListener("blur", closeMenus)');
+        expect(sidebarSrc).toContain('window.removeEventListener("blur", closeMenus)');
+        expect(sidebarSrc).toContain('window.addEventListener("resize", updateFloatingPosition)');
+        expect(sidebarSrc).toContain('window.removeEventListener("resize", updateFloatingPosition)');
+        expect(sidebarSrc).toContain('window.visualViewport?.addEventListener("resize", updateFloatingPosition)');
+        expect(sidebarSrc).toContain('window.visualViewport?.removeEventListener("resize", updateFloatingPosition)');
+        expect(sidebarSrc).toContain('ev.composedPath()');
         expect(sidebarSrc).toContain("navigateToSpacesHome(ctx, props.closeSidebar)");
         expect(sidebarSrc).not.toContain("startCreateSpaceChat");
         expect(sidebarSrc).not.toContain("PlusIcon");
