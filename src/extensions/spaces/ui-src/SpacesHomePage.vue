@@ -44,19 +44,6 @@ async function loadAll() {
     }
 }
 
-async function togglePin(app: SpaceSummary) {
-    try {
-        await ctx.api.ext(`/apps/${encodeURIComponent(app.id)}`, {
-            method: "PATCH",
-            body: { pinned: !app.pinned },
-            silent: true,
-        });
-        await loadAll();
-    } catch (err: any) {
-        ctx.ui.toast.error(err?.message || String(err));
-    }
-}
-
 async function removeApp(app: SpaceSummary) {
     const ok = await ctx.ui.confirm({
         title: t("删除空间", "Delete Space"),
@@ -172,9 +159,6 @@ onBeforeUnmount(() => {
                         </p>
 
                         <div class="flex flex-wrap items-center justify-end gap-1 mt-auto pt-2 border-t border-base-300" @click.stop>
-                            <button type="button" class="btn btn-ghost btn-xs" @click="togglePin(app)">
-                                {{ app.pinned ? t("取消置顶", "Unpin") : t("置顶", "Pin") }}
-                            </button>
                             <button
                                 type="button"
                                 class="btn btn-ghost btn-xs btn-square text-base-content"
