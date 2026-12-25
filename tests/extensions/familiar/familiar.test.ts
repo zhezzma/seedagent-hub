@@ -50,6 +50,7 @@ import * as familiarConfigModule from "@/extensions/familiar/config.js";
 import { applyFamiliarWakeAction, readFamiliarWakePlans, FAMILIAR_WAKE_PREFIX } from "@/extensions/familiar/wake.js";
 import { createFamiliarEventSource, listFamiliarEvents } from "@/extensions/familiar/event-inbox.js";
 import { recoverFamiliarRetirement } from "@/extensions/familiar/session-manager.js";
+import { getExistingFamiliarRoute } from "@/extensions/familiar/ui-src/state-merge.js";
 
 interface HarnessState {
     ctx: ExtensionContext;
@@ -750,6 +751,9 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         expect(config.boundAgentId).toBe("coder");
         expect(config.sessionId).not.toBe(first.sessionId);
         expect(config.pendingRetirement).toEqual({ agentId: "main", sessionId: first.sessionId });
+        const pendingState = await familiarSessionModule.buildFamiliarStatePayload(undefined, h.ctx);
+        expect(pendingState.sessionExists).toBe(true);
+        expect(getExistingFamiliarRoute(pendingState)).toBeUndefined();
         expect(h.deleted).not.toContain(first.sessionId);
         expect(h.aborted).not.toContain(first.sessionId);
         expect(readFamiliarWakePlans(h.ctx).find(p => p.id === plan!.id)?.status).toBe("paused");
@@ -758,6 +762,9 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         expect(h.deleted).toContain(first.sessionId);
         expect(readFamiliarConfig(h.ctx).pendingRetirement).toBeUndefined();
         expect(readFamiliarConfig(h.ctx).sessionId).toBe(config.sessionId);
+        const settledState = await familiarSessionModule.buildFamiliarStatePayload(undefined, h.ctx);
+        expect(getExistingFamiliarRoute(settledState)).toBe(`/chat/${encodeURIComponent(config.sessionId)}`);
+        expect(getExistingFamiliarRoute({ ...settledState, sessionExists: false })).toBeUndefined();
     });
 
 });

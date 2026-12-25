@@ -1,5 +1,12 @@
 import type { FamiliarStatePayload } from "../types.js";
 
+/** Existing healthy session only: pending retirement must run through ensure() to retry cleanup. */
+export function getExistingFamiliarRoute(data: FamiliarStatePayload | null): string | undefined {
+    if (!data?.initialized || data.boundAgentMissing || !data.sessionExists
+        || !data.config.sessionId || data.config.pendingRetirement) return undefined;
+    return `/chat/${encodeURIComponent(data.config.sessionId)}`;
+}
+
 /** Config and activity state have independent monotonically increasing versions.
  * HTTP fetches and extension broadcasts can arrive in either order. */
 export function mergeFamiliarState(previous: FamiliarStatePayload | null, incoming: FamiliarStatePayload): FamiliarStatePayload {

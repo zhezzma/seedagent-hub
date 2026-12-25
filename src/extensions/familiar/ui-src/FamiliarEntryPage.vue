@@ -4,13 +4,14 @@
  * - 已初始化且存在可用 Agent：自动唤醒并无缝跳转至隐藏原生会话 `/chat/:sessionId`；
  * - 首次使用或原绑定 Agent 被删：呈现清爽的初始化引导页（起名 / 选像素形象 / 选绑定 Agent / 立即开启）。
  */
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { SparklesIcon, ArrowPathIcon, ExclamationTriangleIcon } from "@heroicons/vue/24/outline";
 import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
 import type { FamiliarAvatarId } from "../types.js";
 import { FAMILIAR_AVATAR_PRESETS } from "./avatars.js";
 import FamiliarAvatar from "./FamiliarAvatar.vue";
 import { useFamiliarStore } from "./familiar-store.js";
+import { getExistingFamiliarRoute } from "./state-merge.js";
 
 const props = defineProps<{ setTitle?: (title: string) => void }>();
 const ctx = useHostContext();
@@ -26,11 +27,14 @@ const canSetInitialName = computed(() => store.state.value?.canSetInitialName ==
 
 const agents = computed(() => store.state.value?.agents ?? []);
 const boundAgentMissing = computed(() => Boolean(store.state.value?.boundAgentMissing));
+let disposed = false;
+onBeforeUnmount(() => { disposed = true; });
 
 async function openExistingOrGuide() {
     stage.value = "checking";
     errMsg.value = "";
     const data = await store.refreshState(ctx);
+    if (disposed) return;
     if (!data) {
         stage.value = "error";
         errMsg.value = store.error.value || tr("加载陪伴精灵状态失败", "Failed to load Familiar status");
@@ -42,6 +46,11 @@ async function openExistingOrGuide() {
     props.setTitle?.(data.config.name || tr("陪伴精灵", "Familiar"));
 
     if (data.initialized && !data.boundAgentMissing) {
+        const existingRoute = getExistingFamiliarRoute(data);
+        if (existingRoute) {
+            ctx.ui.navigate(existingRoute);
+            return;
+        }
         await launchFamiliar(data.config.boundAgentId, false);
         return;
     }
@@ -59,7 +68,7 @@ async function launchFamiliar(agentId: string, withFormProfile = true) {
     stage.value = "opening";
     errMsg.value = "";
     try {
-        const res = await ctx.api.ext<{ sessionId: string }>("/ensure", {
+        const res = await ctx.api.ext<{ sessionId: string; state: unknown }>("/ensure", {
             method: "POST",
             body: withFormProfile
                 ? {
@@ -72,7 +81,8 @@ async function launchFamiliar(agentId: string, withFormProfile = true) {
         if (!res?.sessionId) {
             throw new Error(tr("未能创建陪伴精灵会话", "Failed to create Familiar session"));
         }
-        await store.refreshState(ctx, { silent: true });
+        if (disposed) return;
+        store.applyIncomingState(res.state);
         ctx.ui.navigate(`/chat/${encodeURIComponent(res.sessionId)}`);
     } catch (err) {
         errMsg.value = err instanceof Error ? err.message : String(err);

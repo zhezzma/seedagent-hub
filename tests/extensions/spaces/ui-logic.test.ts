@@ -102,6 +102,7 @@ describe("spaces UI 纯逻辑与沙箱安全契约", () => {
         expect(frameSrc).toContain("if (loading.value) return;");
         expect(frameSrc).toContain("encodeKvKey(params.key)");
         expect(frameSrc).toContain("void refreshMetaOnly(props.appId)");
+        expect(frameSrc).toMatch(/ev\.kind === "ui_updated" \|\| ev\.kind === "app_created"\) \{\s*void loadApp\(props\.appId\)/);
         expect(frameSrc).toContain("loadSeq += 1");
         expect(frameSrc).toContain("{ replay: false }");
 

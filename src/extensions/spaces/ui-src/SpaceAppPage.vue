@@ -9,6 +9,8 @@ import { askAiWithSpace, navigateToSpacesHome, type SpaceDetail } from "./spaces
 const props = defineProps<{
     routeQuery?: Record<string, string>;
     setTitle?: (title: string) => void;
+    routeActive?: boolean;
+    headerTarget?: string;
 }>();
 
 const ctx = useHostContext();
@@ -54,7 +56,7 @@ function onLoaded(detail: SpaceDetail) {
 }
 
 function onDeleted() {
-    navigateToSpacesHome(ctx);
+    if (props.routeActive !== false) navigateToSpacesHome(ctx);
 }
 
 function openAiEdit() {
@@ -84,7 +86,7 @@ function openSourceModal() {
 
 <template>
     <div class="flex-1 min-h-0 flex flex-col w-full h-full bg-base-100 overflow-hidden">
-        <Teleport v-if="hasHeaderSlot && appId" to="#seed-ext-route-actions">
+        <Teleport v-if="hasHeaderSlot && appId" :to="headerTarget ?? '#seed-ext-route-actions'">
             <div data-seed-ext-scope="spaces" class="flex items-center gap-1">
                 <button
                     type="button"
@@ -131,6 +133,7 @@ function openSourceModal() {
             v-else
             :app-id="appId"
             :reload-nonce="reloadNonce"
+            :route-active="routeActive !== false"
             @loaded="onLoaded"
             @deleted="onDeleted"
         />

@@ -16,6 +16,7 @@ import {
 const props = defineProps<{
     appId: string;
     reloadNonce?: number;
+    routeActive?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -291,7 +292,11 @@ function onWindowMessage(ev: MessageEvent) {
     if (msg.__seedAppReq && typeof msg.id === "number" && typeof msg.method === "string") {
         const sourceWin = win;
         const reqId = msg.id;
-        void handleRpc(reqAppId, msg.method, msg.params ?? {})
+        // A retained page may keep its own data current, but cannot interrupt
+        // the foreground with dialogs, navigation, clipboard or notifications.
+        const hiddenUi = props.routeActive === false && msg.method.startsWith("ui.")
+            && msg.method !== "ui.renderMarkdown" && msg.method !== "ui.getMarkdownEditorAssets";
+        void (hiddenUi ? Promise.resolve(false) : handleRpc(reqAppId, msg.method, msg.params ?? {}))
             .then((result) => {
                 if (activeInstanceId.value !== reqInstanceId || iframeRef.value?.contentWindow !== sourceWin) return;
                 sourceWin.postMessage(
@@ -358,7 +363,7 @@ onMounted(() => {
                     { __seedAppEvent: "data", instanceId: inst, event: ev },
                     "*",
                 );
-            } else if (ev.kind === "ui_updated") {
+            } else if (ev.kind === "ui_updated" || ev.kind === "app_created") {
                 void loadApp(props.appId);
             } else if (ev.kind === "app_updated") {
                 void refreshMetaOnly(props.appId);
