@@ -133,6 +133,7 @@ export function effortFromThinkingLevel(level: string | undefined): "low" | "med
 export function createCodeReviewTool(deps: CodeReviewToolDeps = {}): ToolRegistration<typeof codeReviewParams> {
     return defineTool({
         name: "code_review",
+        deferred: true,
         description:
             "AI 代码审查工具。所有代码审核场景一律优先使用：主人要求审查或检查代码时、改动交付前自查时。可审查工作区未提交改动、指定提交、分支区间差异，也可审计整个代码库。",
         parameters: codeReviewParams,

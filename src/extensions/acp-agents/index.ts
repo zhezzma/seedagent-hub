@@ -983,6 +983,7 @@ function buildPromptTool(alias: string, agent: ResolvedAcpAgent): ToolRegistrati
     const displayName = agent.displayName ?? alias;
     return {
         name: `acp_${sanitized}`,
+        deferred: true,
         description: `把任务委托给 ACP agent${label}。适合重活（大范围搜索、批量改动、独立子任务）：只把最终回答带回本会话，不占上下文。每次调用默认新开 agent 会话（不带历史、互不排队）；把上次结果末尾的 sessionId 传回可续接（上下文连续，适合「先分析、再让它照着改」）。agent 需要登录时按返回的指引调用 acp_login。`,
         parameters: PromptParamsSchema,
         outputLimits: ACP_OUTPUT_LIMITS,
@@ -1009,6 +1010,7 @@ function buildGroupTool(group: ResolvedGroup, state: AcpInstanceState): ToolRegi
             : "按顺序尝试成员，前一个连不上才换下一个";
     return {
         name: `acp_${sanitizeToolId(group.name)}`,
+        deferred: true,
         description: `把任务委托给 ACP agent 组「${group.name}」（${members.map((member) => member.displayName).join("、")}）：${strategy}。参数与单个 agent 的委托工具相同。`,
         parameters: PromptParamsSchema,
         outputLimits: ACP_OUTPUT_LIMITS,
@@ -1184,6 +1186,7 @@ function buildExtension(state: AcpInstanceState, initialAgents: Array<{ alias: s
         ...groups.map((group) => buildGroupTool(group, state)),
         {
             name: "acp_status",
+            deferred: true,
             description: "查看可用的 ACP agent：别名、安装情况、默认配置、已探测到的可选模型 / 思考深度 / 模式、连接 / 会话 / 熔断状态与登录方式。需要临时指定模型或派任务前不确定可用选项时先查它。",
             parameters: Type.Object({}),
             async execute() {
@@ -1199,6 +1202,7 @@ function buildExtension(state: AcpInstanceState, initialAgents: Array<{ alias: s
         },
         {
             name: "acp_fanout",
+            deferred: true,
             description: "把同一个任务同时发给多个 ACP agent（各自新开会话、互不影响），全部结果并列返回。适合交叉验证、比较不同 agent 的方案；只想要一个答案时用单个 agent 的委托工具。",
             parameters: FanoutParamsSchema,
             outputLimits: ACP_OUTPUT_LIMITS,
@@ -1229,6 +1233,7 @@ function buildExtension(state: AcpInstanceState, initialAgents: Array<{ alias: s
         },
         {
             name: "acp_login",
+            deferred: true,
             description: "登录 ACP agent（调用返回「需要登录」时使用）。终端型登录会把登录进程的提示（网址 / 等待验证码）返回给你：把网址和步骤原样告诉用户，用户给出验证码后再带 code 调用一次完成登录。",
             parameters: LoginParamsSchema,
             async execute(args: LoginParams, api: ToolExecutionApi, context) {

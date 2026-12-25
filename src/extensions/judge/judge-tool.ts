@@ -88,6 +88,7 @@ const JudgeOutputSchema = Type.Object({
 export function buildJudgeToolRegistration(): ToolRegistration {
     return defineTool({
         name: "judge",
+        deferred: true,
         description: [
             "结构化决策（裁判模型）：把 state 交给 classifier 决策模型（如 jev-1.13-free）评判，",
             "返回每个问题的类型化答案——bool（概率 0-1）/ choice（选项+概率+置信度）/ score（分值+概率）。",

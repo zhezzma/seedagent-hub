@@ -40,13 +40,19 @@ beforeEach(() => {
 });
 
 import {
+    applySubagentToolPolicy,
     buildSubagentAgentChange,
     buildSubagentInstructions,
     filterSubagentSkills,
     loadNoSubsessionExtensions,
     loadSubagentSkills,
 } from "@/extensions/subagents/executor.js";
-import type { ToolRegistration } from "@earendil-works/pi-durable";
+import { AgentDoc, createRegistry, defineExtension, defineTool, Harness, MemoryStorage, type AgentState } from "@earendil-works/pi-durable";
+import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { Type } from "typebox";
 import type { SubagentConfig } from "@/extensions/subagents/subagent-config-loader.js";
 type Skill = { name: string; description: string; content: string; filePath: string; sourceInfo: { source: string }; disableModelInvocation?: boolean };
 
@@ -156,8 +162,6 @@ describe("loadSubagentSkills", () => {
 
 // ─── buildSubagentAgentChange（Task 2：黑名单重构）──────────────────
 
-const fakeTool = (name: string) => ({ name, description: name, parameters: {} }) as unknown as ToolRegistration;
-
 function mkSubagent(overrides: Partial<SubagentConfig> = {}): SubagentConfig {
     return {
         id: "coder",
@@ -191,7 +195,6 @@ describe("buildSubagentAgentChange", () => {
 
         const change = buildSubagentAgentChange({
             subagent: mkSubagent({ extensions: ["tasklist", "subagents", "team-chat"] }),
-            parentAgentTools: [fakeTool("read"), fakeTool("subagent")],
             installedExtensions: [...installed, { name: "team-chat" }],
             config: {},
             resolvedLevel: undefined,
@@ -204,7 +207,6 @@ describe("buildSubagentAgentChange", () => {
     it("无多余可剔时无 extensions 字段；tools inherit 无 tools 字段", () => {
         const change = buildSubagentAgentChange({
             subagent: mkSubagent(),
-            parentAgentTools: [fakeTool("read")],
             installedExtensions: [{ name: "coding-tools" }],
             config: {},
             resolvedLevel: undefined,
@@ -213,15 +215,62 @@ describe("buildSubagentAgentChange", () => {
         expect(change.tools).toBeUndefined();
     });
 
-    it("tools custom：仅剔 deniedTools（不再有 subagent 预剔）", () => {
-        const bash = fakeTool("bash");
+    it("keeps tool discovery in custom extension selection", () => {
         const change = buildSubagentAgentChange({
-            subagent: mkSubagent({ tools: { type: "custom", disabledTools: ["bash"] } }),
-            parentAgentTools: [fakeTool("read"), bash],
-            installedExtensions: [],
+            subagent: mkSubagent({ extensions: ["spaces"] }),
+            installedExtensions: [{ name: "coding-tools" }, { name: "tool-search" }, { name: "spaces" }, { name: "unrelated" }],
             config: {},
-            resolvedLevel: undefined,
         });
-        expect((change.tools as { remove: ToolRegistration[] }).remove).toEqual([bash]);
+        expect((change.extensions as { remove: Array<{ name: string }> }).remove.map(e => e.name)).toEqual(["unrelated"]);
+    });
+});
+
+describe("applySubagentToolPolicy", () => {
+    const restricted = mkSubagent({ tools: { type: "custom", disabledTools: ["space_data", "future_mcp", "script_only"] } });
+
+    it("persists every denial by name and preserves inherited denials and allowlists", () => {
+        const inherited: Pick<AgentState, "tools"> = { tools: { remove: ["parent_only", "space_data"] } };
+        applySubagentToolPolicy(inherited, restricted);
+        expect(inherited.tools).toEqual({ remove: ["parent_only", "space_data", "future_mcp", "script_only"] });
+        const allowlist: Pick<AgentState, "tools"> = { tools: ["read", "space_data"] };
+        applySubagentToolPolicy(allowlist, restricted);
+        expect(allowlist.tools).toEqual(["read"]);
+        const unset: Pick<AgentState, "tools"> = {};
+        applySubagentToolPolicy(unset, restricted);
+        expect(unset.tools).toEqual({ remove: ["space_data", "future_mcp", "script_only"] });
+        applySubagentToolPolicy(inherited, mkSubagent());
+        expect(inherited.tools).toEqual({ remove: ["parent_only", "space_data", "future_mcp", "script_only"] });
+    });
+
+    it("real Pi registry never exposes denied tools that register after child creation", async () => {
+        const ctx = BACKGROUND_CONTEXT;
+        const registry = createRegistry();
+        registry.install(createToolSearchExtension());
+        const models = createModels();
+        const faux = fauxProvider();
+        models.setProvider(faux.provider);
+        const harness = await Harness.open(new MemoryStorage(), { models, registry }, ctx);
+        try {
+            const childId = await harness.commit(async tx => {
+                const child = await tx.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: "faux", modelId: "faux-1" } } });
+                const childAgent = await tx.doc(AgentDoc, child.id);
+                childAgent.tools = { remove: ["parent_only"] };
+                applySubagentToolPolicy(childAgent, restricted);
+                return child.id;
+            }, ctx);
+            const make = (name: string, callers?: readonly ("model" | "tools")[]) => defineTool({
+                name, description: name, parameters: Type.Object({}), deferred: true,
+                ...(callers ? { callers } : {}),
+                async execute() { return { output: [{ type: "text", text: "fixture" }] }; },
+            });
+            registry.install(defineExtension({ name: "dynamic", tools: [make("future_mcp"), make("parent_only"), make("script_only", ["tools"]), make("allowed_tool")] }));
+            const agent = await (await harness.conversation(childId, ctx))!.agent(ctx);
+            expect(agent.deferred.map(t => t.name)).toEqual(["allowed_tool"]);
+            expect(agent.callable.map(t => t.name)).toContain("allowed_tool");
+            for (const name of ["future_mcp", "parent_only", "script_only"]) {
+                expect(agent.tools.map(t => t.name)).not.toContain(name);
+                expect(agent.callable.map(t => t.name)).not.toContain(name);
+            }
+        } finally { await harness.close(ctx); }
     });
 });

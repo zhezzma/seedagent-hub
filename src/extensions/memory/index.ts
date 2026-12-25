@@ -263,6 +263,7 @@ function buildMemorySearchTool(): ToolRegistration {
 function buildMemoryConversationsTool(): ToolRegistration {
     return {
         name: "memory_conversations",
+        deferred: true,
         description:
             "检索历史原始对话记录（L0 原文下钻）。当 memory_search 的摘要不够详细，需要核对具体原话、日期、参数或上下文细节时调用。",
         parameters: Type.Object({
@@ -324,6 +325,7 @@ function buildMemoryConversationsTool(): ToolRegistration {
 function buildMemoryReadTool(): ToolRegistration {
     return {
         name: "memory_read",
+        deferred: true,
         description:
             "白盒读取当前 agent 目录（memory/）下的持久化记忆文件：查看用户画像（persona）、列出全部场景文件（list）或读取指定场景块（scene）。",
         parameters: Type.Object({

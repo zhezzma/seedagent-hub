@@ -203,7 +203,7 @@ describe("acp-agents 扩展装载（真实 extension-loader）", () => {
         return { api: api as never, details };
     };
 
-    it("目录发现 + 装载：每个启用 alias 一个 acp_<alias> 工具，disabled 的不进表，均直接暴露（非 deferred）", async () => {
+    it("目录发现 + 装载：每个启用 alias 一个 acp_<alias> 工具，disabled 的不进表，均按需发现（deferred）", async () => {
         const extension = await loadViaLoader(configWith({ zeta: {}, "my-claude": {}, agy: {}, broken: { disabled: true } }));
         expect(extension.name).toBe("acp-agents");
         // 按 alias 字母序（与配置书写顺序无关）：工具表稳定
@@ -213,8 +213,8 @@ describe("acp-agents 扩展装载（真实 extension-loader）", () => {
         // 别名里的非法字符被替换而非丢弃，描述里保留原别名供模型识别
         const claude = extension.tools!.find((tool) => tool.name === "acp_my_claude")!;
         expect(claude.description).toContain("「my-claude」");
-        // 非 deferred：与 subagent 同等直达模型工具表，避免被迫经 codemode 间接调用而丢失顶层卡片与轨迹抽屉
-        for (const tool of extension.tools!) expect((tool as ToolRegistration).deferred).not.toBe(true);
+        // tool_search 按需加载后仍然是原生顶层工具调用，不必经 codemode，也保留轨迹卡片。
+        for (const tool of extension.tools!) expect((tool as ToolRegistration).deferred).toBe(true);
     }, 20000);
 
     it("未配置 agents、内置预设也都没装：扩展可装载且工具表为空（不报错）", async () => {

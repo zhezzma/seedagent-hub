@@ -344,6 +344,7 @@ async function settlePendingFallbackInner(sessionId: string, conversationId: str
 export function createGenerateImageTool(): ToolRegistration<ReturnType<typeof buildToolParams>> {
     return defineTool({
         name: "generate_image",
+        deferred: true,
         get description() {
             return buildToolDescription();
         },

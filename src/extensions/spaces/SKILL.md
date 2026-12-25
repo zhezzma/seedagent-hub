@@ -5,7 +5,7 @@ description: 创建、迭代与操作用户的持久化可视化空间（小应�
 
 # 空间（Spaces）开发与协同指南
 
-用户的所有持久化小应用都托管在 `spaces` 扩展中，由两个工具驱动：
+用户的所有持久化小应用都托管在 `spaces` 扩展中，由两个按需加载的工具驱动；若当前工具表未提供所需工具，先用 `tool_search` 搜索其名称再直接调用：
 - `space_app`：管理空间本身（`list` / `get` / `create` / `update` / `patch` / `delete`）。
 - `space_data`：读写空间的持久化数据（`query` / `get` / `create` / `update` / `delete` / `batch` / `kv_get` / `kv_set` / `kv_delete`）。
 

@@ -51,6 +51,7 @@ import { BackgroundAgents, SubagentProfile, type BackgroundAgentEntry, type Back
 import { getSubagentBackgroundDeliveryMode } from "./extension-mounts.js";
 import {
     applySubagentProfile,
+    applySubagentToolPolicy,
     buildSubagentAgentChange,
     buildSubagentInstructions,
     type ChildRunApi,
@@ -912,7 +913,6 @@ export async function runBackgroundAction(
     }
 
     const { config, resolvedLevel } = resolveSubagentRuntimeConfig(parentAgentId, subagent, parentSession);
-    const parentAgent = await api.agent(ctx);
     const installedExtensions = resolveInstalledExtensions(api);
     const excludedExtensions = await loadNoSubsessionExtensions();
     // 子代理可见技能快照：事务外取好传入（同前台创建点；rerun 幂等/复用分支不重写，
@@ -991,7 +991,6 @@ export async function runBackgroundAction(
         });
         const change = buildSubagentAgentChange({
             subagent,
-            parentAgentTools: parentAgent.tools,
             installedExtensions,
             config,
             resolvedLevel,
@@ -1000,6 +999,7 @@ export async function runBackgroundAction(
         // instructions 直写（同前台创建点）：conversationCreated 钩子已盖
         // ownerSessionId，运行时段恒在场故总是提交 configure
         const childAgent = await tx.doc(AgentDoc, child.id);
+        applySubagentToolPolicy(childAgent, subagent);
         const instructions = buildSubagentInstructions({
             systemPrompt: subagent.systemPrompt,
             skills: subagentSkills,

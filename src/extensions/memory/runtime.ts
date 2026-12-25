@@ -528,8 +528,8 @@ function readSceneIndexEntries(agentId: string): SceneIndexEntry[] {
 
 const MEMORY_GUIDANCE = [
     "你拥有四层持久化记忆系统（L0 原始对话 / L1 原子事实 / L2 场景知识块 / L3 用户画像），白盒文件存放在当前 agent 的 memory/ 目录。",
-    "- 需检索历史偏好、约束或结论时，优先调用 memory_search；需核对原始对话细节时，调用 memory_conversations。",
-    "- 需查看完整画像或场景文档时，调用 memory_read(target=persona|scene|list)。",
+    "- 需检索历史偏好、约束或结论时，优先调用 memory_search；需核对原始对话细节时，通过 tool_search 查找并调用 memory_conversations。",
+    "- 需查看完整画像或场景文档时，通过 tool_search 查找并调用 memory_read(target=persona|scene|list)。",
     "- 当用户明确要求「记住某事」或确认了重要长期偏好/约束时，调用 memory_remember 立即落盘。",
 ].join("\n");
 

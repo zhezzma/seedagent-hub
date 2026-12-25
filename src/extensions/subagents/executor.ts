@@ -32,7 +32,7 @@
  *   驱动核心（看门狗/实时推送/终态判定），见 runResumedAgent。
  */
 import type { Context } from "@earendil-works/chord/context";
-import type { AgentChange, ConversationHandle, ConversationId, EntryId, EntryRecord, RunFailure, TaskId, ToolExecutionApi, ToolRegistration, Tx } from "@earendil-works/pi-durable";
+import type { AgentState, AgentChange, ConversationHandle, ConversationId, EntryId, EntryRecord, RunFailure, TaskId, ToolExecutionApi, Tx } from "@earendil-works/pi-durable";
 import { AgentDoc, configure, InboxDoc, LiveDoc, type InboxState, type LiveState } from "@earendil-works/pi-durable";
 import type { AssistantMessage, Message, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { isAbsolute } from "node:path";
@@ -1806,20 +1806,17 @@ export { loadNoSubsessionExtensions };
 export type { Skill };
 
 /** 子会话 agent 差异变更：模型/思考档位（buildSubagentConfig 继承链解析）+
- *  tools 差异（custom 模式剔 disabledTools）+ 扩展集裁剪（白名单 ∩ `no-subsession` 黑名单）。
+ *  扩展集裁剪（白名单 ∩ `no-subsession` 黑名单）。
  *  前台工具事务与后台 spawn 事务共用；instructions 由调用点在 commit 内补
  *  child id 后合入（见 buildSubagentInstructions）。 */
 export function buildSubagentAgentChange(opts: {
     subagent: SubagentConfig;
-    parentAgentTools: readonly ToolRegistration[];
     installedExtensions: readonly { name: string }[];
     config: AgentConfig;
     resolvedLevel?: string;
     excludedExtensions?: ReadonlySet<string>;
 }): AgentChange {
-    const { subagent, parentAgentTools, installedExtensions, config, resolvedLevel, excludedExtensions } = opts;
-    const denied = subagent.tools?.type === "custom" ? subagent.tools.disabledTools ?? [] : [];
-    const remove = parentAgentTools.filter((tool) => denied.includes(tool.name));
+    const { subagent, installedExtensions, config, resolvedLevel, excludedExtensions } = opts;
     // 扩展集裁剪（白名单语义 + 恒剔 no-subsession 黑名单）：子会话保留官方四件（coding-tools，
     // 子代理的 read/write/edit/bash 依赖）+ 自研工具聚合（custom-tools，同名后装
     // 覆盖官方四件的父子一致性），其余按主人白名单挂载，带有 no-subsession 标签及自身恒剔。
@@ -1835,9 +1832,19 @@ export function buildSubagentAgentChange(opts: {
             ? { model: { provider: config.defaultProvider, modelId: config.defaultModel } }
             : {}),
         ...(resolvedLevel ? { thinkingLevel: resolvedLevel as ModelThinkingLevel } : {}),
-        ...(remove.length > 0 ? { tools: { remove } } : {}),
         ...(removeExtensions.length > 0 ? { extensions: { remove: removeExtensions } } : {}),
     };
+}
+
+/** 按名称持久化禁用工具，保留 createConversation 已继承的限制。
+ * 未注册或 deferred 的工具未来出现时也受同一过滤器约束；不依赖当前模型工具表。 */
+export function applySubagentToolPolicy(child: Pick<AgentState, "tools">, subagent: SubagentConfig): void {
+    const denied = new Set(subagent.tools?.type === "custom" ? subagent.tools.disabledTools ?? [] : []);
+    if (denied.size === 0) return;
+    const inherited = child.tools;
+    child.tools = Array.isArray(inherited)
+        ? inherited.filter(name => !denied.has(name))
+        : { remove: [...new Set([...(inherited?.remove ?? []), ...denied])] };
 }
 
 /** 子会话 profile 身份写入（前台工具事务与后台 spawn 事务共用；逐字上提）。 */
@@ -1953,8 +1960,6 @@ export async function runSingleAgent(
         const { config, resolvedLevel } = resolveSubagentRuntimeConfig(parentAgentId, subagent, parentSession);
         currentResult.status = "thinking";
 
-        // 父会话本请求解析出的工具集（tools remove 需要具体 ToolRegistration 对象）
-        const parentAgent = await api.agent(ctx);
         const installedExtensions = resolveInstalledExtensions(api);
         const excludedExtensions = await loadNoSubsessionExtensions();
         // 子代理可见技能快照（策略过滤 + 容错降级）：事务外取好传入，避免 commit 内混 IO。
@@ -1993,10 +1998,11 @@ export async function runSingleAgent(
                 slot: deps.slot,
                 subagent,
             });
-            const change = buildSubagentAgentChange({ subagent, parentAgentTools: parentAgent.tools, installedExtensions, config, resolvedLevel, excludedExtensions });
+            const change = buildSubagentAgentChange({ subagent, installedExtensions, config, resolvedLevel, excludedExtensions });
             // instructions 直写：运行时段永不空故恒提交；conversationCreated 钩子
             // （seedConversationSetup）已先于本 configure 盖 ownerSessionId，编码安全。
             const childAgent = await tx.doc(AgentDoc, child.id);
+            applySubagentToolPolicy(childAgent, subagent);
             const instructions = buildSubagentInstructions({
                 systemPrompt: subagent.systemPrompt,
                 skills: subagentSkills,

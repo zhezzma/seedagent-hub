@@ -139,6 +139,7 @@ function buildSoundToolResultText(summary: string, url: string | undefined): str
 export function createGenerateSoundTool(ctx: ExtensionContext): ToolRegistration<ReturnType<typeof buildSoundToolParams>> {
     return defineTool({
         name: "generate_sound",
+        deferred: true,
         description: buildSoundToolDescription(),
         parameters: buildSoundToolParams(),
         async execute(params: SoundToolParams, api: ToolExecutionApi, context: Context) {
@@ -256,6 +257,7 @@ export function createGenerateMusicTool(
 ): ToolRegistration<ReturnType<typeof buildMusicToolParams>> {
     return defineTool({
         name: "generate_music",
+        deferred: true,
         description: buildMusicToolDescription(),
         parameters: buildMusicToolParams(),
         async execute(params: MusicToolParams, api: ToolExecutionApi, context: Context) {
@@ -364,6 +366,7 @@ export function createGenerateMusicTool(
 export function createGenerateSpeechTool(ctx: ExtensionContext): ToolRegistration<ReturnType<typeof buildSpeechToolParams>> {
     return defineTool({
         name: "generate_speech",
+        deferred: true,
         description: buildSpeechToolDescription(),
         parameters: buildSpeechToolParams(),
         async execute(params: SpeechToolParams, api: ToolExecutionApi, context: Context) {

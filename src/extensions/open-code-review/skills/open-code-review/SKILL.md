@@ -13,6 +13,8 @@ description: AI 代码审查（阿里 OpenCodeReview）。主人要求审查代�
 
 ## 如何使用
 
+若 `code_review` 未出现在当前工具表，先通过 `tool_search` 按名称查找并加载，再直接调用。
+
 - `code_review(mode="review", path="<仓库根>")`：审查指定仓库的**未提交改动**（git diff）。最常用。
 - `code_review(mode="scan", path="<仓库根>")`：**整目录审计**，适合陌生代码库。
 

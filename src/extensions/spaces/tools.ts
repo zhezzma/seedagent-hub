@@ -102,6 +102,7 @@ function errorResult(message: string, details: JsonObject = {}): ToolExecutionRe
 export function createSpaceAppTool(resolveStore: () => SpacesStore = getDefaultSpacesStore): ToolRegistration {
     return {
         name: "space_app",
+        deferred: true,
         description:
             "管理用户的持久化可视化空间（小应用）：列出空间、查看结构与源码、创建空间、更新或局部 patch 界面以及删除空间。",
         parameters: SpaceAppParams,
@@ -234,6 +235,7 @@ export function createSpaceAppTool(resolveStore: () => SpacesStore = getDefaultS
 export function createSpaceDataTool(resolveStore: () => SpacesStore = getDefaultSpacesStore): ToolRegistration {
     return {
         name: "space_data",
+        deferred: true,
         description:
             "读写任意空间（小应用）的持久化集合记录与 KV 状态，所有变更实时同步到用户界面。",
         parameters: SpaceDataParams,

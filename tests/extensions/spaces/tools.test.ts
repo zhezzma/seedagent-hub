@@ -2,6 +2,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxProvider, fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { createRegistry, defineExtension, Harness, MemoryStorage } from "@earendil-works/pi-durable";
+import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { configureSpacesEvents } from "@/extensions/spaces/events.js";
 import { createSpacesStore, type SpacesStore } from "@/extensions/spaces/store.js";
 import { createSpaceAppTool, createSpaceDataTool } from "@/extensions/spaces/tools.js";
@@ -117,5 +122,45 @@ describe("space_app 与 space_data Agent 工具", () => {
         expect(events.some((e) => e.data.kind === "app_created" && e.data.appId === "sprint")).toBe(true);
         expect(events.some((e) => e.data.kind === "ui_updated" && e.data.appId === "sprint")).toBe(true);
         expect(events.some((e) => e.data.kind === "data_changed" && e.data.appId === "sprint")).toBe(true);
+    });
+
+    it("real harness discovers and calls a deferred space tool without loading denied tools", async () => {
+        const ctx = BACKGROUND_CONTEXT;
+        const models = createModels();
+        const faux = fauxProvider();
+        models.setProvider(faux.provider);
+        faux.setResponses([
+            fauxAssistantMessage([fauxToolCall("tool_search", { query: "space_data" }, { id: "denied-search" })], { stopReason: "toolUse" }),
+            fauxAssistantMessage([fauxToolCall("tool_search", { query: "space_app", limit: 1 }, { id: "allowed-search" })], { stopReason: "toolUse" }),
+            fauxAssistantMessage([fauxToolCall("space_app", { action: "list" }, { id: "list-apps" })], { stopReason: "toolUse" }),
+            fauxAssistantMessage([fauxText("Listed apps")]),
+        ]);
+        const registry = createRegistry();
+        const app = createSpaceAppTool(() => store);
+        const data = createSpaceDataTool(() => store);
+        registry.install(defineExtension({ name: "spaces", tools: [app, data] }));
+        registry.install(createToolSearchExtension());
+        const harness = await Harness.open(new MemoryStorage(), { models, registry }, ctx);
+        try {
+            const root = await harness.root(ctx, { agent: { model: { provider: "faux", modelId: "faux-1" }, tools: { remove: [data] } } });
+            const before = await root.agent(ctx);
+            expect(before.tools.map(t => t.name)).toEqual(["tool_search"]);
+            expect(before.deferred.map(t => t.name)).toEqual(["space_app"]);
+            expect(before.callable.map(t => t.name)).not.toContain("space_data");
+            const outcome = await (await root.submit({ type: "input", content: "List my spaces" }, ctx)).wait(ctx);
+            expect(outcome.status).toBe("done");
+            const after = await root.agent(ctx);
+            expect(after.tools.map(t => t.name)).toContain("space_app");
+            expect(after.tools.map(t => t.name)).not.toContain("space_data");
+            const entries = await root.entries({}, 50, undefined, ctx);
+            const results = entries.items.flatMap(entry => entry.model ?? []).filter(m => m.role === "toolResult");
+            const searches = results.filter(m => m.toolName === "tool_search");
+            expect(searches).toHaveLength(2);
+            expect(searches.map(m => m.details)).toContainEqual({ loaded: ["space_app"] });
+            expect(searches.map(m => m.details)).toContainEqual({ loaded: [] });
+            expect(results.find(m => m.toolName === "space_app")).toMatchObject({ isError: false, details: { action: "list", count: 0 } });
+        } finally {
+            await harness.close(ctx);
+        }
     });
 });

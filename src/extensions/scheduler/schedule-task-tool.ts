@@ -14,6 +14,7 @@ const DEFAULT_DELIVERY_TARGETS = [{ type: "notification" as const }];
 export function createScheduleTaskTool(): ToolRegistration {
     return {
         name: "schedule_task",
+        deferred: true,
         description: "安排在未来或定期自动运行的任务。当用户要求做某事“稍后”、“每天”、“5分钟后”等时使用此功能。",
         parameters: Type.Object({
             name: Type.String({ description: "任务的简短描述性名称（例如，“检查服务器日志”，“每日摘要”）。" }),

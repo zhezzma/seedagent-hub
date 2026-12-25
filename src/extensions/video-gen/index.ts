@@ -108,6 +108,7 @@ export function createGenerateVideoTool(
 ): ToolRegistration<ReturnType<typeof buildToolParams>> {
     return defineTool({
         name: "generate_video",
+        deferred: true,
         description: buildToolDescription(),
         parameters: buildToolParams(),
         async execute(params: ToolParams, api: ToolExecutionApi, context: Context) {
