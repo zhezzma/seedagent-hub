@@ -677,9 +677,9 @@ function onOrbClick() {
     gap: 0.5rem;
     padding: 0.45rem 0.35rem;
     border-radius: 9999px;
-    background: rgba(32, 34, 42, 0.84);
-    color: #f8fafc;
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(36, 36, 36, 0.92);
+    color: #efefef;
+    border: 1px solid #2e2e2e;
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34);
     backdrop-filter: blur(16px);
     -webkit-backdrop-filter: blur(16px);
@@ -718,7 +718,7 @@ function onOrbClick() {
     border: none;
     padding: 0;
     background: transparent;
-    color: rgba(248, 250, 252, 0.92);
+    color: rgba(239, 239, 239, 0.9);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -728,7 +728,7 @@ function onOrbClick() {
 }
 
 .vc-capsule-btn:hover {
-    background: rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.1);
 }
 
 .vc-capsule-btn:active {
@@ -780,8 +780,8 @@ function onOrbClick() {
 }
 
 .vc-orb-listening {
-    background: radial-gradient(circle at 35% 30%, #60a5fa, #2563eb);
-    box-shadow: 0 0 36px rgba(59, 130, 246, 0.35);
+    background: radial-gradient(circle at 35% 30%, #00b1ff, #1e729e);
+    box-shadow: 0 0 36px rgba(0, 177, 255, 0.32);
 }
 
 .vc-orb-user {
@@ -790,23 +790,23 @@ function onOrbClick() {
 }
 
 .vc-orb-thinking {
-    background: radial-gradient(circle at 35% 30%, #c084fc, #7c3aed);
-    box-shadow: 0 0 40px rgba(139, 92, 246, 0.4);
+    background: radial-gradient(circle at 35% 30%, #1e729e, #2a2a2a);
+    box-shadow: 0 0 36px rgba(0, 177, 255, 0.25);
     animation: vc-breathe 1.6s ease-in-out infinite;
 }
 
 .vc-orb-speaking {
-    background: radial-gradient(circle at 35% 30%, #38bdf8, #6366f1);
-    box-shadow: 0 0 48px rgba(99, 102, 241, 0.48);
+    background: radial-gradient(circle at 35% 30%, #00b1ff, #1e729e);
+    box-shadow: 0 0 48px rgba(0, 177, 255, 0.48);
 }
 
 .vc-orb-connecting {
-    background: radial-gradient(circle at 35% 30%, #94a3b8, #475569);
+    background: radial-gradient(circle at 35% 30%, #8a8a8a, #2e2e2e);
     animation: vc-breathe 1.2s ease-in-out infinite;
 }
 
 .vc-orb-muted {
-    background: radial-gradient(circle at 35% 30%, #9ca3af, #4b5563);
+    background: radial-gradient(circle at 35% 30%, #626262, #2a2a2a);
     box-shadow: none;
 }
 

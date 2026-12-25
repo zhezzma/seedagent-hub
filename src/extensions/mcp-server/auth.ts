@@ -1173,7 +1173,7 @@ export function renderAuthorizeHtml(params: {
     errorMessage?: string;
 }): string {
     const errBlock = params.errorMessage
-        ? `<p style="color:#dc2626;background:#fee2e2;padding:10px 12px;border-radius:8px;font-size:14px;">${escapeHtml(params.errorMessage)}</p>`
+        ? `<p style="color:#fca5a5;background:rgba(248,81,73,0.15);border:1px solid rgba(248,81,73,0.35);padding:10px 12px;border-radius:8px;font-size:14px;">${escapeHtml(params.errorMessage)}</p>`
         : "";
     const unregisteredWarn = params.unregisteredLoopback
         ? `<div class="warn" style="color:#fca5a5;font-weight:600;margin-top:6px;">⚠ 未预先注册的本机回环客户端（未走 DCR 注册），请确认这是您正在使用的本机应用。</div>`
@@ -1191,19 +1191,20 @@ export function renderAuthorizeHtml(params: {
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>授权访问 SeedAgent 本地 MCP</title>
 <style>
-  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:#0f172a; color:#e2e8f0; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; padding:16px; }
-  .card { background:#1e293b; border:1px solid #334155; border-radius:14px; max-width:460px; width:100%; padding:24px; box-shadow:0 20px 50px rgba(0,0,0,.4); }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:#181818; color:#efefef; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; padding:16px; }
+  .card { background:#242424; border:1px solid #2e2e2e; border-radius:14px; max-width:460px; width:100%; padding:24px; box-shadow:0 20px 50px rgba(0,0,0,.45); }
   h1 { margin:0 0 8px; font-size:20px; }
-  p.sub { margin:0 0 18px; color:#94a3b8; font-size:14px; line-height:1.5; }
-  .meta { background:#0f172a; border-radius:8px; padding:12px; font-size:13px; margin-bottom:16px; word-break:break-all; line-height:1.6; }
-  .origin-highlight { background:#1e3a5f; border:1px solid #38bdf8; color:#e0f2fe; border-radius:6px; padding:8px 10px; margin:6px 0 8px; font-family:monospace; font-size:13px; font-weight:600; }
+  p.sub { margin:0 0 18px; color:#8a8a8a; font-size:14px; line-height:1.5; }
+  .meta { background:#1c1c1c; border:1px solid #2e2e2e; border-radius:8px; padding:12px; font-size:13px; margin-bottom:16px; word-break:break-all; line-height:1.6; }
+  .origin-highlight { background:rgba(0,177,255,0.12); border:1px solid #00b1ff; color:#efefef; border-radius:6px; padding:8px 10px; margin:6px 0 8px; font-family:monospace; font-size:13px; font-weight:600; }
   .warn { color:#fbbf24; font-size:12px; margin-top:4px; }
-  label { display:block; font-size:13px; margin-bottom:6px; color:#cbd5e1; }
-  input[type=password] { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid #475569; background:#0f172a; color:#f8fafc; font-size:14px; margin-bottom:16px; }
+  label { display:block; font-size:13px; margin-bottom:6px; color:#d4d4d4; }
+  input[type=password] { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid #2e2e2e; background:#363636; color:#efefef; font-size:14px; margin-bottom:16px; }
+  input[type=password]:focus { outline:2px solid #00b1ff; border-color:#00b1ff; }
   .actions { display:flex; gap:10px; }
   button { flex:1; padding:10px 14px; border-radius:8px; border:none; font-size:14px; font-weight:600; cursor:pointer; }
-  button.approve { background:#2563eb; color:#fff; }
-  button.deny { background:#334155; color:#e2e8f0; }
+  button.approve { background:#00b1ff; color:#ffffff; }
+  button.deny { background:#2e2e2e; color:#efefef; }
 </style>
 </head>
 <body>

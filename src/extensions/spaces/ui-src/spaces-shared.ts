@@ -145,6 +145,12 @@ ${entries}
   --space-border: color-mix(in oklab, var(--color-base-content, #1f2937) 14%, transparent);
   --space-muted: color-mix(in oklab, var(--color-base-content, #1f2937) 58%, transparent);
 }
+[data-theme="dark"] {
+  color-scheme: dark;
+}
+[data-theme="light"] {
+  color-scheme: light;
+}
 html, body {
   background: var(--color-base-100, #ffffff);
   color: var(--color-base-content, #111827);
@@ -155,10 +161,13 @@ html, body {
 }
 
 /** A static historical preview deliberately has no space instance or RPC bridge. */
-export function assembleHistoryPreview(rawHtml: string, themeVars: Record<string, string>): string {
+export function assembleHistoryPreview(rawHtml: string, themeVars: Record<string, string>, theme?: "light" | "dark"): string {
+    const resolvedTheme: "light" | "dark" = theme === "dark" ? "dark"
+        : theme === "light" ? "light"
+        : (typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light");
     // Install the policy before any historical markup (including external styles/images).
     const policy = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
-    return `<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}"><style>${buildThemeCssText(themeVars)}</style>${rawHtml.replace(/^\s*<!doctype[^>]*>/i, "")}`;
+    return `<!DOCTYPE html><html data-theme="${resolvedTheme}"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}"><style>${buildThemeCssText(themeVars)}</style>${rawHtml.replace(/^\s*<!doctype[^>]*>/i, "")}`;
 }
 
 function safeJsonForScript(value: unknown): string {

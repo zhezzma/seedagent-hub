@@ -18,9 +18,9 @@ const pendingWrites = new Set<() => void>();
 
 function theme(dark: boolean): ITheme {
     return dark ? {
-        background: "#171717", foreground: "#ededed", cursor: "#ededed", selectionBackground: "#444444",
-        black: "#171717", red: "#f87171", green: "#86efac", yellow: "#facc15", blue: "#93c5fd", magenta: "#c4b5fd", cyan: "#67e8f9", white: "#e5e5e5",
-        brightBlack: "#888888", brightRed: "#fca5a5", brightGreen: "#bbf7d0", brightYellow: "#fde68a", brightBlue: "#bfdbfe", brightMagenta: "#ddd6fe", brightCyan: "#a5f3fc", brightWhite: "#ffffff",
+        background: "#181818", foreground: "#efefef", cursor: "#00b1ff", cursorAccent: "#181818", selectionBackground: "#1e729e80",
+        black: "#181818", red: "#f87171", green: "#86efac", yellow: "#facc15", blue: "#00b1ff", magenta: "#c4b5fd", cyan: "#67e8f9", white: "#d4d4d4",
+        brightBlack: "#8a8a8a", brightRed: "#fca5a5", brightGreen: "#bbf7d0", brightYellow: "#fde68a", brightBlue: "#00b1ff", brightMagenta: "#ddd6fe", brightCyan: "#a5f3fc", brightWhite: "#ffffff",
     } : {
         background: "#ffffff", foreground: "#242424", cursor: "#242424", selectionBackground: "#dfe6f0",
         black: "#242424", red: "#b91c1c", green: "#15803d", yellow: "#92400e", blue: "#1d4ed8", magenta: "#7e22ce", cyan: "#0e7490", white: "#d4d4d4",
