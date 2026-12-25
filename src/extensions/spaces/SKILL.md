@@ -47,6 +47,8 @@ description: 创建、迭代与操作用户的持久化可视化空间（小应�
 4. **实时双向同步**：页面启动时必须注册 `SeedApp.onDataChange(() => reload())`，确保 AI 用 `space_data` 修改数据或另一端更新时画面自动刷新。
 5. **交互完整**：支持桌面与窄屏/移动端布局、提供清晰空状态、删除前用 `await SeedApp.ui.confirm(...)` 确认、操作完成可给轻量 `SeedApp.ui.toast(...)`。
 
+6. **外链跳转**：使用 `<a href="https://example.com" target="_blank" rel="noopener noreferrer">链接</a>`；宿主在用户实际点击时打开 HTTP(S) 外链，无需 `window.open`、Tauri API 或放宽沙箱权限。`javascript:` 等非 HTTP(S) 外链不会打开。
+
 ## 五、`window.SeedApp` 运行时 API 速查
 
 ```js

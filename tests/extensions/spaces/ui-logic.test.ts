@@ -32,6 +32,9 @@ describe("spaces UI 纯逻辑与沙箱安全契约", () => {
         expect(out).toContain("msg.instanceId !== instanceId");
         expect(out).toContain("window.SeedApp = Object.freeze");
         expect(out).toContain('rpc("ui.renderMarkdown", { content: content })');
+        expect(out).toContain('document.addEventListener("click"');
+        expect(out).toContain('if (!ev.isTrusted) return');
+        expect(out).toContain('rpc("ui.openExternalLink", { url: anchor.getAttribute("href") })');
         expect(out.indexOf("__seed_space_bridge__")).toBeLessThan(out.indexOf("<title>Demo</title>"));
 
         const escaped = assembleSpaceHtml("<html><head></head><body></body></html>", {
@@ -93,6 +96,9 @@ describe("spaces UI 纯逻辑与沙箱安全契约", () => {
         expect(frameSrc).toContain(':key="frameKey"');
         expect(frameSrc).toContain("if (!win || !reqInstanceId || !reqAppId || ev.source !== win) return");
         expect(frameSrc).toContain("msg.instanceId !== reqInstanceId");
+        expect(frameSrc).toContain('!navigator.userActivation?.isActive');
+        expect(frameSrc).toContain('url.protocol !== "https:" && url.protocol !== "http:"');
+        expect(frameSrc).toContain('ctx.ui.openExternalLink(url.href)');
         expect(frameSrc).toContain("askAiWithSpace(ctx, prompt, targetAppId)");
         expect(frameSrc).toContain("if (!prompt) return false;");
         expect(frameSrc).toContain("if (activeInstanceId.value !== reqInstanceId || iframeRef.value?.contentWindow !== sourceWin) return");

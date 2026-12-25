@@ -307,6 +307,20 @@ export function assembleSpaceHtml(
     });
   }
 
+  // Tauri's opener listens on window.click. An opaque srcdoc origin cannot
+  // invoke native IPC, so intercept the normal new-tab action at document
+  // level, after the app's own element handlers and before window bubbling.
+  document.addEventListener("click", function(ev) {
+    if (ev.defaultPrevented || ev.button !== 0 || ev.altKey) return;
+    var anchor = ev.composedPath().find(function(node) { return node instanceof HTMLAnchorElement; });
+    if (!anchor || !anchor.hasAttribute("href") || anchor.hasAttribute("download")) return;
+    if (anchor.target.toLowerCase() !== "_blank" && !ev.ctrlKey && !ev.shiftKey && !ev.metaKey) return;
+    ev.preventDefault();
+    if (!ev.isTrusted) return;
+    void rpc("ui.openExternalLink", { url: anchor.getAttribute("href") }).catch(function(err) {
+      reportError(err.message);
+    });
+  });
   window.addEventListener("message", function(ev) {
     if (ev.source !== window.parent) return;
     var msg = ev.data;

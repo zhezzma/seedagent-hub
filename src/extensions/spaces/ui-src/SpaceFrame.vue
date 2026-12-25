@@ -40,6 +40,7 @@ const activeInstanceId = ref("");
 let loadSeq = 0;
 let metaSeq = 0;
 let instanceSeq = 0;
+let lastExternalOpen = -Infinity;
 
 function makeInstanceId(appId: string): string {
     return `${appId}:${++instanceSeq}:${Math.random().toString(36).slice(2, 10)}`;
@@ -254,6 +255,21 @@ async function handleRpc(targetAppId: string, method: string, params: Record<str
                 message: String(params.message ?? ""),
                 danger: Boolean(params.opts?.danger),
             });
+        }
+        case "ui.openExternalLink": {
+            // Never grant the opaque frame native IPC or popup permission. A
+            // foreground user action is required even for a forged bridge call.
+            if (!navigator.userActivation?.isActive || typeof params.url !== "string") return false;
+            let url: URL;
+            try { url = new URL(params.url.trim()); } catch { return false; }
+            if (url.protocol !== "https:" && url.protocol !== "http:") return false;
+            // A real transient activation can survive asynchronous messages;
+            // prevent a frame from opening many native windows in a single burst.
+            const now = performance.now();
+            if (now - lastExternalOpen < 500) return false;
+            lastExternalOpen = now;
+            ctx.ui.openExternalLink(url.href);
+            return true;
         }
         case "ui.copy": {
             return await ctx.ui.writeClipboard(String(params.text ?? ""));
