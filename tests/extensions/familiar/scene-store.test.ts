@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import type { ExtensionContext } from "@seedagent/sdk";
+import { familiarMemoryRecordsPath, upsertFamiliarMemoryRecord } from "@/extensions/familiar/memory-records.js";
 import { writeFamiliarConfig } from "@/extensions/familiar/config.js";
 import { setFamiliarContext } from "@/extensions/familiar/ctx.js";
 import { createFamiliarRoutes } from "@/extensions/familiar/server-routes.js";
@@ -163,6 +164,8 @@ describe("familiar scene store — lifecycle, protection, index, archive & backu
             getLastManualDeleteAt: () => 0,
         });
 
+        const [rec1, rec2, rec3] = await Promise.all(["python", "go", "uv"].map(key =>
+            upsertFamiliarMemoryRecord({ kind: "fact", topic: "backend", key, content: key }, ctx)));
         // 1. create + reject secret + reject second create in same batch
         const r1 = await applyAutoSceneBatch([
             {
@@ -173,7 +176,7 @@ describe("familiar scene store — lifecycle, protection, index, archive & backu
                 keywords: ["Python", "FastAPI"],
                 summary: "Python 异步后端实践",
                 content: "# Python 后端规范\n\n使用异步架构。",
-                sourceRecords: ["rec_1"],
+                sourceRecords: [rec1.id],
             },
             {
                 op: "create",
@@ -198,7 +201,7 @@ describe("familiar scene store — lifecycle, protection, index, archive & backu
                 keywords: ["Go", "微服务"],
                 summary: "Go 服务开发规范",
                 content: "# Go 后端规范\n\n强调简洁接口。",
-                sourceRecords: ["rec_2"],
+                sourceRecords: [rec2.id],
             },
         ], guard(), ctx);
         expect(r2.applied.create).toBe(1);
@@ -214,7 +217,7 @@ describe("familiar scene store — lifecycle, protection, index, archive & backu
                 keywords: ["Python", "FastAPI", "uv"],
                 summary: "Python 异步后端与依赖管理",
                 content: "# Python 后端规范\n\n使用 uv 与异步架构。",
-                sourceRecords: ["rec_3"],
+                sourceRecords: [rec3.id],
             },
             {
                 op: "update",
@@ -251,7 +254,7 @@ describe("familiar scene store — lifecycle, protection, index, archive & backu
         expect(r4.autoCount).toBe(1);
         const merged = readSceneDetailSync("backend-stack.md", ctx);
         expect(merged.ok && merged.detail.meta.heat).toBe(4); // 2 + 1 + 1
-        expect(merged.ok && merged.detail.meta.sourceRecords).toEqual(["rec_1", "rec_3", "rec_2"]);
+        expect(merged.ok && merged.detail.meta.sourceRecords).toEqual([rec1.id, rec3.id, rec2.id]);
         expect(listArchivedScenes(ctx).length).toBe(2);
 
         // 4. split merged scene into two
@@ -471,10 +474,16 @@ describe("familiar scene store — lifecycle, protection, index, archive & backu
         await deleteSceneToArchive("old-topic.md", { reason: "user_deleted" }, ctx);
         const deletedAt = readSceneTombstones(ctx).at(-1)!.deletedAt;
 
+        const oldEvidence = await upsertFamiliarMemoryRecord({ kind: "fact", topic: "old", key: "old", content: "old" }, ctx);
+        const newEvidence = await upsertFamiliarMemoryRecord({ kind: "fact", topic: "old", key: "new", content: "new" }, ctx);
+        const evidencePath = familiarMemoryRecordsPath(ctx);
+        const evidenceRecords = JSON.parse(readFileSync(evidencePath, "utf8"));
+        for (const record of evidenceRecords) record.source.ts = record.id === oldEvidence.id ? deletedAt - 5000 : deletedAt + 5000;
+        writeFileSync(evidencePath, JSON.stringify(evidenceRecords));
         const mixedClock = {
             records: new Map<string, number>([
-                ["rec_old", deletedAt - 5000],
-                ["rec_new", deletedAt + 5000],
+                [oldEvidence.id, deletedAt - 5000],
+                [newEvidence.id, deletedAt + 5000],
             ]),
             episodes: new Map<string, number>(),
             activities: new Map<string, number>(),
@@ -497,7 +506,7 @@ describe("familiar scene store — lifecycle, protection, index, archive & backu
             keywords: ["old"],
             summary: "stale replay",
             content: "stale body",
-            sourceRecords: ["rec_old"],
+            sourceRecords: [oldEvidence.id],
         }], mixedGuard, ctx);
         expect(blockedOld.applied.create).toBe(0);
         expect(blockedOld.rejected).toBe(1);
@@ -522,9 +531,22 @@ describe("familiar scene store — lifecycle, protection, index, archive & backu
             keywords: ["old"],
             summary: "new evidence",
             content: "new body",
-            sourceRecords: ["rec_new"],
+            sourceRecords: [newEvidence.id],
         }], mixedGuard, ctx);
         expect(allowedNew.applied.create).toBe(1);
+    });
+
+    it("rejects valid-looking nonexistent source record IDs and stale source versions without partially writing scenes", async () => {
+        const ctx = createCtx();
+        const old = await upsertFamiliarMemoryRecord({ kind: "fact", topic: "scene", key: "source", content: "first fact" }, ctx);
+        const guard = { isValid: () => true, batchStartedAt: Date.now(), batchMaxEvidenceTs: old.source.ts, getLastManualDeleteAt: () => 0,
+            evidenceClock: { records: new Map([[old.id, old.source.ts]]), recordVersions: new Map([[old.id, old.updatedAt]]), episodes: new Map<string, number>(), activities: new Map<string, number>(), minPendingTs: old.source.ts } };
+        const create = { op: "create" as const, filename: "source-proof.md", title: "source proof", topic: "source", keywords: ["source"], summary: "proof of provenance", content: "body" };
+        expect((await applyAutoSceneBatch([{ ...create, sourceRecords: ["abcdef0123456789abcdef01"] }], guard, ctx)).rejected).toBe(1);
+        expect(syncAndReadSceneIndex(ctx)).toHaveLength(0);
+        await upsertFamiliarMemoryRecord({ kind: "fact", topic: "scene", key: "source", content: "second fact" }, ctx);
+        expect((await applyAutoSceneBatch([{ ...create, sourceRecords: [old.id] }], guard, ctx)).rejected).toBe(1);
+        expect(syncAndReadSceneIndex(ctx)).toHaveLength(0);
     });
 
     it("exposes complete scene REST CRUD, 409 conflict, origin toggle, archive restore, and organize endpoint", async () => {

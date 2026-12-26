@@ -16,7 +16,7 @@ import { getFamiliarContext } from "./ctx.js";
 import { readFileLedgerSync } from "./file-store.js";
 import { cancelFamiliarSessionWakeTasks, pauseFamiliarWakesForAgent, reconcileFamiliarWakes } from "./wake.js";
 import { pauseEventSourcesForAgent } from "./event-inbox.js";
-import { buildFamiliarCuratedPromptBlock, buildFamiliarMemoryPromptBlock, readMemoryOverview } from "./memory-store.js";
+import { buildFamiliarActivityPromptBlock, buildFamiliarCuratedPromptBlock, buildFamiliarMemoryPromptBlock, readMemoryOverview } from "./memory-store.js";
 import {
     FAMILIAR_ORIGIN_KEY,
     hasFamiliarOrigin,
@@ -465,24 +465,13 @@ export async function buildFamiliarRuntimeInstruction(
         if (content.trim()) lines.push("", `[${id.toUpperCase()}.md]\n${chars.slice(0,8000).join("")}${chars.length > 8000 ? "\n[截断；使用 familiar_memory read_document 继续读取 offset=8000]" : ""}`);
     }
 
-    // 独立活动面板摘要（跨会话、跨压缩、跨换绑永久可见）
-    const { activities } = readFamiliarActivities(ctx);
-    const active = activities.filter((a) => a.status === "needs_attention" || a.status === "in_progress");
-    if (active.length > 0) {
-        const boardLines = active.slice(0, 10).map((a) => {
-            const tag = a.status === "needs_attention" ? "[需要关注]" : "[进行中]";
-            const reason = a.attentionReason ? `（${a.attentionReason}）` : "";
-            const sum = a.summary ? `：${a.summary}` : "";
-            const tasks = (a.tasks ?? []).filter(t => t.status !== "completed").slice(0, 4).map(t => `  · ${t.id} [${t.status}] ${t.title}${t.nextStep ? `；下一步：${t.nextStep.slice(0, 120)}` : ""}`);
-            return [`- ${tag} ${a.id} ${a.title}${reason}${sum}`, ...tasks].join("\n");
-        });
-        lines.push("", `当前未完成活动面板：\n${boardLines.join("\n")}`);
-    }
-
     const curated = buildFamiliarCuratedPromptBlock(ctx);
     if (curated) lines.push("", curated);
     if (cfg.memorySyncEnabled) {
         lines.push("", buildFamiliarMemoryPromptBlock(ctx, query));
+    } else {
+        const activity = buildFamiliarActivityPromptBlock(ctx, query);
+        if (activity) lines.push("", activity);
     }
 
     return lines.join("\n");

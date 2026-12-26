@@ -25,7 +25,7 @@ import { basename, join, resolve, sep } from "node:path";
 import type { ExtensionContext } from "@seedagent/sdk";
 import { writeFileAtomicSync } from "../../shared/atomic-write.js";
 import { getFamiliarContext } from "./ctx.js";
-import { isCurrentMemorySession, isUnsafeMemoryText } from "./memory-records.js";
+import { isCurrentMemorySession, isUnsafeMemoryText, listFamiliarMemoryRecords } from "./memory-records.js";
 import {
     decodeSceneBytes,
     formatSceneBlock,
@@ -1303,6 +1303,7 @@ export async function writeSceneFromTool(
 
 export interface AutoSceneEvidenceClock {
     records: ReadonlyMap<string, number>;
+    recordVersions?: ReadonlyMap<string, number>;
     episodes: ReadonlyMap<string, number>;
     activities: ReadonlyMap<string, number>;
     minPendingTs: number;
@@ -1381,6 +1382,11 @@ export async function applyAutoSceneBatch(
             return d;
         };
 
+        // Validate new citations against live storage at commit, not merely
+        // syntactically plausible IDs from the model or inherited old metadata.
+        const liveRecords = new Map<string, ReturnType<typeof listFamiliarMemoryRecords>[number]>();
+        try { for (const record of listFamiliarMemoryRecords(ctx)) liveRecords.set(record.id, record); }
+        catch { /* fail closed for new record citations, allow independent episode/scene operations */ }
         const validateAutoPayload = (
             payload: {
                 title: string;
@@ -1395,6 +1401,12 @@ export async function applyAutoSceneBatch(
             filenameHint?: string,
         ): { title: string; topic: string; keywords: string[]; summary: string; body: string } | undefined => {
             try {
+                if ((payload.sourceRecords ?? []).some(id => {
+                    const record = liveRecords.get(id);
+                    const evidence = guard.evidenceClock?.records;
+                    return !record || (evidence !== undefined && evidence.get(id) !== record.source.ts)
+                        || (guard.evidenceClock?.recordVersions !== undefined && guard.evidenceClock.recordVersions.get(id) !== record.updatedAt);
+                })) return undefined;
                 const title = sanitizeMetaScalar(payload.title, 80);
                 const topic = sanitizeMetaScalar(payload.topic, 80);
                 const keywords = normalizeSceneKeywords(payload.keywords);

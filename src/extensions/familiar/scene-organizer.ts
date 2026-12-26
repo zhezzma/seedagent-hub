@@ -14,8 +14,8 @@ import type { ExtensionContext } from "@seedagent/sdk";
 import { writeFileAtomicSync } from "../../shared/atomic-write.js";
 import { readActivitiesStateSync } from "./activity-store.js";
 import { readFamiliarConfig, resolveFamiliarMemoryModel } from "./config.js";
-import { readFamiliarDocument } from "./document-store.js";
 import {
+    extractCuratedDedupHints,
     isUnsafeMemoryText,
     listFamiliarMemoryRecords,
     memoryQueryTokens,
@@ -414,26 +414,6 @@ export function parsePlanResponse(raw: unknown): { needRead?: string[]; operatio
     return { operations: ops, malformedCount };
 }
 
-function extractCuratedDedupHints(ctx: ExtensionContext): string[] {
-    const hints: string[] = [];
-    for (const id of ["user", "memory"] as const) {
-        try {
-            const content = readFamiliarDocument(id, ctx).content;
-            if (!content.trim() || isUnsafeMemoryText(content)) continue;
-            const headings = content
-                .split(/\r?\n/)
-                .filter((line) => /^[ \t]*#{1,3}[ \t]+/.test(line))
-                .map((line) => line.trim())
-                .slice(0, 6);
-            const snippet = headings.length > 0 ? headings.join(" | ") : content.replace(/\s+/g, " ").trim().slice(0, 260);
-            hints.push(`${id.toUpperCase()}.md: ${snippet.slice(0, 380)}`);
-        } catch {
-            // ignore missing curated doc
-        }
-    }
-    return hints;
-}
-
 /** 活动脱敏摘要：按字段过滤敏感信息，命中 title/summary 跳过整条活动，命中单步/单任务则过滤该项。 */
 function summarizeSafeActivity(act: FamiliarActivity) {
     if (isUnsafeMemoryText(`${act.title}\n${act.summary}`)) return undefined;
@@ -578,6 +558,7 @@ function collectBatchInputs(
 
     const evidenceClock: AutoSceneEvidenceClock = {
         records: recordTsMap,
+        recordVersions: new Map(relatedRecords.map(r => [r.id, r.updatedAt])),
         episodes: episodeTsMap,
         activities: activityTsMap,
         minPendingTs,

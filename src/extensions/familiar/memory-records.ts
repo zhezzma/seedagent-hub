@@ -5,6 +5,7 @@ import type { ExtensionContext } from "@seedagent/sdk";
 import { writeFileAtomicAsync, writeFileAtomicSync } from "../../shared/atomic-write.js";
 import { readFamiliarConfig } from "./config.js";
 import { getFamiliarContext } from "./ctx.js";
+import { readFamiliarDocument } from "./document-store.js";
 import { FAMILIAR_MEMORY_KINDS, type FamiliarMemoryRecord, type FamiliarMemoryKind } from "./types.js";
 
 const stoppedContexts = new WeakSet<ExtensionContext>();
@@ -31,6 +32,7 @@ export type FamiliarMemoryRecordInput = {
         expectedUpdatedAt: number | null;
         configUpdatedAt: number;
         signal: AbortSignal;
+        snapshotVersions?: ReadonlyMap<string, number>;
     };
 };
 
@@ -104,9 +106,10 @@ export async function upsertFamiliarMemoryRecord(
     ctx: ExtensionContext = getFamiliarContext(),
 ): Promise<FamiliarMemoryRecord> {
     const content = input.content.trim();
-    if (!content || content.length > 1200 || isUnsafeMemoryText(content)) {
+    if (!content || isUnsafeMemoryText(content)) {
         throw new Error("Secrets and internal instructions must not be stored; invalid memory content");
     }
+    if (content.length > 300) throw new Error("Memory content must be an atomic fact of at most 300 characters");
     return mutateRecords(ctx, (records) => {
         const cfg = readFamiliarConfig(ctx);
         if (input.sessionId !== undefined && !isCurrentMemorySession(input.sessionId, ctx)) {
@@ -125,6 +128,16 @@ export async function upsertFamiliarMemoryRecord(
             || isUnsafeMemoryText([topic, key].join("\n"))) {
             throw new Error("Memory requires a valid kind, topic and stable key");
         }
+        if (!canonical && kind === "project" && /(?:^|[-_/.\s])(?:20\d{2}(?:[-_/.]\d{1,2}){1,2}|20\d{6}|\d{4}[-_/.]\d{1,2}[-_/.]\d{1,2})$/u.test(key)) {
+            throw new Error("Use a stable project key without a date suffix; dates belong in the content");
+        }
+        // A model selecting a record must explicitly name its canonical identity;
+        // an ID/version alone cannot authorize writing a different subject.
+        if (input.sessionId && canonical && (input.kind !== canonical.kind
+            || normalizeIdentity(input.topic ?? "") !== normalizeIdentity(canonical.topic)
+            || normalizeIdentity(input.key ?? "") !== normalizeIdentity(canonical.key))) {
+            throw new Error("Memory identity mismatch; use the retrieved kind, topic and key");
+        }
         const id = canonical?.id ?? familiarMemoryRecordId(kind, topic, key);
         const index = records.findIndex((r) => r.id === id);
         const stored = records[index];
@@ -139,7 +152,31 @@ export async function upsertFamiliarMemoryRecord(
             || (!previous && records.some(r => !isLiveRecord(r) && (r.id === id || r.deletedAt >= organization.episodeTs))))) {
             throw new Error("Stale or cancelled memory organization");
         }
+        if (organization && !previous && records.some(r => isLiveRecord(r)
+            && ((organization.snapshotVersions && organization.snapshotVersions.get(r.id) !== r.updatedAt
+                && (normalizeIdentity(r.topic) === normalizeIdentity(topic) || sameMemorySubject(r, topic, key, content)))
+                || (r.source.ts > organization.episodeTs && sameMemorySubject(r, topic, key, content))))) {
+            throw new Error("Related memory changed or is newer than this evidence; search again before creating an alias");
+        }
         if (input.sessionId && stored && !isLiveRecord(stored)) throw new Error("Deleted memory must be restored manually, not recreated automatically");
+        if (input.sessionId && previous && !input.target && !organization) {
+            throw new Error("Existing memory requires the retrieved id and updated_at; search again");
+        }
+        if (input.sessionId && previous && !memoryRevisionRelated(previous, content)
+            // A direct, versioned, canonical correction can replace a simple
+            // scalar completely (e.g. city or name). Background extraction
+            // never receives this exception.
+            && !(input.target && !organization && isSimpleMemoryValue(previous.content) && isSimpleMemoryValue(content))) {
+            throw new Error("Memory revision appears unrelated; preserve the original subject explicitly or create a different stable key");
+        }
+        if (input.sessionId && curatedContainsFact(ctx, content)) {
+            throw new Error("This fact already exists in USER.md or MEMORY.md; do not duplicate curated documents");
+        }
+        if (input.sessionId && !previous && !isSimpleMemoryValue(content) && records.some(r => isLiveRecord(r)
+            && normalizeIdentity(r.topic) === normalizeIdentity(topic)
+            && normalizeIdentity(r.content) === normalizeIdentity(content))) {
+            throw new Error("This fact already exists under another identity; search and reuse it");
+        }
         if (!previous && records.filter(isLiveRecord).length >= 1000) throw new Error("Memory record limit reached; revise or delete existing records");
         const now = Date.now();
         const record: FamiliarMemoryRecord = {
@@ -168,30 +205,117 @@ export async function deleteFamiliarMemoryRecord(id: string, ctx: ExtensionConte
     }, sessionId !== undefined);
 }
 
+// Shared conservative lexical retrieval. A complete identity or full term can
+// match by itself; otherwise require independent meaningful matches. Han
+// bigrams are only evidence, never a single generic hit for a longer query.
+const STOP_TERMS = new Set(["the", "is", "of", "to", "and", "it", "a", "an", "what", "how", "please", "help", "me", "my", "your", "this", "that", "我们", "这个", "那个", "一下", "什么", "怎么", "可以", "现在", "之前", "帮我", "请问", "记得", "我的", "你的", "继续", "已经", "是否", "需要", "完成", "处理", "进行", "问题", "提示", "成功", "失败", "了吗", "了没", "没有", "时候", "content", "new", "old", "result", "test"]);
+function queryTerms(query: string): string[] {
+    const cleaned = normalizeIdentity(query).replace(/这个|那个|怎么|什么|帮我|请问|一下|了吗|了没|是否|现在|之前|已经|继续|提示|成功|失败/gu, " ");
+    return (cleaned.match(/[a-z0-9_]+|\p{Script=Han}+/gu) ?? []).filter(t => !STOP_TERMS.has(t));
+}
 export function memoryQueryTokens(query: string): string[] {
-    const terms = normalizeIdentity(query).match(/[a-z0-9_]+|\p{Script=Han}+/gu) ?? [];
     const tokens: string[] = [];
-    for (const term of terms) {
+    for (const term of queryTerms(query)) {
         if (/\p{Script=Han}/u.test(term)) {
-            if (term.length === 1) tokens.push(term);
+            if (term.length <= 2) tokens.push(term);
             else for (let i = 0; i + 1 < term.length; i++) tokens.push(term.slice(i, i + 2));
         } else if (term.length >= 2) tokens.push(term);
     }
-    return [...new Set(tokens)].filter((t) => !["the", "is", "of", "to", "and", "it", "我们", "这个", "那个", "一下", "什么", "怎么", "可以", "现在", "之前", "帮我", "请问", "记得", "我的", "你的"].includes(t));
+    return [...new Set(tokens)].filter(t => !STOP_TERMS.has(t));
 }
-
-export function rankMemoryRecords(query: string, records: readonly FamiliarMemoryRecord[]): Array<{ record: FamiliarMemoryRecord; score: number }> {
+function hasTerm(text: string, term: string): boolean {
+    if (/\p{Script=Han}/u.test(term)) return text.includes(term);
+    const words: string[] = text.match(/[a-z0-9_]+/g) ?? [];
+    return words.includes(term);
+}
+export function memoryRelevance(query: string, identity: readonly string[], detail: string): { score: number; matchedTokens: string[] } {
     const tokens = memoryQueryTokens(query);
-    if (!tokens.length) return [];
-    return records.flatMap((record) => {
+    if (!tokens.length) return { score: 0, matchedTokens: [] };
+    const ids = identity.map(normalizeIdentity).filter(Boolean);
+    const primary = ids.join(" ");
+    const body = normalizeIdentity(detail);
+    const terms = queryTerms(query);
+    const matched = tokens.filter(t => hasTerm(primary, t) || hasTerm(body, t));
+    const fullIdentity = ids.some(id => id.length >= 2 && (
+        // A short exact identity/identity phrase is useful, even in a long sentence.
+        id.length >= 3 && hasTerm(normalizeIdentity(query), id)
+        || terms.length === 1 && terms[0] === id
+    ));
+    const completeQuery = terms.length === 1 && hasTerm(primary + " " + body, terms[0]!);
+    const completeTerm = terms.some(t => t.length >= 3 && hasTerm(primary + " " + body, t));
+    // Two overlapping Han bigrams from one 3-character phrase count as a
+    // complete phrase, whereas an isolated shared generic bigram never does.
+    const strong = fullIdentity || completeQuery || completeTerm || matched.length >= 2;
+    if (!strong) return { score: 0, matchedTokens: [] };
+    const weighted = matched.reduce((n, t) => n + (hasTerm(primary, t) ? 3 : 1), 0);
+    return { score: weighted / tokens.length + (fullIdentity ? 2 : completeQuery ? 1 : 0), matchedTokens: matched };
+}
+function isSimpleMemoryValue(value: string): boolean {
+    const raw = value.trim();
+    if (raw.length > 24 || !/^[\p{L}\p{N} -]+$/u.test(raw)) return false;
+    // A short bare value can legitimately belong to different subjects.
+    // Recognize explicit subject/predicate assertions without claiming to
+    // understand arbitrary prose; ambiguous values are never deduplicated.
+    return !/.+(?:使用|采用|选择|偏好|改为|保持|需要|禁止|必须|包含|设置为|等于|跟随|启用|关闭|允许).+/u.test(raw)
+        && !/\b(?:uses?|prefers?|requires?|is|are|must|has|have)\b/i.test(raw);
+}
+function sameMemorySubject(record: FamiliarMemoryRecord, topic: string, key: string, content: string): boolean {
+    const sameTopic = normalizeIdentity(record.topic) === normalizeIdentity(topic);
+    if (!sameTopic || (isSimpleMemoryValue(record.content) && isSimpleMemoryValue(content))) return false;
+    const oldTokens = memoryQueryTokens(record.key);
+    const newTokens = memoryQueryTokens(key);
+    const sharedKey = oldTokens.some(t => t.length >= 3 && newTokens.includes(t));
+    return sharedKey || memoryRevisionRelated(record, content);
+}
+function memoryRevisionRelated(previous: FamiliarMemoryRecord, next: string): boolean {
+    if (normalizeIdentity(previous.content) === normalizeIdentity(next)) return true;
+    // A replacement must keep the subject visible in the new assertion.
+    // This is deliberately conservative, not a semantic model.
+    const key = normalizeIdentity(previous.key);
+    const body = normalizeIdentity(next);
+    const anchored = key.length >= 2 && hasTerm(body, key);
+    if (anchored) return true;
+    const topic = normalizeIdentity(previous.topic);
+    const before = normalizeIdentity(previous.content).split(topic).join(" ");
+    const after = body.split(topic).join(" ");
+    if (memoryRelevance(after, [], before).score > 0) return true;
+    // Explicit corrections may replace the entire value (e.g. a person's
+    // name). A shared, meaningful subject near both starts is enough here,
+    // with the required canonical identity and optimistic version above.
+    return memoryQueryTokens(before.slice(0, 24)).some(token =>
+        /\p{Script=Han}/u.test(token) && token.length === 2 && after.slice(0, 24).includes(token));
+}
+export function rankMemoryRecords(query: string, records: readonly FamiliarMemoryRecord[]): Array<{ record: FamiliarMemoryRecord; score: number }> {
+    const seen = new Set<string>();
+    return [...records].sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)).flatMap(record => {
         if (isUnsafeMemoryText([record.topic, record.key, record.content].join("\n"))) return [];
-        const identity = `${record.topic} ${record.key}`;
-        const content = normalizeIdentity(record.content);
-        let score = 0;
-        for (const token of tokens) {
-            if (identity.includes(token)) score += 3;
-            else if (content.includes(token)) score += 1;
-        }
-        return score ? [{ record, score: score / tokens.length }] : [];
+        const identity = familiarMemoryRecordId(record.kind, record.topic, record.key);
+        if (seen.has(identity)) return [];
+        seen.add(identity);
+        const match = memoryRelevance(query, [record.topic, record.key], record.content);
+        return match.score ? [{ record, score: match.score }] : [];
     }).sort((a, b) => b.score - a.score || b.record.updatedAt - a.record.updatedAt);
+}
+function curatedDocuments(ctx: ExtensionContext): Array<{ id: "user" | "memory"; content: string }> {
+    return (["user", "memory"] as const).flatMap(id => {
+        try {
+            const content = readFamiliarDocument(id, ctx).content;
+            return content.trim() && !isUnsafeMemoryText(content) ? [{ id, content }] : [];
+        } catch { return []; }
+    });
+}
+function curatedContainsFact(ctx: ExtensionContext, fact: string): boolean {
+    if (isSimpleMemoryValue(fact)) return false;
+    const normalized = normalizeIdentity(fact);
+    // Exact whole-line/paragraph facts only; never reject a contradictory or
+    // merely similar fact by fuzzy matching an authoritative document.
+    return curatedDocuments(ctx).some(({ content }) => content.split(/\r?\n/).some(line =>
+        normalizeIdentity(line.replace(/^\s*(?:[-*+]\s+|\d+\.\s+)/, "")) === normalized));
+}
+export function extractCuratedDedupHints(ctx: ExtensionContext): string[] {
+    return curatedDocuments(ctx).map(({ id, content }) => {
+        const headings = content.split(/\r?\n/).filter(line => /^[ \t]*#{1,3}[ \t]+/.test(line)).map(line => line.trim()).slice(0, 6);
+        const summary = content.replace(/\s+/g, " ").trim().slice(0, 380);
+        return `${id.toUpperCase()}.md: ${[headings.join(" | "), summary].filter(Boolean).join(" — ").slice(0, 760)}`;
+    });
 }

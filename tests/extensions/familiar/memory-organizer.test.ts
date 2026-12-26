@@ -63,7 +63,7 @@ describe("background familiar memory organization", () => {
             const input = JSON.parse(String(options.prompt));
             expect(input.existingRecords[0]).toMatchObject({ id: old.id });
             return { text: JSON.stringify([
-                { kind: "decision", topic: "树林", key: "地表大小", content: "砖块采用0.12比例", episodeId: input.episodes.at(-1).id, evidence: "砖块采用0.12比例", existingId: old.id },
+                { kind: "decision", topic: "森林", key: "砖块", content: "砖块采用0.12比例", episodeId: input.episodes.at(-1).id, evidence: "砖块采用0.12比例", existingId: old.id },
                 { kind: "decision", topic: "林区", key: "平台比", content: "旧结果", episodeId: input.episodes[0].id, evidence: "砖块采用0.12比例", existingId: old.id },
             ]) };
         });
@@ -71,6 +71,18 @@ describe("background familiar memory organization", () => {
         await vi.waitFor(() => expect(listFamiliarMemoryRecords(ctx)).toEqual([expect.objectContaining({ id: old.id, key: "砖块", content: "砖块采用0.12比例" })]));
     });
 
+    it("commits two independent facts of the same topic from one batch, while retaining external change guards", async () => {
+        const { ctx, directCall } = harness();
+        directCall.mockImplementationOnce(async (_resolved, options) => {
+            const episode = JSON.parse(String(options.prompt)).episodes.at(-1);
+            return { text: JSON.stringify([
+                { kind: "fact", topic: "森林", key: "地面比例", content: "砖块采用0.12比例", episodeId: episode.id, evidence: "砖块采用0.12比例" },
+                { kind: "fact", topic: "森林", key: "灯光", content: "入口灯使用暖色", episodeId: episode.id, evidence: "砖块采用0.12比例" },
+            ]) };
+        });
+        await episodes(ctx, 0, 4);
+        await vi.waitFor(() => expect(listFamiliarMemoryRecords(ctx).map(r => r.key).sort()).toEqual(["地面比例", "灯光"].sort()));
+    });
     it("does not recreate a memory deleted during pending organization, even under another alias", async () => {
         const { ctx, directCall } = harness();
         const old = await upsertFamiliarMemoryRecord({ kind: "decision", topic: "森林", key: "地形", content: "旧砖块比例" }, ctx);

@@ -15,6 +15,8 @@ import {
     searchFamiliarMemory, upsertFamiliarMemoryRecord, extractLatestFamiliarEpisode, familiarEpisodesPath, readEpisodesSync, resolveSafeScenePath, stopFamiliarMemoryStorage,
 } from "@/extensions/familiar/memory-store.js";
 import * as sceneStore from "@/extensions/familiar/scene-store.js";
+import { rankMemoryRecords } from "@/extensions/familiar/memory-records.js";
+import { buildFamiliarRuntimeInstruction } from "@/extensions/familiar/session-manager.js";
 import { createManualScene } from "@/extensions/familiar/scene-store.js";
 
 const roots: string[] = [];
@@ -35,7 +37,7 @@ describe("familiar structured memory", () => {
         const input = { kind: "decision" as const, topic: "SeedCode", key: "Theme", content: "深色主题采用浅灰背景", sessionId: "a" };
         const old = await upsertFamiliarMemoryRecord(input, ctx);
         writeFamiliarConfig({ sessionId: "b", boundAgentId: "second" }, ctx);
-        const updated = await upsertFamiliarMemoryRecord({ ...input, topic: " seedcode ", key: "theme", content: "深色主题保持原版", sessionId: "b" }, ctx);
+        const updated = await upsertFamiliarMemoryRecord({ ...input, topic: " seedcode ", key: "theme", content: "深色主题保持原版", sessionId: "b", target: { id: old.id, updatedAt: old.updatedAt } }, ctx);
         expect(updated.id).toBe(old.id);
         expect(updated.createdAt).toBe(old.createdAt);
         expect(updated.updatedAt).toBeGreaterThan(old.updatedAt);
@@ -78,7 +80,7 @@ describe("familiar structured memory", () => {
         expect(found.output[0]).toMatchObject({ text: expect.stringContaining(`id=${old.id} updated_at=${old.updatedAt}`) });
         const result = await tool.execute({
             action: "upsert_record", id: old.id, updated_at: old.updatedAt,
-            kind: "preference", topic: "界面配色", key: "黑色模式", content: "此前改色作废，深色主题保留原版",
+            kind: "decision", topic: "seedcode", key: "theme", content: "此前改色作废，深色主题保留原版",
         }, api, BACKGROUND_CONTEXT);
         expect(result.details).toMatchObject({ ok: true });
         expect(listFamiliarMemoryRecords(ctx)).toEqual([expect.objectContaining({ id: old.id, key: "theme", content: "此前改色作废，深色主题保留原版" })]);
@@ -163,15 +165,15 @@ describe("memory cross-session and provenance regression", () => {
     it("uses source evidence times instead of organizer write time for later batches", async () => {
         const ctx = context();
         const config = writeFamiliarConfig({ sessionId: "s", boundAgentId: "a" }, ctx);
-        const input = { kind: "fact" as const, topic: "a", key: "b", content: "old content", sessionId: "s" };
+        const input = { kind: "fact" as const, topic: "a", key: "b", content: "version owner alpha", sessionId: "s" };
         const signal = new AbortController().signal;
         const first = await upsertFamiliarMemoryRecord({ ...input, organization: {
             episodeId: "first", episodeTs: 100, expectedUpdatedAt: null, configUpdatedAt: config.updatedAt, signal,
         } }, ctx);
-        const second = await upsertFamiliarMemoryRecord({ ...input, content: "new content", organization: {
+        const second = await upsertFamiliarMemoryRecord({ ...input, content: "version owner beta", organization: {
             episodeId: "second", episodeTs: 101, expectedUpdatedAt: first.updatedAt, configUpdatedAt: config.updatedAt, signal,
         } }, ctx);
-        expect(second.content).toBe("new content");
+        expect(second.content).toBe("version owner beta");
         await expect(upsertFamiliarMemoryRecord({ ...input, organization: {
             episodeId: "older", episodeTs: 99, expectedUpdatedAt: second.updatedAt, configUpdatedAt: config.updatedAt, signal,
         } }, ctx)).rejects.toThrow("Stale");
@@ -223,7 +225,7 @@ describe("memory cross-session and provenance regression", () => {
                 kind: "fact",
                 topic: "林区",
                 key: `long_${i}`,
-                content: `林区细节记录 ${i}：` + "细节内容".repeat(120),
+                content: `林区细节记录 ${i}：` + "细节内容".repeat(50),
                 sessionId,
             }, ctx);
         }
@@ -242,7 +244,7 @@ describe("memory cross-session and provenance regression", () => {
         expect(block).toContain("[相关场景 forest-rules.md");
         expect(block).toContain("地表砖块统一采用 0.12 比例");
         expect(block).not.toContain("-----META-START-----");
-        expect(block).toContain("[可按需查询的场景记忆");
+        expect(block).not.toContain("[可按需查询的场景记忆");
         expect(block).toContain("森林迷宫 V3 砖块比例与根洞入口规范");
 
         const tool = buildFamiliarMemoryTool();
@@ -362,5 +364,113 @@ describe("memory cross-session and provenance regression", () => {
         }, api, BACKGROUND_CONTEXT);
         expect(w.details).toMatchObject({ ok: true });
         expect(broadcasts.some((b) => Boolean((b as { data?: { memory?: { sceneCount?: number } } }).data?.memory?.sceneCount))).toBe(true);
+    });
+});
+
+describe("bounded and authoritative familiar memory policy", () => {
+    it("requires canonical identity and version, rejects cross-subject revisions and project date aliases, preserves historical exact corrections", async () => {
+        const ctx = context();
+        writeFamiliarConfig({ sessionId: "s", boundAgentId: "a" }, ctx);
+        const base = { kind: "project" as const, topic: "Familiar", key: "identity-name-line", content: "姓名解析：旧名字为小宋" };
+        const old = await upsertFamiliarMemoryRecord(base, ctx);
+        const target = { id: old.id, updatedAt: old.updatedAt };
+        await expect(upsertFamiliarMemoryRecord({ ...base, content: "Familiar 自动场景记忆已经上线", sessionId: "s", target }, ctx)).rejects.toThrow("unrelated");
+        await expect(upsertFamiliarMemoryRecord({ ...base, key: "scene-memory", content: "自动场景记忆", sessionId: "s", target }, ctx)).rejects.toThrow("identity mismatch");
+        await expect(upsertFamiliarMemoryRecord({ ...base, content: "姓名解析：新名字为小赵", sessionId: "s" }, ctx)).rejects.toThrow("updated_at");
+        const changed = await upsertFamiliarMemoryRecord({ ...base, content: "姓名解析：新名字为小赵", sessionId: "s", target }, ctx);
+        expect(changed.id).toBe(old.id);
+        await expect(upsertFamiliarMemoryRecord({ ...base, key: "scene-memory-2026-12-26", sessionId: "s" }, ctx)).rejects.toThrow("date suffix");
+        await expect(upsertFamiliarMemoryRecord({ ...base, key: "long", content: "字".repeat(301) }, ctx)).rejects.toThrow("300");
+        // Existing historical date keys are not migrated or recreated. They may
+        // be corrected using their actual canonical identity and version.
+        const stored = JSON.parse(readFileSync(familiarMemoryRecordsPath(ctx), "utf8"));
+        stored[0].key = "identity-name-line-2026-12-26";
+        writeFileSync(familiarMemoryRecordsPath(ctx), JSON.stringify(stored));
+        const historical = await upsertFamiliarMemoryRecord({ ...base, key: stored[0].key, content: "姓名解析：新名字为小钱", sessionId: "s", target: { id: changed.id, updatedAt: changed.updatedAt } }, ctx);
+        expect(historical.key).toBe(stored[0].key);
+        expect(historical.id).toBe(old.id);
+    });
+    it("allows direct canonical scalar correction but does not let an old organizer alias undo newer facts", async () => {
+        const ctx = context();
+        const cfg = writeFamiliarConfig({ sessionId: "s", boundAgentId: "a" }, ctx);
+        const base = { kind: "fact" as const, topic: "user", key: "home-city", content: "新加坡" };
+        const old = await upsertFamiliarMemoryRecord(base, ctx);
+        const changed = await upsertFamiliarMemoryRecord({ ...base, content: "东京", sessionId: "s", target: { id: old.id, updatedAt: old.updatedAt } }, ctx);
+        expect(changed.content).toBe("东京");
+        const modelRecord = await upsertFamiliarMemoryRecord({ kind: "decision", topic: "Familiar", key: "memory-model", content: "记忆模型使用固定模型" }, ctx);
+        const organization = { episodeId: "old", episodeTs: modelRecord.source.ts - 1, expectedUpdatedAt: null, configUpdatedAt: cfg.updatedAt, signal: new AbortController().signal, snapshotVersions: new Map([[modelRecord.id, modelRecord.updatedAt], [changed.id, changed.updatedAt]]) };
+        await expect(upsertFamiliarMemoryRecord({ kind: "decision", topic: "Familiar", key: "model-choice", content: "记忆模型跟随默认模型", sessionId: "s", organization }, ctx)).rejects.toThrow("newer");
+        const independent = await upsertFamiliarMemoryRecord({ kind: "decision", topic: "Familiar", key: "avatar", content: "头像选蓝色圆形", sessionId: "s", organization }, ctx);
+        expect(independent.key).toBe("avatar");
+    });
+    it("keeps curated docs authoritative and rejects exact duplicates and stale related aliases at commit", async () => {
+        const ctx = context();
+        const cfg = writeFamiliarConfig({ sessionId: "s", boundAgentId: "a" }, ctx);
+        const doc = readFamiliarDocument("user", ctx);
+        writeFamiliarDocument("user", "- 用户偏好简洁界面", doc.revision, ctx);
+        const original = readFamiliarDocument("user", ctx);
+        await expect(upsertFamiliarMemoryRecord({ kind: "preference", topic: "UI", key: "simplicity", content: "用户偏好简洁界面", sessionId: "s" }, ctx)).rejects.toThrow("curated");
+        const current = await upsertFamiliarMemoryRecord({ kind: "decision", topic: "Familiar", key: "memory-model", content: "记忆模型使用固定模型" }, ctx);
+        await expect(upsertFamiliarMemoryRecord({ kind: "decision", topic: "Familiar", key: "model-choice", content: "记忆模型使用固定模型", sessionId: "s" }, ctx)).rejects.toThrow("another identity");
+        await expect(upsertFamiliarMemoryRecord({ kind: "decision", topic: "Familiar", key: "model-choice", content: "记忆模型改用默认模型", sessionId: "s", organization: {
+            episodeId: "older", episodeTs: current.source.ts - 1, expectedUpdatedAt: null, configUpdatedAt: cfg.updatedAt, signal: new AbortController().signal, snapshotVersions: new Map(),
+        } }, ctx)).rejects.toThrow("Related memory changed");
+        expect(readFamiliarDocument("user", ctx)).toEqual(original);
+        expect(listFamiliarMemoryRecords(ctx)).toEqual([current]);
+    });
+    it("does not deduplicate identical bare values across separate subjects or a bare curated line", async () => {
+        const ctx = context();
+        writeFamiliarConfig({ sessionId: "s", boundAgentId: "a" }, ctx);
+        writeFamiliarDocument("memory", "- 东京", readFamiliarDocument("memory", ctx).revision, ctx);
+        for (const [topic, key, content] of [
+            ["user", "home-city", "东京"], ["colleague", "home-city", "东京"],
+            ["user", "work-city", "东京"], ["project-a", "status", "已完成"], ["project-b", "status", "已完成"],
+        ]) await upsertFamiliarMemoryRecord({ kind: "fact", topic: topic!, key: key!, content: content!, sessionId: "s" }, ctx);
+        expect(listFamiliarMemoryRecords(ctx)).toHaveLength(5);
+    });
+    it("requires meaningful relevance, preserves exact short and mixed-language matches, and counts complete budget", async () => {
+        const ctx = context();
+        writeFamiliarConfig({ sessionId: "s", boundAgentId: "a" }, ctx);
+        const sample = [
+            { topic: "后台翻译", key: "可靠性", content: "任务提示成功后应该确认进程", kind: "fact" as const },
+            { topic: "矿洞", key: "入口", content: "矿洞入口采用木梯", kind: "project" as const },
+            { topic: "SeedCode", key: "OAuth", content: "登录链接必须可复制", kind: "fact" as const },
+        ];
+        for (const record of sample) await upsertFamiliarMemoryRecord(record, ctx);
+        const records = listFamiliarMemoryRecords(ctx);
+        expect(rankMemoryRecords("这个提示成功了吗？", records)).toEqual([]);
+        expect(rankMemoryRecords("矿洞", records)[0]?.record.topic).toBe("矿洞");
+        expect(rankMemoryRecords("SeedCode OAuth", records)[0]?.record.key).toBe("oauth");
+        expect(rankMemoryRecords("SeedCoder", records)).toEqual([]);
+        // Populate old long records directly so the prompt budget is tested
+        // without bypassing new write validation in production.
+        const path = familiarMemoryRecordsPath(ctx);
+        const legacy = JSON.parse(readFileSync(path, "utf8"));
+        for (let i = 0; i < 16; i++) legacy.push({ ...legacy[0], id: "fixture_" + i, topic: "矿洞", key: "地形条目" + i, content: "矿洞地形规范" + "细节".repeat(500) });
+        writeFileSync(path, JSON.stringify(legacy));
+        const block = buildFamiliarMemoryPromptBlock(ctx, "矿洞地形");
+        const injected = block.split("\n").filter(line => line.startsWith("[相关记忆"));
+        const recordsStart = block.indexOf("[相关记忆");
+        expect(injected.length).toBeGreaterThan(0);
+        expect(block.length).toBeLessThanOrEqual(6000);
+        expect(block.slice(recordsStart).length + 1).toBeLessThanOrEqual(1500);
+        for (const item of block.slice(recordsStart).split(/(?=\[相关记忆 )/)) expect(item.length).toBeLessThanOrEqual(350);
+    });
+    it("injects only one open activity projection, ignores completed activities, and retains paused checkpoints", async () => {
+        const ctx = context();
+        writeFamiliarConfig({ sessionId: "s", boundAgentId: "a" }, ctx);
+        await mutateActivitiesState(state => {
+            const done = applyCreateActivity(state, { title: "矿洞已完成", summary: "COMPLETED_SECRET_FIXTURE", status: "completed" });
+            const paused = applyCreateActivity(done.nextState, { title: "矿洞验收", summary: "OPEN_SUMMARY_TOKEN", status: "paused" });
+            paused.activity.tasks = [{ id: "work", title: "验收", status: "paused", checkpoint: "OPEN_CHECKPOINT_TOKEN", nextStep: "OPEN_NEXT_TOKEN", createdAt: 1, updatedAt: 2 }];
+            return { nextState: paused.nextState, result: undefined, changed: true };
+        }, ctx);
+        const block = await buildFamiliarRuntimeInstruction("s", ctx, "继续矿洞验收");
+        expect(block).toContain("OPEN_CHECKPOINT_TOKEN");
+        expect(block).not.toContain("COMPLETED_SECRET_FIXTURE");
+        expect(block?.match(/OPEN_SUMMARY_TOKEN/g)).toHaveLength(1);
+        expect(block?.match(/OPEN_NEXT_TOKEN/g)).toHaveLength(1);
+        writeFamiliarConfig({ memorySyncEnabled: false }, ctx);
+        expect(await buildFamiliarRuntimeInstruction("s", ctx, "继续矿洞验收")).toContain("OPEN_CHECKPOINT_TOKEN");
     });
 });

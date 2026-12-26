@@ -348,7 +348,7 @@ export function buildFamiliarMemoryTool(): ToolRegistration {
         name: "familiar_memory",
         description: [
             "陪伴精灵独立长期记忆工具（存储于扩展专属目录 extension-data/familiar/memory/，不跟随任何 Agent 或会话，换绑智能体后永久保留）。",
-            "动作：search（检索记忆条目/画像/场景块/历史对话轮次）、overview（查看记忆概览与场景列表）、read_document（只读 IDENTITY.md / SOUL.md / USER.md / MEMORY.md；用户维护，不自动修改，可按 offset/limit 分段读取）、list_scenes（列出陪伴精灵场景记忆列表）、read_scene（读取场景块全文，支持 offset/limit 分段）、write_scene（仅当用户明确要求整理、保存或更新某主题场景文档时调用；更新已有场景须提供 version，修改手工场景须 confirm_overwrite_manual=true）、delete_scene（仅当用户明确要求删除某场景时调用，须提供 version，删除手工场景须 confirm_delete_manual=true，软删入归档）、upsert_record（用户明确纠正、记住或作废决定时，本轮先检索并更新记忆条目；同一事项同义措辞复用 id 与 updated_at，只有新事项才填写新 kind/topic/key）、list_records（查看记忆条目）、delete_record（删除记忆条目）。",
+            "动作：search（检索记忆条目/画像/场景块/历史对话轮次）、overview（查看记忆概览与场景列表）、read_document（只读 IDENTITY.md / SOUL.md / USER.md / MEMORY.md；用户维护，不自动修改，可按 offset/limit 分段读取）、list_scenes（列出陪伴精灵场景记忆列表）、read_scene（读取场景块全文，支持 offset/limit 分段）、write_scene（仅当用户明确要求整理、保存或更新某主题场景文档时调用；更新已有场景须提供 version，修改手工场景须 confirm_overwrite_manual=true）、delete_scene（仅当用户明确要求删除某场景时调用，须提供 version，删除手工场景须 confirm_delete_manual=true，软删入归档）、upsert_record（用户明确纠正、记住或作废决定时，本轮先检索并更新记忆条目；同一事项完全复用检索到的 id、updated_at 和 kind/topic/key，正文保留明确主体、单一事实且最多300字符；仅不同事项新建，项目 key 禁止日期后缀；勿重复 USER.md/MEMORY.md）、list_records（查看记忆条目）、delete_record（删除记忆条目）。",
         ].join("\n"),
         parameters: Type.Object({
             action: Type.String({
@@ -371,7 +371,7 @@ export function buildFamiliarMemoryTool(): ToolRegistration {
             confirm_delete_manual: Type.Optional(Type.Boolean({ description: "delete_scene 删除手工维护场景时，仅在用户明确要求下传 true" })),
             reason: Type.Optional(Type.String({ description: "delete_scene 时的可选删除原因" })),
             kind: Type.Optional(Type.String({ enum: ["preference", "decision", "project", "commitment", "fact"] })),
-            key: Type.Optional(Type.String({ description: "稳定语义键，同主题及同键更新，不重复追加" })),
+            key: Type.Optional(Type.String({ description: "稳定语义键；项目不得以日期为后缀；更新须使用原 kind/topic/key + id/updated_at" })),
             id: Type.Optional(Type.String({ description: "upsert_record 更新原记忆或 delete_record 删除时的记录 ID" })),
             updated_at: Type.Optional(Type.Number({ description: "从检索结果读取的记录版本，按 ID 更新时必填" })),
         }),
