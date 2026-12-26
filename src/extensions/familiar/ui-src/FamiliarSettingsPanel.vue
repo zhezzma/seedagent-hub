@@ -9,6 +9,7 @@ import { computed, onMounted, reactive, ref } from "vue";
 import { ExclamationTriangleIcon, BookOpenIcon } from "@heroicons/vue/24/outline";
 import { pickLocaleText, useHostContext, type HostModelGroup } from "@seedagent/sdk/ui";
 import ExtensionSettingsShell from "../../../shared/ui/ExtensionSettingsShell.vue";
+import SessionModelOverrideField from "../../../shared/ui/SessionModelOverrideField.vue";
 import type { FamiliarAgentOption, FamiliarConfig, FamiliarMemoryOverview } from "../types.js";
 import { useFamiliarStore } from "./familiar-store.js";
 
@@ -51,15 +52,6 @@ const dirty = computed(() => !loading.value && snapshot.value !== "" && serializ
 const isSwitchingAgent = computed(
     () => Boolean(originalBoundAgentId.value && form.boundAgentId && form.boundAgentId !== originalBoundAgentId.value),
 );
-const isUnavailableSavedModel = computed(() => {
-    if (!form.memoryModel) return false;
-    for (const group of modelGroups.value) {
-        for (const m of group.models) {
-            if (`${group.provider}/${m.id}` === form.memoryModel) return false;
-        }
-    }
-    return true;
-});
 
 function applyPayload(data: SettingsPayload) {
     agents.value = Array.isArray(data.agents) ? data.agents : [];
@@ -187,7 +179,7 @@ onMounted(() => {
                     {{ ag.name }} ({{ ag.id }})
                 </option>
             </select>
-            <p class="text-[11px] text-base-content/60 leading-relaxed">
+            <p class="text-xs text-base-content/60 leading-relaxed">
                 {{
                     tr(
                         "陪伴精灵作为该智能体下的一条隐藏原生会话运行，原生复用其工作区、模型、后台子代理、定时任务、技能与语音通话。切换绑定智能体会清空当前聊天记录。",
@@ -197,45 +189,14 @@ onMounted(() => {
             </p>
         </div>
 
-        <div class="flex flex-col gap-1.5">
-            <label for="familiar-memory-model" class="text-xs font-medium text-base-content/80">
-                {{ tr("自动记忆使用的模型", "Memory model") }}
-            </label>
-            <select
-                id="familiar-memory-model"
-                v-model="form.memoryModel"
-                class="select select-bordered select-sm w-full"
-                :disabled="saving"
-            >
-                <option value="">
-                    {{ tr("跟随会话模型（默认）", "Follow the session model (default)") }}
-                </option>
-                <option v-if="isUnavailableSavedModel" :value="form.memoryModel">
-                    {{ form.memoryModel }} ({{ tr("已不可用", "Unavailable") }})
-                </option>
-                <optgroup
-                    v-for="group in modelGroups"
-                    :key="group.provider"
-                    :label="group.provider"
-                >
-                    <option
-                        v-for="m in group.models"
-                        :key="`${group.provider}/${m.id}`"
-                        :value="`${group.provider}/${m.id}`"
-                    >
-                        {{ m.name }}
-                    </option>
-                </optgroup>
-            </select>
-            <p class="text-[11px] text-base-content/60 leading-relaxed">
-                {{
-                    tr(
-                        "整理记忆条目与场景记忆时使用的模型；默认跟随当前会话模型。",
-                        "Model used to organize memory entries and scene memories. Defaults to the session model.",
-                    )
-                }}
-            </p>
-        </div>
+        <SessionModelOverrideField
+            v-model="form.memoryModel"
+            :models="modelGroups"
+            :disabled="saving"
+            :label="tr('记忆模型', 'Memory model')"
+            :empty-label="tr('使用当前 session 模型（默认）', 'Use current session model (default)')"
+            :hint="tr('默认跟随当前会话模型；也可为记忆整理指定独立模型。', 'Defaults to the current session model; or choose a dedicated model for memory organization.')"
+        />
 
         <div
             v-if="isSwitchingAgent"
