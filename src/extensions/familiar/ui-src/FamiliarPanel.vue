@@ -100,7 +100,7 @@ const documentEntries = computed<Array<{ id: DocumentId; filename: string; descr
     { id: "user", filename: "USER.md", description: tr("用户信息、偏好与工作方式", "User profile, preferences and ways of working") },
     { id: "memory", filename: "MEMORY.md", description: tr("手动保存的长期记忆", "Long-term memory you curate by hand") },
 ]);
-const customSection = ref<"avatar" | "document" | "automatic" | null>(null);
+const customSection = ref<"avatar" | "document" | "scenes" | "automatic" | null>(null);
 const customDialog = ref<HTMLDialogElement | null>(null);
 const confirmingCustomClose = ref(false);
 const uploadingAvatar = ref(false);
@@ -351,7 +351,9 @@ const customTitle = computed(() => customSection.value === "avatar"
     ? tr("角色形象", "Avatar")
     : customSection.value === "document" && editingMem.value
         ? editingMem.value.filename
-        : tr("自动记忆", "Automatic memories"));
+        : customSection.value === "scenes"
+            ? tr("场景记忆", "Scene memories")
+            : tr("自动记忆", "Automatic memories"));
 const customBusy = computed(() => savingAvatar.value || uploadingAvatar.value
     || !!editingMem.value?.saving || confirmingCustomClose.value);
 
@@ -360,7 +362,7 @@ function newMemoryDocument(filename: string, description: string, id?: DocumentI
         error: "", saveError: "", loading: true, saving: false };
 }
 
-async function openCustomDialog(section: "avatar" | "document" | "automatic", id?: DocumentId) {
+async function openCustomDialog(section: "avatar" | "document" | "scenes" | "automatic", id?: DocumentId) {
     if (customSection.value || memoryEditorDisposed || !config.value) return;
     if (section === "avatar") syncAvatarFromConfig();
     if (section === "document") {
@@ -379,7 +381,7 @@ async function openCustomDialog(section: "avatar" | "document" | "automatic", id
         ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
         return;
     }
-    if (section === "automatic") void store.refreshMemory(ctx);
+    if (section === "automatic" || section === "scenes") void store.refreshMemory(ctx);
     if (section === "document") await loadMemoryDocument();
 }
 
@@ -411,8 +413,8 @@ async function closeCustomDialog() {
 }
 
 async function openSceneDocument(filename: string) {
-    if (customSection.value !== "automatic" || editingMem.value || customBusy.value || memoryEditorDisposed) return;
-    editingMem.value = newMemoryDocument(filename, tr("自动生成的场景记忆，仅供查阅。", "Automatically recorded scene memory, read-only."));
+    if (customSection.value !== "scenes" || editingMem.value || customBusy.value || memoryEditorDisposed) return;
+    editingMem.value = newMemoryDocument(filename, tr("手工维护的场景资料，仅供查阅。", "Hand-maintained scene material, read-only."));
     await loadMemoryDocument();
 }
 
@@ -449,7 +451,7 @@ async function reloadDocument() {
 }
 
 function closeSceneDocument() {
-    if (customSection.value === "automatic" && !customBusy.value) editingMem.value = null;
+    if (customSection.value === "scenes" && !customBusy.value) editingMem.value = null;
 }
 
 async function saveMemoryEditor() {
@@ -960,20 +962,21 @@ onBeforeUnmount(() => {
                     </span>
                     <ChevronRightIcon class="w-4 h-4 shrink-0 text-base-content/50" />
                 </button>
-                <label class="select-none min-h-11 py-3 flex items-center gap-3 cursor-pointer">
+                <button type="button" class="select-none w-full min-h-11 py-3 flex items-center gap-3 text-left cursor-pointer"
+                    :disabled="!config" @click="openCustomDialog('scenes')">
+                    <DocumentTextIcon class="w-5 h-5 shrink-0 text-base-content/55" />
                     <span class="min-w-0 flex-1">
-                        <span class="block text-sm font-medium">{{ tr("自动记忆", "Auto-memory") }}</span>
-                        <span class="block text-xs text-base-content/60">{{ tr("自动整理对话；开关即时生效。", "Automatically organize chats. Changes save immediately.") }}</span>
+                        <span class="block text-sm font-medium">{{ tr("场景记忆", "Scene memories") }}</span>
+                        <span class="block text-xs text-base-content/60">{{ tr("手工维护的参考资料（只读）", "Hand-maintained references (read-only)") }}</span>
                     </span>
-                    <span v-if="pendingMemorySync !== null" class="loading loading-spinner loading-xs" aria-hidden="true" />
-                    <input type="checkbox" class="toggle toggle-primary shrink-0" :checked="memorySyncEnabled"
-                        :disabled="pendingMemorySync !== null || !config" @change="changeMemorySync" />
-                </label>
+                    <span class="text-xs text-base-content/55 shrink-0">{{ memoryOverview?.sceneCount ?? 0 }}</span>
+                    <ChevronRightIcon class="w-4 h-4 shrink-0 text-base-content/50" />
+                </button>
                 <button type="button" class="select-none w-full min-h-11 py-3 flex items-center gap-2 text-left cursor-pointer"
                     :disabled="!config" @click="openCustomDialog('automatic')">
                     <span class="min-w-0 flex-1">
                         <span class="block text-sm font-medium">{{ tr("自动记忆", "Automatic memories") }}</span>
-                        <span class="block text-xs text-base-content/60">{{ tr("结构化、原始对话和场景记忆（只读）", "Organized, captured and scene memories (read-only)") }}</span>
+                        <span class="block text-xs text-base-content/60">{{ tr("结构化记忆和原始对话（只读）", "Organized memories and captured turns (read-only)") }}</span>
                     </span>
                     <ChevronRightIcon class="w-4 h-4 shrink-0 text-base-content/50" />
                 </button>
@@ -991,7 +994,7 @@ onBeforeUnmount(() => {
             <div v-if="customSection" class="modal-box w-[calc(100vw-1rem)] max-w-lg max-h-[calc(100dvh-1rem)] flex flex-col p-0 overflow-hidden bg-base-100 text-base-content"
                 :class="{ 'sm:max-w-2xl': customSection !== 'avatar', 'h-[min(680px,85dvh)]': !!editingMem }">
                 <header class="shrink-0 flex items-start gap-2 px-4 py-3 border-b border-base-300/70">
-                    <button v-if="customSection === 'automatic' && editingMem" type="button" class="btn btn-ghost btn-sm btn-circle shrink-0"
+                    <button v-if="customSection === 'scenes' && editingMem" type="button" class="btn btn-ghost btn-sm btn-circle shrink-0"
                         :disabled="customBusy" :aria-label="tr('返回', 'Back')" @click="closeSceneDocument"><ArrowLeftIcon class="w-5 h-5" /></button>
                     <div class="min-w-0 flex-1">
                         <h3 class="text-base font-semibold break-all">{{ editingMem?.filename ?? customTitle }}</h3>
@@ -1040,8 +1043,30 @@ onBeforeUnmount(() => {
                     </footer>
                 </template>
 
-                <div v-if="customSection === 'automatic'" v-show="!editingMem"
+                <div v-if="customSection === 'scenes'" v-show="!editingMem"
                     class="flex-1 min-h-0 overflow-y-auto px-4 py-2 divide-y divide-base-300/60">
+                    <p v-if="!memoryOverview?.scenes?.length" class="text-sm text-base-content/55 py-6">{{ tr("暂无场景记忆", "No scene memories") }}</p>
+                    <button v-for="sc in memoryOverview?.scenes ?? []" :key="sc.filename" type="button"
+                        class="select-none w-full min-h-11 py-3 flex items-center gap-2 text-left cursor-pointer" @click="openSceneDocument(sc.filename)">
+                        <span class="min-w-0 flex-1">
+                            <span class="block text-sm font-medium truncate">{{ sc.title }}</span>
+                            <span v-if="sc.excerpt" class="block text-xs text-base-content/60 line-clamp-2 break-words">{{ sc.excerpt }}</span>
+                        </span>
+                        <ChevronRightIcon class="w-4 h-4 text-base-content/50 shrink-0" />
+                    </button>
+                </div>
+
+                <div v-if="customSection === 'automatic'"
+                    class="flex-1 min-h-0 overflow-y-auto px-4 py-2 divide-y divide-base-300/60">
+                    <label class="select-none min-h-11 py-3 flex items-center gap-3 cursor-pointer">
+                        <span class="min-w-0 flex-1">
+                            <span class="block text-sm font-medium">{{ tr("自动记忆", "Auto-memory") }}</span>
+                            <span class="block text-xs text-base-content/60">{{ tr("自动整理对话；开关即时生效。", "Automatically organize chats. Changes save immediately.") }}</span>
+                        </span>
+                        <span v-if="pendingMemorySync !== null" class="loading loading-spinner loading-xs" aria-hidden="true" />
+                        <input type="checkbox" class="toggle toggle-primary shrink-0" :checked="memorySyncEnabled"
+                            :disabled="pendingMemorySync !== null || !config" @change="changeMemorySync" />
+                    </label>
                     <FamiliarMemoryRecords :records="memoryOverview?.records ?? []" />
                     <details class="group">
                         <summary class="list-none w-full min-h-11 py-2 flex items-center gap-2 text-sm cursor-pointer select-none">
@@ -1064,24 +1089,6 @@ onBeforeUnmount(() => {
                                     <div><p class="text-xs text-base-content/55">{{ tr("陪伴精灵", "Familiar") }}</p><p class="whitespace-pre-wrap">{{ ep.assistant }}</p></div>
                                 </div>
                             </details>
-                        </div>
-                    </details>
-                    <details class="group">
-                        <summary class="list-none w-full min-h-11 py-2 flex items-center gap-2 text-sm cursor-pointer select-none">
-                            <span class="flex-1 font-medium">{{ tr("场景记忆", "Scene memories") }}</span>
-                            <span class="text-xs text-base-content/55">{{ memoryOverview?.sceneCount ?? 0 }}</span>
-                            <ChevronRightIcon class="w-4 h-4 text-base-content/50 group-open:rotate-90" />
-                        </summary>
-                        <div class="divide-y divide-base-300/60 pb-2">
-                            <p v-if="!memoryOverview?.scenes?.length" class="text-sm text-base-content/55 py-3">{{ tr("暂无场景记忆", "No scene memories") }}</p>
-                            <button v-for="sc in memoryOverview?.scenes ?? []" :key="sc.filename" type="button"
-                                class="select-none w-full min-h-11 py-3 flex items-center gap-2 text-left cursor-pointer" @click="openSceneDocument(sc.filename)">
-                                <span class="min-w-0 flex-1">
-                                    <span class="block text-sm font-medium truncate">{{ sc.title }}</span>
-                                    <span class="block text-xs text-base-content/60 line-clamp-2 break-words">{{ sc.excerpt }}</span>
-                                </span>
-                                <ChevronRightIcon class="w-4 h-4 text-base-content/50 shrink-0" />
-                            </button>
                         </div>
                     </details>
                 </div>
