@@ -55,6 +55,73 @@ describe("Familiar curated documents",()=>{
         expect(canSetInitialFamiliarName(ctx)).toBe(false);
         expect(existsSync(join(ctx.paths.dataDir,"profile.json"))).toBe(false);
     });
+    it("reads the name from a template-style IDENTITY.md and renames it in place",()=>{
+        const ctx=context();
+        const identity=join(ctx.paths.dataDir,"IDENTITY.md");
+        // Note lines and fenced examples may contain "Name:"; only a field line counts, and the first one wins.
+        const template=[
+            "> **About this file.** This is how the companion describes itself.",
+            "> Name: Ignored note line",
+            "> - **Name:** Also ignored",
+            "",
+            "# IDENTITY.md",
+            "",
+            "```markdown",
+            "Name: Example",
+            "```",
+            "",
+            "- **Name:** 小宋",
+            "- **Character:** _(an AI? a familiar?)_",
+            "- **Vibe:** _warm_",
+        ].join("\n")+"\n";
+        writeFileSync(identity,template);
+        writeFamiliarConfig({boundAgentId:"a",sessionId:"s"},ctx);
+        expect(readFamiliarConfig(ctx).name).toBe("小宋");
+        writeFamiliarConfig({name:"Dot"},ctx);
+        expect(readFamiliarDocument("identity",ctx).content).toBe(template.replace("- **Name:** 小宋","- **Name:** Dot"));
+        // Every accepted spelling reads back the same name and keeps its form across a rename.
+        for (const [line,expected] of [
+            ["Name:Legacy","Legacy"],["- Name: Bare","Bare"],["- **Name:** Bold","Bold"],["- **Name**: Colon outside","Colon outside"],
+            ["**Name:** No bullet","No bullet"],["- **Name:**No space","No space"],["Name: **Value is bold**","**Value is bold**"],
+        ] as const){
+            writeFileSync(identity,line+"\n");
+            expect(readFamiliarConfig(ctx).name).toBe(expected);
+            writeFamiliarConfig({name:"Renamed"},ctx);
+            expect(readFamiliarDocument("identity",ctx).content).toBe(line.replace(expected,"Renamed")+"\n");
+        }
+        // Line endings and a leading BOM survive a rename; the BOM itself is dropped.
+        writeFileSync(identity,"> Note\r\n\r\n- **Name:** Crlf\r\n- **Vibe:** calm\r\n");
+        writeFamiliarConfig({name:"Dot"},ctx);
+        expect(readFamiliarDocument("identity",ctx).content).toBe("> Note\r\n\r\n- **Name:** Dot\r\n- **Vibe:** calm\r\n");
+        writeFileSync(identity,"\uFEFF- **Name:** Bom\n");
+        writeFamiliarConfig({name:"Dot"},ctx);
+        expect(readFamiliarDocument("identity",ctx).content).toBe("- **Name:** Dot\n");
+        // Fence edge cases: inline code at line start is not a fence; a longer fence wraps a shorter one.
+        for (const [text,expected] of [
+            ["```Name: Dot``` is legacy\n\n- **Name:** Inline","Inline"],
+            ["````\n```\nName: Example\n```\n````\n\n- **Name:** Wrapped","Wrapped"],
+        ] as const){
+            writeFileSync(identity,text);
+            expect(readFamiliarConfig(ctx).name).toBe(expected);
+        }
+        // Missing, empty (with or without trailing space), too long, control characters.
+        for (const bad of ["No name","- **Name:**\n- **Name:** Later","- **Name:** \n- **Name:** Later","Name: "+"x".repeat(33),"Name: Bad\u0001Name"]){
+            writeFileSync(identity,bad);
+            expect(()=>readFamiliarConfig(ctx)).toThrow("name line");
+        }
+        // A name carrying a newline must never be written into the document.
+        writeFileSync(identity,"Name: Dot\nBody\n");
+        expect(()=>writeFamiliarConfig({name:"Dot\nInjected"},ctx)).toThrow("name line");
+        expect(readFamiliarDocument("identity",ctx).content).toBe("Name: Dot\nBody\n");
+        // A long whitespace run ending in a character `.` cannot match must fail fast instead of backtracking.
+        // A lone \r (not \r\n, which the line split consumes) is what made the old value pattern backtrack.
+        for (const tail of ["\r","\u2028"]){
+            const started=Date.now();
+            writeFileSync(identity,"Name:"+" ".repeat(50000)+tail+"\n- **Name:** Never reached\n");
+            expect(()=>readFamiliarConfig(ctx)).toThrow("name line");
+            expect(Date.now()-started).toBeLessThan(1000);
+        }
+    });
     it("keeps manual documents independent of automatic-memory toggle and isolates hidden session",async()=>{
         const ctx=context();
         expect(canSetInitialFamiliarName(ctx)).toBe(true);
