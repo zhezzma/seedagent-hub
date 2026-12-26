@@ -1,5 +1,6 @@
-import { isRetryableAssistantError } from "@earendil-works/pi-ai";
-import type { Api, AssistantMessage, ClassifierApi, ClassifierModel, ClassifierResult, JsonObject, Model, ThinkingLevel } from "@earendil-works/pi-ai";
+import { isRetryableAssistantError, type Api, type AssistantMessage, type ClassifierApi, type ClassifierModel, type ClassifierResult, type JsonObject, type Model, type ThinkingLevel } from "@earendil-works/pi-ai";
+import { operationSignal } from "@earendil-works/pi-ai/utils/abort";
+import { sleep } from "@earendil-works/pi-ai/utils/sleep";
 import type { ExtensionLogger, ExtensionModelsDomain } from "@seedagent/sdk";
 import type { JudgeDecision, LlmJudgeConfig, SessionModelRef } from "./types.js";
 
@@ -49,22 +50,7 @@ function createAbortError(signal?: AbortSignal): Error {
     return new Error("judge 调用已中止");
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted) {
-        return Promise.reject(createAbortError(signal));
-    }
-    return new Promise((resolve, reject) => {
-        const onAbort = () => {
-            clearTimeout(timer);
-            reject(createAbortError(signal));
-        };
-        const timer = setTimeout(() => {
-            signal?.removeEventListener("abort", onAbort);
-            resolve();
-        }, ms);
-        signal?.addEventListener("abort", onAbort, { once: true });
-    });
-}
+// 重试间隔等待复用上游 sleep（必传 signal：经 operationSignal 归一可选信号）
 
 function buildJudgeSystemPrompt(judgePrompt?: string): string {
     const defaultRules = [
@@ -339,7 +325,7 @@ async function callJudgeWithRetry(
             }
             lastError = error;
             (configuredLog?.warn ?? console.warn)(`[goal] judge 临时失败，重试 ${attempt + 1}/${JUDGE_MAX_RETRIES}: ${message}`);
-            await sleep(JUDGE_RETRY_BASE_DELAY_MS * 2 ** attempt, signal);
+            await sleep(JUDGE_RETRY_BASE_DELAY_MS * 2 ** attempt, operationSignal(signal));
         }
     }
     throw lastError ?? new Error("judge 调用失败");

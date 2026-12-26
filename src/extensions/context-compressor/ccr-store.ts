@@ -19,6 +19,7 @@ import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync, rmSy
 import { lstat, mkdir, open, readdir, rm, stat, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import type { ExtensionLogger } from "@seedagent/sdk";
+import { characterEnd } from "@earendil-works/chord/output";
 
 let configuredDataDir: string | undefined;
 let configuredWarn: (msg: string) => void = (msg) => console.warn(msg);
@@ -272,8 +273,8 @@ function slicePage(
             break;
         }
     }
-    // UTF-8 边界截断：回退到多字节序列起点
-    while (end > 0 && end < window.length && ((window[end] ?? 0) & 0xc0) === 0x80) end -= 1;
+    // UTF-8 边界截断：回退到多字节序列起点（复用上游 characterEnd）
+    end = characterEnd(window, end);
 
     const chunk = window.subarray(0, end);
     const nextOffset = offset + chunk.length;

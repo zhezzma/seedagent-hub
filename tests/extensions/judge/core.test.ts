@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { parseModelRef, runClassifierJudge } from "@/extensions/judge/core.js";
+import { runClassifierJudge } from "@/extensions/judge/core.js";
 import type { ResolvedModel } from "@/agent/llm/model-resolution.js";
 
 function classifierResolved(overrides?: { classify?: ReturnType<typeof vi.fn> }): ResolvedModel {
@@ -133,23 +133,5 @@ describe("runClassifierJudge", () => {
         for (const call of classify.mock.calls) {
             expect("images" in call[1]).toBe(false);
         }
-    });
-});
-
-describe("parseModelRef", () => {
-    it("中间斜杠解析为 provider/model（含首尾/斜杠两侧空白 trim）", () => {
-        expect(parseModelRef("opencode/jev-1.13-free")).toEqual({ provider: "opencode", model: "jev-1.13-free" });
-        // 模型 id 可含斜杠之后的部分：首个斜杠切分
-        expect(parseModelRef("a/b/c")).toEqual({ provider: "a", model: "b/c" });
-        expect(parseModelRef("  opencode / jev-1.13-free  ")).toEqual({ provider: "opencode", model: "jev-1.13-free" });
-    });
-
-    it("空段/纯空白/无斜杠拒绝", () => {
-        expect(parseModelRef("no-slash")).toBeUndefined();
-        expect(parseModelRef("/leading")).toBeUndefined();
-        expect(parseModelRef("trailing/")).toBeUndefined();
-        expect(parseModelRef("   /model")).toBeUndefined();
-        expect(parseModelRef("provider/   ")).toBeUndefined();
-        expect(parseModelRef("   ")).toBeUndefined();
     });
 });

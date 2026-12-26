@@ -22,17 +22,6 @@ export function configureCompressorConfig(config: Pick<ExtensionConfigDomain, "g
     configuredConfig = config;
 }
 
-export function parseModelRef(value: unknown): { provider: string; modelId: string } | undefined {
-    if (typeof value !== "string") return undefined;
-    const trimmed = value.trim();
-    const slash = trimmed.indexOf("/");
-    if (slash <= 0 || slash === trimmed.length - 1) return undefined;
-    const provider = trimmed.slice(0, slash).trim();
-    const modelId = trimmed.slice(slash + 1).trim();
-    if (!provider || !modelId) return undefined;
-    return { provider, modelId };
-}
-
 export interface CompressorToolToggles {
     bash: boolean;
     grep: boolean;

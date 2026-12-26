@@ -2,14 +2,16 @@ import { describe, expect, it } from "vitest";
 import { Hono } from "hono";
 import {
     SECRET_FIELD_MASK,
+    compareProviderIds,
+    groupsFromEntries,
     listAuthorizedModelGroups,
     lookupProviderModels,
     maskSecret,
     parseJsonBody,
-    parseModelRef,
     resolveMaskedSecret,
     validateModelSelection,
 } from "../../src/shared/model-selection.js";
+import { parseModelRef } from "../../src/shared/model-ref.js";
 
 describe("model-selection helpers", () => {
     it("masks and resolves secrets strictly", () => {
@@ -33,14 +35,35 @@ describe("model-selection helpers", () => {
         expect(lookupProviderModels(null, "openai")).toBeUndefined();
     });
 
-    it("parses provider/model refs keeping slashes inside model id", () => {
+    it("parses provider/model refs keeping slashes inside model id and trims whitespace", () => {
         expect(parseModelRef("openrouter/anthropic/claude-sonnet-4")).toEqual({
             provider: "openrouter",
             model: "anthropic/claude-sonnet-4",
         });
+        expect(parseModelRef("a/b/c")).toEqual({ provider: "a", model: "b/c" });
+        expect(parseModelRef("  opencode / jev-1.13-free  ")).toEqual({ provider: "opencode", model: "jev-1.13-free" });
         expect(parseModelRef("/bad")).toBeUndefined();
         expect(parseModelRef("bad/")).toBeUndefined();
         expect(parseModelRef("plain")).toBeUndefined();
+        expect(parseModelRef("   /model")).toBeUndefined();
+        expect(parseModelRef("provider/   ")).toBeUndefined();
+        expect(parseModelRef("   ")).toBeUndefined();
+        expect(parseModelRef(42)).toBeUndefined();
+    });
+
+    it("sorts providers with preferred partners first via compareProviders", () => {
+        expect(["zeta", "openrouter", "anthropic", "radius"].sort(compareProviderIds)).toEqual([
+            "radius",
+            "openrouter",
+            "anthropic",
+            "zeta",
+        ]);
+        expect(groupsFromEntries([
+            { provider: "zeta", models: ["m1"] },
+            { provider: "openrouter", models: [{ id: "m2", name: "Model 2" }] },
+            { provider: "radius", models: ["m3"] },
+            { provider: "anthropic", models: ["m4"] },
+        ]).map((group) => group.provider)).toEqual(["radius", "openrouter", "anthropic", "zeta"]);
     });
 
     it("sorts authorized model groups and handles empty/failing models API", async () => {

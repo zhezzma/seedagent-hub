@@ -10,7 +10,7 @@
  * - ToolExecutionResult（text / image / diagnostics / structuredOutput）→ MCP CallToolResult
  */
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
-import { OutputBuffer, type OutputSkip } from "@earendil-works/chord/output";
+import { OutputBuffer, PROGRESS_BYTES_PER_SECOND, type OutputSkip } from "@earendil-works/chord/output";
 import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
 import type {
     ToolDiagnostic,
@@ -48,6 +48,8 @@ export interface McpToolCallContext {
     readonly env: GuardedExecutionEnv | undefined;
     readonly signal?: AbortSignal;
     readonly authKind: "secret-path" | "secret-query" | "secret-header" | "oauth";
+    /** 嵌套调用标记：codemode 脚本内调用工具为 tools，直接 MCP 调用默认 model。 */
+    readonly caller?: "model" | "tools";
 }
 
 export interface McpToolDefinition {
@@ -80,7 +82,7 @@ export function normalizeToJsonSchema(schema: unknown): Record<string, unknown> 
 /** 构造面向单个无状态工具调用的轻量 ToolExecutionApi（复用 OutputBuffer）。 */
 export function createMcpToolExecutionApi(
     env: ExecutionEnv | undefined,
-    options: { retain?: "head" | "tail"; maxBytes?: number; maxLines?: number } = {},
+    options: { retain?: "head" | "tail"; maxBytes?: number; maxLines?: number; caller?: "model" | "tools" } = {},
 ): {
     api: ToolExecutionApi;
     buffer: OutputBuffer;
@@ -100,9 +102,9 @@ export function createMcpToolExecutionApi(
         taskId: 0 as unknown as ToolExecutionApi["taskId"],
         conversationId: 0 as unknown as ToolExecutionApi["conversationId"],
         callId: `mcp-${Date.now()}`,
-        // pi-durable 1.12.0：调用方标记。MCP 状态化执行等价模型直调（无上层工具链），
-        // 标 model 也让 bash 等工具跳过 programOutput 的溢出文件回读。
-        caller: "model",
+        // pi-durable 1.12.0：调用方标记。直接 MCP 调用为 model（不读溢出文件）；
+        // codemode 嵌套调用传 tools，允许 bash/powershell 经私有可信身份回读自身 spill。
+        caller: options.caller ?? "model",
         wake: undefined,
         checkpoint: undefined,
         registry: undefined as unknown as ToolExecutionApi["registry"],
@@ -117,7 +119,7 @@ export function createMcpToolExecutionApi(
         },
         outputWindow:
             retain === "tail"
-                ? { maxBytes, maxLines, minIntervalMs: 100, bytesPerSecond: 100 * 1024 }
+                ? { maxBytes, maxLines, minIntervalMs: 100, bytesPerSecond: PROGRESS_BYTES_PER_SECOND }
                 : undefined,
         retainedOutput() {
             const snap = buffer.snapshot();
@@ -210,7 +212,8 @@ function toMcpResult(
         delete copy.fullOutputPath;
         structuredValue = copy;
     }
-    if (structuredValue === undefined) {
+    // isError 且无结构化结果时保持 undefined，防止 codemode 将失败误判为已声明结构化结果而按成功返回。
+    if (structuredValue === undefined && !result.isError) {
         const textOnly = content
             .filter((b): b is { type: "text"; text: string } => b.type === "text")
             .map((b) => b.text)
@@ -264,12 +267,23 @@ export function adaptPiTool(tool: ToolRegistration<any, any>, options: AdaptPiTo
 
             const finalArgs = options.preflight ? options.preflight(validated, ctx) : validated;
             const effectiveEnv = options.envTransform ? options.envTransform(finalArgs, ctx) : ctx.env;
-            const { api, buffer, diagnostics } = createMcpToolExecutionApi(effectiveEnv, { retain });
+            const { api, buffer, diagnostics } = createMcpToolExecutionApi(effectiveEnv, {
+                retain,
+                caller: ctx.caller ?? "model",
+            });
             const chordContext: Context = ctx.signal
                 ? withAbortSignal(ctx.signal, BACKGROUND_CONTEXT)
                 : BACKGROUND_CONTEXT;
 
-            const rawResult = await tool.execute(finalArgs as never, api, chordContext);
+            let rawResult: unknown;
+            try {
+                rawResult = await tool.execute(finalArgs as never, api, chordContext);
+            } finally {
+                const spillScope = effectiveEnv as
+                    | (ExecutionEnv & { closeUnconsumedSpillReader?: (context: Context) => Promise<void> })
+                    | undefined;
+                await spillScope?.closeUnconsumedSpillReader?.(chordContext);
+            }
             if (rawResult && typeof rawResult === "object" && "kind" in rawResult && rawResult.kind) {
                 return {
                     content: [{ type: "text", text: `Tool "${name}" attempted to park (${String(rawResult.kind)}), unsupported in stateless MCP` }],

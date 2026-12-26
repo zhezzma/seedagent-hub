@@ -16,7 +16,8 @@ import { imageLimits } from "@earendil-works/pi-durable/tools";
 import { encodeSessionId, type ExtensionContext } from "@seedagent/sdk";
 
 import { compressImageForUpstream } from "./image-upstream.js";
-import { parseModelRef, runClassifierJudge, type JudgeQuestions, type ResolvedModelLike } from "./core.js";
+import { parseModelRef } from "../../shared/model-ref.js";
+import { runClassifierJudge, type JudgeQuestions, type ResolvedModelLike } from "./core.js";
 import { loadJudgeDefaultModel } from "./provider.js";
 
 let configuredCtx: Pick<ExtensionContext, "models" | "sessions" | "host" | "log"> | undefined;

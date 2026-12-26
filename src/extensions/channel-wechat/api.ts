@@ -313,21 +313,14 @@ export async function pollQrStatus(qrcode: string, opts: { baseUrl?: string; ver
     }
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
-    let externalAbortHandler: (() => void) | undefined;
-    if (opts.abortSignal) {
-        if (opts.abortSignal.aborted) {
-            controller.abort();
-        } else {
-            externalAbortHandler = () => controller.abort();
-            opts.abortSignal.addEventListener('abort', externalAbortHandler, { once: true });
-        }
-    }
+    // 外部 abort 与超时/本地中止合并为单一 fetch 信号（上游 combineAbortSignals 语义，Node AbortSignal.any）
+    const signal = opts.abortSignal ? AbortSignal.any([controller.signal, opts.abortSignal]) : controller.signal;
     try {
         // baseUrl 可能不带尾斜杠（ILINK_API_BASE_URL / redirect_host），必须走 URL 相对解析而非字符串拼接；
         // 协议约定该 GET 只带 iLink 应用头，不带 AuthorizationType/Authorization/X-WECHAT-UIN
         return await fetchJson<WeixinQrStatusResponse>(new URL(endpoint, ensureTrailingSlash(baseUrl)).toString(), {
             headers: buildCommonHeaders(),
-            signal: controller.signal,
+            signal,
         });
     } catch (error) {
         // 外部主动中止（新登录覆盖或 stopMonitor）：立即上抛退出轮询，不再包装成 wait
@@ -343,9 +336,6 @@ export async function pollQrStatus(qrcode: string, opts: { baseUrl?: string; ver
         return { status: 'wait' };
     } finally {
         clearTimeout(timeout);
-        if (opts.abortSignal && externalAbortHandler) {
-            opts.abortSignal.removeEventListener('abort', externalAbortHandler);
-        }
     }
 }
 
@@ -360,16 +350,8 @@ export async function getUpdates(params: {
     const controller = new AbortController();
     const timeoutMs = params.timeoutMs ?? DEFAULT_LONG_POLL_TIMEOUT_MS;
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
-    // 外部 abort 也走同一个 controller；combineAbortSignals 的简化版
-    let externalAbortHandler: (() => void) | undefined;
-    if (params.abortSignal) {
-        if (params.abortSignal.aborted) {
-            controller.abort();
-        } else {
-            externalAbortHandler = () => controller.abort();
-            params.abortSignal.addEventListener('abort', externalAbortHandler, { once: true });
-        }
-    }
+    // 外部 abort 与超时合并为单一 fetch 信号（同 pollQrStatus）
+    const signal = params.abortSignal ? AbortSignal.any([controller.signal, params.abortSignal]) : controller.signal;
     try {
         return await fetchJson<WeixinGetUpdatesResponse>(new URL('ilink/bot/getupdates', ensureTrailingSlash(params.baseUrl)).toString(), {
             method: 'POST',
@@ -378,19 +360,17 @@ export async function getUpdates(params: {
                 get_updates_buf: params.getUpdatesBuf ?? '',
                 base_info: buildBaseInfo(),
             }),
-            signal: controller.signal,
+            signal,
         });
     } catch (error) {
-        // 长轮询超时与外部中止都是正常控制流退出，返回空响应让调用方重试/退出
-        if (controller.signal.aborted) {
+        // 长轮询超时与外部中止都是正常控制流退出，返回空响应让调用方重试/退出。
+        // 合并信号任一源中止即视为控制流（外部中止时 controller 自身未 abort）。
+        if (signal.aborted) {
             return { ret: 0, msgs: [], get_updates_buf: params.getUpdatesBuf };
         }
         throw error;
     } finally {
         clearTimeout(timeout);
-        if (params.abortSignal && externalAbortHandler) {
-            params.abortSignal.removeEventListener('abort', externalAbortHandler);
-        }
     }
 }
 

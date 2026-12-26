@@ -7,6 +7,7 @@
 import { fail, type ExtensionModelsDomain } from "@seedagent/sdk";
 import { compareProviders } from "@earendil-works/pi-ai/providers/preferred";
 import type { Context } from "hono";
+import { parseModelRef } from "./model-ref.js";
 
 export const SECRET_FIELD_MASK = "••••••••（已保存，未修改则保持不变）";
 
@@ -40,13 +41,9 @@ export function lookupProviderModels(
     return catalog[provider];
 }
 
-export function parseModelRef(raw: unknown): { provider: string; model: string } | undefined {
-    if (typeof raw !== "string") return undefined;
-    const slash = raw.indexOf("/");
-    if (slash <= 0 || slash >= raw.length - 1) return undefined;
-    const provider = raw.slice(0, slash).trim();
-    const model = raw.slice(slash + 1).trim();
-    return provider && model ? { provider, model } : undefined;
+/** Shared provider display order: preferred partners first, then alphabetical by id. */
+export function compareProviderIds(a: string, b: string): number {
+    return compareProviders({ id: a, name: a }, { id: b, name: b });
 }
 
 function catalogFromEntries(entries: unknown[]): ModelCatalogMap {
@@ -84,7 +81,7 @@ export function groupsFromEntries(entries: unknown[]): ModelGroupOption[] {
     }
     // pi-ai 1.12.0 上游排序：preferred partner（radius/openrouter）优先，其余按字母序
     //（本函数纯同步无 registry，name 回退 id，与旧按 id 排序行为一致）。
-    out.sort((a, b) => compareProviders({ id: a.provider, name: a.provider }, { id: b.provider, name: b.provider }));
+    out.sort((a, b) => compareProviderIds(a.provider, b.provider));
     return out;
 }
 
@@ -170,7 +167,7 @@ export async function validateModelSelection(
 
     const modelIds = lookupProviderModels(catalog, provider);
     if (!modelIds) {
-        const available = Object.keys(catalog).sort().join(", ");
+        const available = Object.keys(catalog).sort(compareProviderIds).join(", ");
         const suffix = opts?.type === "classifier" ? available || "（无，注册表无 classifier 模型）" : available;
         return {
             ok: false,

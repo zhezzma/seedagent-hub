@@ -14,8 +14,8 @@
  * 文件系统隔离（容器/chroot），开启即等同授予当前系统用户级命令执行能力。
  */
 import { constants as fsConstants } from "node:fs";
-import { mkdir, open as fsOpen, rm, unlink, type FileHandle } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { lstat, mkdir, open as fsOpen, rm, unlink, type FileHandle } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import {
     err,
@@ -222,6 +222,13 @@ class PosixStreamingTextLineReader implements TextLineReader {
     }
 }
 
+interface TrustedSpill {
+    readonly path: string;
+    readonly dev: number;
+    readonly ino: number;
+    readonly reader: BinaryReader;
+}
+
 export interface GuardedEnvOptions {
     roots: readonly ResolvedRoot[];
     defaultRoot: ResolvedRoot;
@@ -242,6 +249,8 @@ export class GuardedExecutionEnv implements ExecutionEnv {
     private readonly tempFilesToClean: Set<string>;
     private readonly tempDirsToClean: Set<string>;
     private readonly ownsInner: boolean;
+    /** 仅本次 shell 调用 env 私有持有：exec 返回前打开并登记的 spill 身份与官方 reader。 */
+    private trustedSpill: TrustedSpill | undefined;
 
     constructor(
         options: GuardedEnvOptions,
@@ -258,7 +267,7 @@ export class GuardedExecutionEnv implements ExecutionEnv {
             this.tempDirsToClean = shared.tempDirsToClean;
             this.ownsInner = false;
         } else {
-            const shellPath = getMcpServerContext().config.host().shellPath || resolveBashShellPath();
+            const shellPath = resolveBashShellPath(getMcpServerContext().config.host().shellPath);
             this.inner = new NodeExecutionEnv({
                 cwd: this.cwd,
                 ...(shellPath ? { shellPath } : {}),
@@ -503,15 +512,105 @@ export class GuardedExecutionEnv implements ExecutionEnv {
         );
     }
 
+    /** exec 返回前立即持有官方 reader，后续只交付该句柄，绝不按路径重开。 */
+    private async captureTrustedSpill(absPath: string, context: Context): Promise<void> {
+        // 单类不变量：同实例重复 exec 时先释放上一份未消费 reader，防 FD 泄漏（agy 验收 P2）。
+        await this.closeUnconsumedSpillReader(context);
+        let reader: BinaryReader | undefined;
+        try {
+            const before = await lstat(absPath);
+            if (before.isSymbolicLink() || !before.isFile()) return;
+            const opened = await this.inner.openBinaryReader(absPath, { noFollow: true }, context);
+            if (!opened.ok) return;
+            reader = opened.value;
+            if (context.abortSignal?.aborted) {
+                await reader.close(context);
+                return;
+            }
+            const after = await lstat(absPath);
+            if (
+                after.isSymbolicLink() ||
+                !after.isFile() ||
+                after.dev !== before.dev ||
+                after.ino !== before.ino
+            ) {
+                await reader.close(context);
+                return;
+            }
+            this.trustedSpill = {
+                path: absPath,
+                dev: before.dev,
+                ino: before.ino,
+                reader,
+            };
+            reader = undefined;
+        } catch {
+            // 无法验证身份时不登记，上游回读自然失败并退回保留输出。
+            if (reader) await reader.close(context).catch(() => {});
+        }
+    }
+
+    private matchesTrustedSpill(path: string, trusted: TrustedSpill): boolean {
+        let absPath: string;
+        try {
+            absPath = resolve(this.cwd, path);
+        } catch {
+            return false;
+        }
+        return process.platform === "win32"
+            ? absPath.toLowerCase() === trusted.path.toLowerCase()
+            : absPath === trusted.path;
+    }
+
     async openBinaryReader(
         path: string,
         options: { noFollow?: boolean } | undefined,
         context: Context,
     ): Promise<Result<BinaryReader, FileError>> {
+        const trusted = this.trustedSpill;
+        if (trusted && this.matchesTrustedSpill(path, trusted)) {
+            // 一次性消费：先摘除登记，再校验当前路径未被替换，最后交付已打开的官方 reader。
+            this.trustedSpill = undefined;
+            try {
+                const current = await lstat(trusted.path);
+                if (
+                    current.isSymbolicLink() ||
+                    !current.isFile() ||
+                    current.dev !== trusted.dev ||
+                    current.ino !== trusted.ino
+                ) {
+                    await trusted.reader.close(context);
+                    return err(new FileError("permission_denied", "Spill file identity changed", trusted.path));
+                }
+            } catch (error: unknown) {
+                await trusted.reader.close(context);
+                const code = (error as NodeJS.ErrnoException)?.code === "ENOENT" ? "not_found" : "unknown";
+                return err(
+                    new FileError(
+                        code,
+                        error instanceof Error ? error.message : String(error),
+                        trusted.path,
+                    ),
+                );
+            }
+            if (context.abortSignal?.aborted) {
+                await trusted.reader.close(context);
+                return err(new FileError("aborted", "aborted", trusted.path));
+            }
+            return ok(trusted.reader);
+        }
         const checked = this.guardPath(path, "read", true);
         if (!checked.ok) return checked;
         // 强制 noFollow 双保险：不跟随末端符号链接
         return this.inner.openBinaryReader(checked.value, { ...options, noFollow: true }, context);
+    }
+
+    /** shell 调用 scope 结束时关闭尚未交给上游的 reader；已交付的由上游负责关闭。 */
+    async closeUnconsumedSpillReader(context: Context): Promise<void> {
+        const trusted = this.trustedSpill;
+        if (!trusted) return;
+        this.trustedSpill = undefined;
+        await trusted.reader.close(context).catch(() => {});
     }
 
     async writeFile(path: string, content: string | Uint8Array, context: Context): Promise<Result<void, FileError>> {
@@ -812,12 +911,13 @@ export class GuardedExecutionEnv implements ExecutionEnv {
 
         const slot = await shellSlotLimiter.acquire(context.abortSignal);
         if (slot !== "acquired") {
+            // 排队超时不是命令执行超时：不能用 timeout 码，否则上游会误报 "Command timed out after ..."。
             return err(
                 new ExecutionError(
-                    slot === "aborted" ? "aborted" : "timeout",
+                    slot === "aborted" ? "aborted" : "unknown",
                     slot === "aborted"
                         ? "Command aborted while waiting for shell execution slot"
-                        : `Timed out waiting for a free shell execution slot (max ${MAX_CONCURRENT_SHELL_EXECS} concurrent commands)`,
+                        : `Shell queue wait timed out after ${SHELL_WAIT_TIMEOUT_MS}ms waiting for a free shell execution slot (max ${MAX_CONCURRENT_SHELL_EXECS} concurrent commands); the command did not start`,
                 ),
             );
         }
@@ -835,10 +935,13 @@ export class GuardedExecutionEnv implements ExecutionEnv {
                 context,
             );
 
-            // 追踪溢出临时文件并在请求结束时清理
+            // 追踪溢出临时文件并在请求结束时清理；成功结果在返回前立即持有已打开的官方 reader。
             const spillPath = execResult.ok ? execResult.value.spillPath : execResult.error.spillPath;
             if (spillPath) {
                 this.tempFilesToClean.add(spillPath);
+                if (execResult.ok) {
+                    await this.captureTrustedSpill(resolve(spillPath), context);
+                }
             }
 
             return execResult;
@@ -848,6 +951,8 @@ export class GuardedExecutionEnv implements ExecutionEnv {
     }
 
     async cleanup(context: Context): Promise<void> {
+        // trustedSpill reader 属于实例自身：即使共享 inner（派生视图）也要释放。
+        await this.closeUnconsumedSpillReader(context);
         if (!this.ownsInner) return;
         await this.inner.cleanup(context);
         for (const tempFile of this.tempFilesToClean) {

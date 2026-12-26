@@ -28,7 +28,8 @@ import {
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { getMemoryContext } from "./ctx.js";
-import { parseModelRef, readMemoryConfig } from "./config.js";
+import { parseModelRef } from "../../shared/model-ref.js";
+import { readMemoryConfig } from "./config.js";
 import { resolveSafeSubpath } from "./paths.js";
 import type {
     TdaiLLMRunParams,
@@ -230,12 +231,12 @@ export async function resolveTargetMemoryModel(
     const explicit = parseModelRef(configuredRaw);
 
     if (explicit) {
-        const resolved = await resolveImpl({ provider: explicit.provider, model: explicit.modelId });
+        const resolved = await resolveImpl({ provider: explicit.provider, model: explicit.model });
         if (!resolved) {
-            throw new Error(`指定的记忆模型不可用或缺少凭据：${explicit.provider}/${explicit.modelId}`);
+            throw new Error(`指定的记忆模型不可用或缺少凭据：${explicit.provider}/${explicit.model}`);
         }
         if (resolved.type !== "chat") {
-            throw new Error(`指定的记忆模型不是对话模型：${explicit.provider}/${explicit.modelId}`);
+            throw new Error(`指定的记忆模型不是对话模型：${explicit.provider}/${explicit.model}`);
         }
         return resolved;
     }
@@ -250,7 +251,7 @@ export async function resolveTargetMemoryModel(
 
     const runnerRef = parseModelRef(runnerModelRef);
     if (runnerRef) {
-        const fromRunner = await resolveImpl({ provider: runnerRef.provider, model: runnerRef.modelId });
+        const fromRunner = await resolveImpl({ provider: runnerRef.provider, model: runnerRef.model });
         if (fromRunner && fromRunner.type === "chat") {
             return fromRunner;
         }

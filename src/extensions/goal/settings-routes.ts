@@ -8,9 +8,9 @@ import {
 import {
     listAuthorizedModelGroups,
     parseJsonBody,
-    parseModelRef,
     validateModelSelection,
 } from "../../shared/model-selection.js";
+import { parseModelRef } from "../../shared/model-ref.js";
 
 /**
  * goal 扩展设置 REST 路由（GET / PUT /settings）。

@@ -8,10 +8,10 @@ import {
 import {
     listAuthorizedModelGroups,
     parseJsonBody,
-    parseModelRef,
     validateModelSelection,
     type ModelGroupOption,
 } from "../../shared/model-selection.js";
+import { parseModelRef } from "../../shared/model-ref.js";
 import { loadJudgeDefaultModel } from "./provider.js";
 
 /**

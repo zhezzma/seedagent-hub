@@ -6,7 +6,7 @@
  */
 import { Hono, type Context } from "hono";
 import { fail, reply, type ExtensionModelsDomain } from "@seedagent/sdk";
-import { parseJsonBody } from "../../shared/model-selection.js";
+import { compareProviderIds, parseJsonBody } from "../../shared/model-selection.js";
 import {
     DEFAULT_FIXED_MINUTES,
     getProviderConfig,
@@ -84,7 +84,7 @@ function listRotationCapableProviders(
                 if (id.length === 0 || /^\d+$/.test(id)) return false;
                 return Boolean(providerObj?.hasApiKey);
             })
-            .sort(),
+            .sort(compareProviderIds),
         readable: true,
     };
 }

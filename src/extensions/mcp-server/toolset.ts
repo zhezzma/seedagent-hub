@@ -53,13 +53,12 @@ function normalizeShellArgs(args: Record<string, unknown>, ctx: McpToolCallConte
     return { ...args, timeout: clampedTimeout };
 }
 
-/** 为本次 shell 调用派生隔离 cwd 的 GuardedExecutionEnv（不变异共享 ctx.env，防并发竞态）。 */
+/** 为本次 shell 调用派生隔离 cwd 与私有可信 spill 身份的 GuardedExecutionEnv（不变异共享 ctx.env，防并发竞态）。 */
 function deriveShellEnv(args: Record<string, unknown>, ctx: McpToolCallContext) {
     if (!ctx.env) return undefined;
-    if (typeof args.cwd === "string" && args.cwd.trim() !== "") {
-        return ctx.env.withCwd(args.cwd);
-    }
-    return ctx.env;
+    const requestedCwd =
+        typeof args.cwd === "string" && args.cwd.trim() !== "" ? args.cwd : ctx.env.cwd;
+    return ctx.env.withCwd(requestedCwd);
 }
 
 export interface BuiltToolset {

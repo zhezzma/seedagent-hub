@@ -6,7 +6,7 @@ import type { ExtensionContext } from "@seedagent/sdk";
 import { downloadTarballToFile, extractTarball, installVendorPayload } from "../../shared/vendor-install.js";
 
 export const TERMINAL_ENGINE_VERSION = "1.12.0";
-const TARBALL = "https://registry.npmjs.org/@earendil-works/pi-env/-/pi-env-1.12.0.tgz";
+const TARBALL = `https://registry.npmjs.org/@earendil-works/pi-env/-/pi-env-${TERMINAL_ENGINE_VERSION}.tgz`;
 const INTEGRITY = "sha512-g1i+gRxSFqPMsupkKV0UPrKIAI86Ot1TB5340Kc6RBfwCtZmFOcfybwbnsd+i8c3paByTs/ySMSdc3LxO7IT6w==";
 
 export interface TerminalEngineStatus {
@@ -58,7 +58,7 @@ export class PiTerminalEngine implements TerminalEngine {
                 installDir: this.dir(), payloadName: TERMINAL_ENGINE_VERSION,
                 build: async (payload, scratch) => {
                     const archive = join(scratch, "pi-env.tgz");
-                    await downloadTarballToFile(fetch, TARBALL, archive, INTEGRITY, "pi-env@1.12.0");
+                    await downloadTarballToFile(fetch, TARBALL, archive, INTEGRITY, `pi-env@${TERMINAL_ENGINE_VERSION}`);
                     await extractTarball(archive, payload, {
                         subpath: `package/bin/${platform.folder}`, stripComponents: 3, maxBytes: 64 * 1024 * 1024,
                     });

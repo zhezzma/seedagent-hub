@@ -6,7 +6,7 @@
  * models.json）的职责。
  */
 import type { ExtensionConfigDomain } from "@seedagent/sdk";
-import { parseModelRef } from "../../shared/model-selection.js";
+import { parseModelRef } from "../../shared/model-ref.js";
 
 export const JUDGE_EXTENSION_NAME = "judge";
 

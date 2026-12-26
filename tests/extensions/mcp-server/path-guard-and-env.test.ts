@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve, relative, isAbsolute } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -426,6 +426,169 @@ describe("mcp-server path-guard & GuardedExecutionEnv", () => {
         } finally {
             await env.cleanup(BACKGROUND_CONTEXT);
         }
+    });
+
+    it("allows only the executing shell call env to read back its own trusted spill with identity checks", async () => {
+        const env = new GuardedExecutionEnv({
+            roots,
+            defaultRoot: roots[0]!,
+            permissions: {
+                allowRead: true,
+                allowWrite: false,
+                allowDelete: false,
+                allowShell: true,
+                allowCodemode: false,
+                allowAgents: false,
+            },
+            defaultShellTimeoutSec: 30,
+        });
+        const spillPath = join(baseTmp, "pi-output-trusted.log");
+        writeFileSync(spillPath, "spilled-output", "utf8");
+        const inner = (env as unknown as { inner: Record<string, unknown> }).inner;
+        const originalExec = inner.exec;
+        inner.exec = async () => ({ ok: true, value: { exitCode: 0, spillPath } });
+        try {
+            const execResult = await env.exec("echo hi", undefined, BACKGROUND_CONTEXT);
+            expect(execResult.ok).toBe(true);
+        } finally {
+            inner.exec = originalExec;
+        }
+
+        // 同一 shell 调用 env 可回读自身 spill
+        const readerResult = await env.openBinaryReader(spillPath, undefined, BACKGROUND_CONTEXT);
+        expect(readerResult.ok).toBe(true);
+        if (readerResult.ok) {
+            const info = await readerResult.value.info(BACKGROUND_CONTEXT);
+            expect(info.ok).toBe(true);
+            if (info.ok) expect(info.value.size).toBe(14);
+            const read = await readerResult.value.read(0, 100, BACKGROUND_CONTEXT);
+            expect(read.ok).toBe(true);
+            if (read.ok) expect(new TextDecoder().decode(read.value)).toBe("spilled-output");
+            await readerResult.value.close(BACKGROUND_CONTEXT);
+        }
+
+        // 一次性身份失效后，同 env 与其他调用 env 都不能再读；通用路径权限也未放宽
+        const again = await env.openBinaryReader(spillPath, undefined, BACKGROUND_CONTEXT);
+        expect(again.ok).toBe(false);
+        const otherEnv = env.withCwd(rootA);
+        const other = await otherEnv.openBinaryReader(spillPath, undefined, BACKGROUND_CONTEXT);
+        expect(other.ok).toBe(false);
+        const outsideRead = await env.readTextFile(join(outsideDir, "secret.txt"), BACKGROUND_CONTEXT);
+        expect(outsideRead.ok).toBe(false);
+        await env.cleanup(BACKGROUND_CONTEXT);
+    });
+
+    it("rejects a spill replaced by symlink or another file after exec returns", async () => {
+        const env = new GuardedExecutionEnv({
+            roots,
+            defaultRoot: roots[0]!,
+            permissions: {
+                allowRead: true,
+                allowWrite: false,
+                allowDelete: false,
+                allowShell: true,
+                allowCodemode: false,
+                allowAgents: false,
+            },
+            defaultShellTimeoutSec: 30,
+        });
+        const spillPath = join(baseTmp, "pi-output-replaced.log");
+        const replacementPath = join(baseTmp, "pi-output-replacement.log");
+        writeFileSync(spillPath, "original", "utf8");
+        writeFileSync(replacementPath, "replacement", "utf8");
+        const inner = (env as unknown as { inner: Record<string, unknown> }).inner;
+        const originalExec = inner.exec;
+        inner.exec = async () => ({ ok: true, value: { exitCode: 0, spillPath } });
+        try {
+            const execResult = await env.exec("echo hi", undefined, BACKGROUND_CONTEXT);
+            expect(execResult.ok).toBe(true);
+        } finally {
+            inner.exec = originalExec;
+        }
+
+        unlinkSync(spillPath);
+        let symlinkCreated = false;
+        try {
+            symlinkSync(join(outsideDir, "secret.txt"), spillPath);
+            symlinkCreated = true;
+        } catch {
+            // Windows 无 symlink 权限时仅验证普通文件替换
+        }
+        if (symlinkCreated) {
+            const linked = await env.openBinaryReader(spillPath, undefined, BACKGROUND_CONTEXT);
+            expect(linked.ok).toBe(false);
+            unlinkSync(spillPath);
+        }
+        renameSync(replacementPath, spillPath);
+        const replaced = await env.openBinaryReader(spillPath, undefined, BACKGROUND_CONTEXT);
+        expect(replaced.ok).toBe(false);
+        await env.cleanup(BACKGROUND_CONTEXT);
+    });
+
+    it("closes an unconsumed trusted spill reader when the shell call scope ends", async () => {
+        const env = new GuardedExecutionEnv({
+            roots,
+            defaultRoot: roots[0]!,
+            permissions: {
+                allowRead: true,
+                allowWrite: false,
+                allowDelete: false,
+                allowShell: true,
+                allowCodemode: false,
+                allowAgents: false,
+            },
+            defaultShellTimeoutSec: 30,
+        });
+        const spillPath = join(baseTmp, "pi-output-unconsumed.log");
+        writeFileSync(spillPath, "unused", "utf8");
+        const inner = (env as unknown as { inner: Record<string, unknown> }).inner;
+        const originalExec = inner.exec;
+        inner.exec = async () => ({ ok: true, value: { exitCode: 0, spillPath } });
+        try {
+            const execResult = await env.exec("echo hi", undefined, BACKGROUND_CONTEXT);
+            expect(execResult.ok).toBe(true);
+        } finally {
+            inner.exec = originalExec;
+        }
+        await env.closeUnconsumedSpillReader(BACKGROUND_CONTEXT);
+        const afterClose = await env.openBinaryReader(spillPath, undefined, BACKGROUND_CONTEXT);
+        expect(afterClose.ok).toBe(false);
+        await env.cleanup(BACKGROUND_CONTEXT);
+    });
+
+    it("validates configured shellPath through resolveBashShellPath instead of bypassing it", () => {
+        const missingShell = join(baseTmp, "missing-shell");
+        setMcpServerContext(createMockExtensionContext({
+            id: "mcp-server",
+            dataRoot: fakeDataRoot,
+            overrides: {
+                config: {
+                    host: () => ({ shellPath: missingShell }),
+                },
+                paths: {
+                    dataDir: join(fakeDataRoot, "data", "mcp-server"),
+                    rootDir: fakeDataRoot,
+                },
+                host: {
+                    resolveSafePath: simpleResolveSafe,
+                },
+            },
+        }));
+        const env = new GuardedExecutionEnv({
+            roots,
+            defaultRoot: roots[0]!,
+            permissions: {
+                allowRead: true,
+                allowWrite: false,
+                allowDelete: false,
+                allowShell: true,
+                allowCodemode: false,
+                allowAgents: false,
+            },
+            defaultShellTimeoutSec: 30,
+        });
+        const inner = (env as unknown as { inner: { shellPath?: string } }).inner;
+        expect(inner.shellPath).not.toBe(missingShell);
     });
 
     it("createSlotLimiter enforces FIFO order, supports AbortSignal cancellation and wait timeout", async () => {

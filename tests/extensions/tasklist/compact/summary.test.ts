@@ -86,9 +86,11 @@ describe("beforeCompact 压缩模型接管", () => {
 		expect(result).toEqual({ kind: "summary", summary: "## Goal\ntest summary" });
 		const completeSimple = (api.models as { completeSimple: ReturnType<typeof vi.fn> }).completeSimple;
 		expect(completeSimple).toHaveBeenCalledTimes(1);
-		const opts = completeSimple.mock.calls[0]?.[2] as { signal?: AbortSignal } | undefined;
+		const opts = completeSimple.mock.calls[0]?.[2] as { signal?: AbortSignal; maxTokens?: number } | undefined;
 		expect(opts?.signal).toBeInstanceOf(AbortSignal);
 		expect(opts?.signal?.aborted).toBe(false);
+		// 同步 durable 1.12：不再传旧 0.8*16384 钳制的 maxTokens，由 provider 按模型/上下文定输出预算
+		expect(opts).not.toHaveProperty("maxTokens");
 	});
 
 	it("上游 context.abortSignal 取消会传导至 completeSimple 信号", async () => {

@@ -84,14 +84,3 @@ export async function runClassifierJudge(
 function isClassifierModel(model: ResolvedModelLike["model"]): boolean {
     return model.type === "classifier";
 }
-
-/** 解析 "provider/model" 引用（首个斜杠分隔；modelId 可含斜杠）。 */
-export function parseModelRef(value: string): { provider: string; model: string } | undefined {
-    if (typeof value !== "string") return undefined;
-    const trimmed = value.trim();
-    const slash = trimmed.indexOf("/");
-    if (slash <= 0 || slash === trimmed.length - 1) return undefined;
-    const provider = trimmed.slice(0, slash).trim();
-    const model = trimmed.slice(slash + 1).trim();
-    return provider && model ? { provider, model } : undefined;
-}

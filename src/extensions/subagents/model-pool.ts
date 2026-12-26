@@ -1,4 +1,5 @@
-import { listAuthorizedModelGroups, parseModelRef, type ModelGroupOption, type ModelSelectionResult } from "../../shared/model-selection.js";
+import { parseModelRef } from "../../shared/model-ref.js";
+import { listAuthorizedModelGroups, type ModelGroupOption, type ModelSelectionResult } from "../../shared/model-selection.js";
 import { getSubagentContext } from "./ctx.js";
 import type { BuiltinId, PoolCatalog, PoolEntry, PoolSettings } from "./model-pool-types.js";
 

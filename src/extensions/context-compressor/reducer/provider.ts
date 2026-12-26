@@ -11,7 +11,7 @@
  */
 import type { Models } from "@earendil-works/pi-ai";
 import { contentText } from "@earendil-works/pi-ai";
-import { parseModelRef } from "../config.js";
+import { parseModelRef } from "../../../shared/model-ref.js";
 import { storeOriginal } from "../ccr-store.js";
 import { appendEvent } from "../ledger.js";
 import {
@@ -53,7 +53,7 @@ export async function reduceWithLlm(
     try {
         const ref = parseModelRef(reducerModel);
         if (!ref) return undefined;
-        const model = models.getModel(ref.provider, ref.modelId);
+        const model = models.getModel(ref.provider, ref.model);
         if (!model) {
             configuredWarn(`[context-compressor] 回执模型 ${reducerModel} 不在模型目录中，EPR 跳过`);
             return undefined;
@@ -103,7 +103,7 @@ export async function reduceWithLlm(
         const receipt = receiptText(
             { hash, bytes, lines },
             validation.value,
-            { provider: ref.provider, model: ref.modelId, totalTokens },
+            { provider: ref.provider, model: ref.model, totalTokens },
         );
         return { receipt, hash };
     } catch (error) {

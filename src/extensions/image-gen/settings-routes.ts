@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { fail, reply } from "@seedagent/sdk";
-import { parseJsonBody, type ModelGroupOption } from "../../shared/model-selection.js";
+import { compareProviderIds, parseJsonBody, type ModelGroupOption } from "../../shared/model-selection.js";
 import { getImageGenContext } from "./ctx.js";
 import { getModelEntryId, getModels, getVisionModels, loadConfig } from "./types.js";
 
@@ -32,7 +32,7 @@ function toModelGroups(entries: Array<{ provider: string; model: string }>): Mod
         byProvider.set(entry.provider, list);
     }
     return [...byProvider.entries()]
-        .sort(([a], [b]) => a.localeCompare(b))
+        .sort(([a], [b]) => compareProviderIds(a, b))
         .map(([provider, models]) => ({ provider, models }));
 }
 

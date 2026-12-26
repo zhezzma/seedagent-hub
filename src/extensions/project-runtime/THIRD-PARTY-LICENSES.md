@@ -46,9 +46,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-## @earendil-works/pi-env 1.11.0
+## @earendil-works/pi-env 1.12.0
 
-Source: https://github.com/earendil-works/pi/blob/v1.11.0/LICENSE
+Source: https://github.com/earendil-works/pi/blob/v1.12.0/LICENSE
 
 MIT License
 

@@ -7,9 +7,9 @@ import {
 import {
     listAuthorizedModelGroups,
     parseJsonBody,
-    parseModelRef,
     validateModelSelection,
 } from "../../shared/model-selection.js";
+import { parseModelRef } from "../../shared/model-ref.js";
 import {
     readConfig,
     updateCompressorConfig,

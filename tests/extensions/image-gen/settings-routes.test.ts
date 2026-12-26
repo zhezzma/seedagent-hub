@@ -72,6 +72,38 @@ describe("image-gen settings routes", () => {
         expect(emptyBody.payload.defaultVisionModel).toBe("");
     });
 
+    it("GET /settings：modelGroups 与 visionModelGroups 均按 preferred partner 优先排序", async () => {
+        state.config = {
+            imageModels: [
+                { provider: "zeta", model: "z/1", generateType: "openai" },
+                { provider: "openrouter", model: "o/1", generateType: "openai" },
+                { provider: "anthropic", model: "a/1", generateType: "openai" },
+                { provider: "radius", model: "r/1", generateType: "openai" },
+            ],
+            visionModels: [
+                { provider: "zeta", model: "zv/1" },
+                { provider: "openrouter", model: "ov/1" },
+                { provider: "anthropic", model: "av/1" },
+                { provider: "radius", model: "rv/1" },
+            ],
+        };
+        const res = await app.request("/api/extensions/image-gen/settings");
+        expect(res.status).toBe(200);
+        const body = await res.json() as { payload: { modelGroups: Array<{ provider: string }>; visionModelGroups: Array<{ provider: string }> } };
+        expect(body.payload.modelGroups.map((group) => group.provider)).toEqual([
+            "radius",
+            "openrouter",
+            "anthropic",
+            "zeta",
+        ]);
+        expect(body.payload.visionModelGroups.map((group) => group.provider)).toEqual([
+            "radius",
+            "openrouter",
+            "anthropic",
+            "zeta",
+        ]);
+    });
+
     it("GET /settings：defaultModel 不在列表时保留原值并标记 missing；PUT 拒绝失效值", async () => {
         state.config = {
             defaultModel: "gone/model",

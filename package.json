@@ -29,7 +29,7 @@
         "postcss": "8.5.35",
         "postcss-value-parser": "4.2.0",
         "qrcode": "^1.5.4",
-        "semver": "^7.7.2",
+        "semver": "7.8.6",
         "tar-stream": "^3.1.7",
         "typebox": "^1.3.7",
         "yaml": "^2.8.0"

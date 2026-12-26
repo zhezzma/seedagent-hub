@@ -1,6 +1,6 @@
 import { lookup } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
-import { raceWithAbort } from "./body.js";
+import { raceWithAbortSignal } from "@earendil-works/pi-ai/utils/abort";
 
 export class FetchFailure extends Error {}
 export type Address = { address: string; family: 4 | 6 };
@@ -68,7 +68,7 @@ export async function validateTarget(url: URL, allowLocal: boolean, signal: Abor
     if (host === "metadata.google.internal" || host === "instance-data.ec2.internal")
         throw new FetchFailure("Metadata target is blocked");
     let addresses: Address[];
-    try { addresses = await raceWithAbort(resolve(host), signal); }
+    try { addresses = await raceWithAbortSignal(resolve(host), signal); }
     catch { if (signal.aborted) throw signal.reason; throw new FetchFailure("Target DNS resolution failed"); }
     if (!addresses.length || addresses.some(rec => isIP(rec.address) !== rec.family || !permitted(rec.address, allowLocal, false)))
         throw new FetchFailure("Target DNS resolved to a blocked address");

@@ -169,6 +169,7 @@ function buildSandboxBridgeTool(targetTool: McpToolDefinition, ctx: McpToolCallC
             const res = await targetTool.execute(argObj, {
                 ...ctx,
                 signal: nestedCtx.signal,
+                caller: "tools",
             });
             const textJoined = res.content
                 .filter((b): b is { type: "text"; text: string } => b.type === "text")
@@ -183,7 +184,10 @@ function buildSandboxBridgeTool(targetTool: McpToolDefinition, ctx: McpToolCallC
                 authKind: ctx.authKind,
             });
             recorded = true;
-            if (res.isError) {
+            // 非零退出等 isError 但声明了 outputSchema 的工具结果按上游结构化返回（如 bash 的 exitCode），
+            // 只有无声明结构化结果的失败才抛为脚本 Error。
+            const hasDeclaredStructuredResult = targetTool.outputSchema !== undefined && res.structuredValue !== undefined;
+            if (res.isError && !hasDeclaredStructuredResult) {
                 throw new Error(textJoined || `Tool ${targetTool.name} failed`);
             }
             return res.structuredValue !== undefined ? res.structuredValue : textJoined;

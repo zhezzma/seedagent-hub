@@ -9,10 +9,10 @@ import { fail, reply, type ExtensionModelsDomain } from "@seedagent/sdk";
 import {
     listAuthorizedModelGroups,
     parseJsonBody,
-    parseModelRef,
     validateModelSelection,
     type ModelGroupOption,
 } from "../../shared/model-selection.js";
+import { parseModelRef } from "../../shared/model-ref.js";
 import {
     createVendorInstallController,
     createVendorInstallRoutes,

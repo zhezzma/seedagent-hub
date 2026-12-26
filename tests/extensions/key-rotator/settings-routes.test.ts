@@ -258,6 +258,22 @@ describe("key-rotator settings REST routes", () => {
         expect(Object.keys(readConfigFile().providers).sort()).toEqual(["a-provider", "toString"]);
     });
 
+    it("orders rotation-capable providers with preferred partners first", async () => {
+        writeModels({
+            "zeta-provider": { apiKey: "k-z" },
+            "openrouter": { apiKey: "k-o" },
+            "anthropic": { apiKey: "k-a" },
+            "radius": { apiKey: "k-r" },
+        });
+        const { json } = await getSettings();
+        expect(json.payload.providers.map((p: any) => p.id)).toEqual([
+            "radius",
+            "openrouter",
+            "anthropic",
+            "zeta-provider",
+        ]);
+    });
+
     it("locks saves when key-rotator.json is corrupted (409) and preserves original file", async () => {
         writeModels({ "a-provider": { apiKey: "k1" } });
         const corruptRaw = '{ "providers": { "other": { "keys": [{ "key": "secret-keep" }] } }, BROKEN';

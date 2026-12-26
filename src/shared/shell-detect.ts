@@ -47,6 +47,7 @@ const execFileAsync = promisify(execFile);
 
 let cachedBashPath: string | null | undefined;
 let warmingBashPromise: Promise<string | null> | null = null;
+const warnedMissingShellPaths = new Set<string>();
 
 const POWERSHELL_PROBE_TIMEOUT_MS = 5000;
 const POWERSHELL_BASH_GETCOMMAND_SCRIPT = [
@@ -133,12 +134,19 @@ const POWERSHELL_GIT_GETCOMMAND_SCRIPT = [
 ].join("; ");
 
 /** Git for Windows 报告的 POSIX shell 后缀（`git var GIT_SHELL_PATH` 的返回
- *  形态）：`<root>\usr\bin\sh.exe`。上游 env/node.js 同款常量 */
-const GIT_FOR_WINDOWS_SHELL_SUFFIX = path.join("usr", "bin", "sh.exe");
+ *  形态）：`<root>\usr\bin\sh.exe`。上游 env/node.js 同款常量；显式用 win32
+ *  语义解析，避免 Windows 路径在跨平台测试/宿主上被 posix normalize 误判。 */
+const GIT_FOR_WINDOWS_SHELL_SUFFIX = path.win32.join("usr", "bin", "sh.exe");
+
+function bashPathFromGitShellOutput(stdout: string): string | null {
+    const gitShell = path.win32.normalize(stdout.trim());
+    if (!gitShell.toLowerCase().endsWith(`\\${GIT_FOR_WINDOWS_SHELL_SUFFIX}`)) return null;
+    return path.win32.join(gitShell.slice(0, -GIT_FOR_WINDOWS_SHELL_SUFFIX.length), "bin", "bash.exe");
+}
 
 function deriveBashFromGitPath(gitPath: string): string | null {
-    const gitDir = path.dirname(gitPath);
-    const parentName = path.basename(gitDir).toLowerCase();
+    const gitDir = path.win32.dirname(gitPath);
+    const parentName = path.win32.basename(gitDir).toLowerCase();
 
     // 兼容 git 的常见目录布局：
     // - <root>\cmd\git.exe  → bash 在 <root>\bin\bash.exe
@@ -148,11 +156,11 @@ function deriveBashFromGitPath(gitPath: string): string | null {
         return null;
     }
 
-    const gitInstallRoot = path.dirname(gitDir);
+    const gitInstallRoot = path.win32.dirname(gitDir);
     const bashCandidates = [
-        path.join(gitInstallRoot, "bin", "bash.exe"),
+        path.win32.join(gitInstallRoot, "bin", "bash.exe"),
         // Git for Windows 完整版还会把真实 bash 二进制放在 usr\bin 下
-        path.join(gitInstallRoot, "usr", "bin", "bash.exe"),
+        path.win32.join(gitInstallRoot, "usr", "bin", "bash.exe"),
     ];
 
     return pickFirstUsableBash(bashCandidates);
@@ -176,10 +184,8 @@ function bashFromGitShellPath(gitPath: string): string | null {
         return null;
     }
     if (typeof stdout !== "string") return null;
-    const gitShell = path.normalize(stdout.trim());
-    if (!gitShell.toLowerCase().endsWith(GIT_FOR_WINDOWS_SHELL_SUFFIX)) return null;
-    const bash = path.join(gitShell.slice(0, -GIT_FOR_WINDOWS_SHELL_SUFFIX.length), "bin", "bash.exe");
-    return fs.existsSync(bash) ? bash : null;
+    const bash = bashPathFromGitShellOutput(stdout);
+    return bash && fs.existsSync(bash) ? bash : null;
 }
 
 function detectBashFromGitLocation(): string | null {
@@ -275,15 +281,15 @@ function detectBashPathWindows(): string | null {
 
     const commonPaths = [
         // Git for Windows (最常见)
-        path.join(programFiles, "Git", "bin", "bash.exe"),
-        path.join(programFilesX86, "Git", "bin", "bash.exe"),
+        path.win32.join(programFiles, "Git", "bin", "bash.exe"),
+        path.win32.join(programFilesX86, "Git", "bin", "bash.exe"),
         // Cygwin
-        path.join(systemDrive, "cygwin64", "bin", "bash.exe"),
-        path.join(systemDrive, "cygwin", "bin", "bash.exe"),
+        path.win32.join(systemDrive, "cygwin64", "bin", "bash.exe"),
+        path.win32.join(systemDrive, "cygwin", "bin", "bash.exe"),
         // MSYS2 (常用于 MinGW 环境)
-        path.join(systemDrive, "msys64", "usr", "bin", "bash.exe"),
+        path.win32.join(systemDrive, "msys64", "usr", "bin", "bash.exe"),
         // WSL (Windows Subsystem for Linux - 遗留入口)
-        path.join(process.env.SystemRoot || "C:\\Windows", "System32", "bash.exe"),
+        path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "bash.exe"),
     ];
 
     const fromCommonPaths = pickFirstUsableBash(commonPaths);
@@ -305,8 +311,8 @@ function detectBashPathWindows(): string | null {
             const gitInstallDir = match[1].trim();
             // 与 deriveBashFromGitPath 保持一致：先查 bin\bash.exe，再兜底 usr\bin\bash.exe
             const fromRegistry = pickFirstUsableBash([
-                path.join(gitInstallDir, "bin", "bash.exe"),
-                path.join(gitInstallDir, "usr", "bin", "bash.exe"),
+                path.win32.join(gitInstallDir, "bin", "bash.exe"),
+                path.win32.join(gitInstallDir, "usr", "bin", "bash.exe"),
             ]);
             if (fromRegistry) {
                 return fromRegistry;
@@ -354,10 +360,8 @@ async function bashFromGitShellPathAsync(gitPath: string): Promise<string | null
     } catch {
         return null;
     }
-    const gitShell = path.normalize(stdout.trim());
-    if (!gitShell.toLowerCase().endsWith(GIT_FOR_WINDOWS_SHELL_SUFFIX)) return null;
-    const bash = path.join(gitShell.slice(0, -GIT_FOR_WINDOWS_SHELL_SUFFIX.length), "bin", "bash.exe");
-    return (await existsAsync(bash)) ? bash : null;
+    const bash = bashPathFromGitShellOutput(stdout);
+    return bash && (await existsAsync(bash)) ? bash : null;
 }
 
 async function detectBashFromGitLocationAsync(): Promise<string | null> {
@@ -444,12 +448,12 @@ async function detectBashPathWindowsAsync(): Promise<string | null> {
     const programFiles = process.env.ProgramFiles || "C:\\Program Files";
     const programFilesX86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
     const commonPaths = [
-        path.join(programFiles, "Git", "bin", "bash.exe"),
-        path.join(programFilesX86, "Git", "bin", "bash.exe"),
-        path.join(systemDrive, "cygwin64", "bin", "bash.exe"),
-        path.join(systemDrive, "cygwin", "bin", "bash.exe"),
-        path.join(systemDrive, "msys64", "usr", "bin", "bash.exe"),
-        path.join(process.env.SystemRoot || "C:\\Windows", "System32", "bash.exe"),
+        path.win32.join(programFiles, "Git", "bin", "bash.exe"),
+        path.win32.join(programFilesX86, "Git", "bin", "bash.exe"),
+        path.win32.join(systemDrive, "cygwin64", "bin", "bash.exe"),
+        path.win32.join(systemDrive, "cygwin", "bin", "bash.exe"),
+        path.win32.join(systemDrive, "msys64", "usr", "bin", "bash.exe"),
+        path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "bash.exe"),
     ];
     const fromCommonPaths = await pickFirstUsableBashAsync(commonPaths);
     if (fromCommonPaths) return fromCommonPaths;
@@ -464,8 +468,8 @@ async function detectBashPathWindowsAsync(): Promise<string | null> {
         if (match?.[1]) {
             const gitInstallDir = match[1].trim();
             const fromRegistry = await pickFirstUsableBashAsync([
-                path.join(gitInstallDir, "bin", "bash.exe"),
-                path.join(gitInstallDir, "usr", "bin", "bash.exe"),
+                path.win32.join(gitInstallDir, "bin", "bash.exe"),
+                path.win32.join(gitInstallDir, "usr", "bin", "bash.exe"),
             ]);
             if (fromRegistry) return fromRegistry;
         }
@@ -515,15 +519,29 @@ export function getDetectedBashPath(): string | null {
     return cachedBashPath;
 }
 
+export function _resetWarnedShellPathsForTests(): void {
+    warnedMissingShellPaths.clear();
+}
+
 /**
  * shell 选择顺序（用户 `!`/`!!` bash 与 harness 内置 bash 工具共用）：
- * 用户配置的 shellPath 存在 → 原样返回；否则取强探测结果；探测不到
- * （含非 Windows）→ undefined，由调用方走各自默认分支（上游 pi 引擎
- * 包内 Unix /bin/bash→sh 兜底、用户 bash 的 cmd.exe GBK 兜底）。
+ * - 用户显式配置了非空 shellPath：trim 后存在则返回 trim 结果；不存在则对同一路径仅
+ *   console.warn 一次并回退自动探测（shared 模块不依赖宿主 logger）；
+ * - 未配置或仅空白：取强探测结果；探测不到（含非 Windows）→ undefined，由调用方走各自默认分支
+ *   （上游 pi 引擎包内 Unix /bin/bash→sh 兜底、用户 bash 报 shell_unavailable）。
  */
 export function resolveBashShellPath(configuredShellPath?: string): string | undefined {
-    if (configuredShellPath && fs.existsSync(configuredShellPath)) {
-        return configuredShellPath;
+    const trimmed = configuredShellPath?.trim();
+    if (trimmed) {
+        if (fs.existsSync(trimmed)) {
+            return trimmed;
+        }
+        if (!warnedMissingShellPaths.has(trimmed)) {
+            warnedMissingShellPaths.add(trimmed);
+            console.warn(
+                `[shell-detect] Configured shellPath does not exist: "${trimmed}"; falling back to auto-detection`,
+            );
+        }
     }
     return getDetectedBashPath() ?? undefined;
 }

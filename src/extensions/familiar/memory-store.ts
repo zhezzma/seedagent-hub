@@ -234,6 +234,8 @@ export async function readMemoryDoc(
 }
 
 function extractTextContent(content: unknown): string {
+    // 显式守卫：消息 content 来自外部，畸形块（null/非对象）不能因上游 contentText
+    // 直读 block.type 而抛 TypeError（agy 验收 P1）。
     if (typeof content === "string") return content.trim();
     if (!Array.isArray(content)) return "";
     return content

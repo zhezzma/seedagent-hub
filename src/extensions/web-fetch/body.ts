@@ -3,29 +3,14 @@ export const MIN_RAW_BODY_BYTES = 2 * 1024 * 1024;
 /** 原始响应体硬封顶（4MB），防止大 maxLength 触发 safeMaxLength * 16 膨胀到 16MB 导致内存与解析压力。 */
 export const MAX_RAW_BODY_BYTES = 4 * 1024 * 1024;
 
+import { raceWithAbortSignal } from "@earendil-works/pi-ai/utils/abort";
+import { characterEnd } from "@earendil-works/chord/output";
+
 export function createAbortError(signal: AbortSignal): unknown {
     return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 }
 
-export function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-    if (signal.aborted) {
-        return Promise.reject(createAbortError(signal));
-    }
-    return new Promise<T>((resolve, reject) => {
-        const onAbort = () => reject(createAbortError(signal));
-        signal.addEventListener("abort", onAbort, { once: true });
-        promise.then(
-            (value) => {
-                signal.removeEventListener("abort", onAbort);
-                resolve(value);
-            },
-            (err) => {
-                signal.removeEventListener("abort", onAbort);
-                reject(err);
-            }
-        );
-    });
-}
+// abort 竞态复用上游 raceWithAbortSignal（本地副本已删，语义：abort 时 reject signal.reason）。
 
 export async function readBoundedBody(
     response: Response,
@@ -38,10 +23,11 @@ export async function readBoundedBody(
     }
 
     if (!response.body) {
-        const text = await raceWithAbort(response.text(), signal);
+        const text = await raceWithAbortSignal(response.text(), signal);
         const buf = Buffer.from(text, "utf-8");
         if (buf.byteLength > maxBytes) {
-            return { text: buf.subarray(0, maxBytes).toString("utf-8"), truncated: true };
+            // characterEnd：不切碎多字节字符（agy 验收 P2 旧存量）
+            return { text: buf.subarray(0, characterEnd(buf, maxBytes)).toString("utf-8"), truncated: true };
         }
         return { text, truncated: false };
     }

@@ -8,22 +8,6 @@
  */
 import { getMemoryContext } from "./ctx.js";
 
-export interface ParsedModelRef {
-    provider: string;
-    modelId: string;
-}
-
-export function parseModelRef(raw: unknown): ParsedModelRef | undefined {
-    if (typeof raw !== "string") return undefined;
-    const trimmed = raw.trim();
-    const slash = trimmed.indexOf("/");
-    if (slash <= 0 || slash === trimmed.length - 1) return undefined;
-    const provider = trimmed.slice(0, slash).trim();
-    const modelId = trimmed.slice(slash + 1).trim();
-    if (!provider || !modelId) return undefined;
-    return { provider, modelId };
-}
-
 export const MEMORY_EXTENSION_ID = "memory";
 
 export type MemoryRecallStrategy = "keyword" | "hybrid" | "embedding";
@@ -80,8 +64,6 @@ export const DEFAULT_MEMORY_CONFIG: MemoryExtensionConfig = {
         sendDimensions: true,
     },
 };
-
-export type ModelRef = ParsedModelRef;
 
 function coerceString(value: unknown, fallback = ""): string {
     return typeof value === "string" ? value.trim() : fallback;

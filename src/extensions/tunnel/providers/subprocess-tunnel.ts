@@ -18,6 +18,7 @@
 import { spawn, type SpawnOptions } from "node:child_process";
 import { mkdirSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
+import { sanitizeOutput } from "@earendil-works/chord/output";
 
 import { resolveLocalServerPort } from "../local-port.js";
 import {
@@ -47,11 +48,9 @@ export const URL_PROBE_TIMEOUT_MS = 4_000;
 export const URL_PROBE_ATTEMPTS = 3;
 export const URL_PROBE_RETRY_DELAY_MS = 2_000;
 
-/** ANSI 色码剥离（CLI 输出可能带色码，解析前先剥）。 */
-const ANSI_PATTERN = /\x1b\[[0-9;]*[A-Za-z]/g;
-
+/** ANSI 色码剥离（CLI 输出可能带色码，解析前先剥）——复用上游 sanitizeOutput（覆盖 OSC/DCS/CSI/控制符，tab/换行保留）。 */
 export function stripAnsi(text: string): string {
-    return text.replace(ANSI_PATTERN, "");
+    return sanitizeOutput(text);
 }
 
 export function describeError(error: unknown): string {

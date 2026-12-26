@@ -244,6 +244,51 @@ describe("withThenRun 包装器", () => {
         expect((result as { isError?: boolean }).isError).toBe(false);
     });
 
+    it("实际执行后超时（tool_error 诊断、无 structuredOutput）：标 FAILED 而非 SKIPPED", async () => {
+        const cwd = mkdtempSync(join(tmpdir(), "action-fusion-wrap-"));
+        const api = fakeApi(fakeApiExecuteTool({
+            isError: true,
+            diagnostics: [{ severity: "error", code: "tool_error", message: "Command timed out after 1 seconds" }],
+        }), cwd);
+        const wrapped = withThenRun(fakeMutationTool(cwd));
+
+        const result = await wrapped.execute(
+            { path: "a.ts", then_run: { command: "sleep 10", timeout: 1 } } as never,
+            api as never,
+            {} as never,
+        );
+
+        const text = outputText(result);
+        expect(text).toContain(THEN_RUN_FAILED);
+        expect(text).toContain("Command timed out after 1 seconds");
+        expect(text).not.toContain(THEN_RUN_SKIPPED);
+    });
+
+    it("大输出：boundOutput 保留尾部与截断提示（避免外层 head 截掉失败摘要）", async () => {
+        const cwd = mkdtempSync(join(tmpdir(), "action-fusion-wrap-"));
+        const head = "HEAD-MARKER\n" + "x".repeat(60 * 1024) + "\n";
+        const tail = "\nTAIL-MARKER: 1 failed";
+        const api = fakeApi(fakeApiExecuteTool({
+            isError: true,
+            structuredOutput: { output: head + tail, truncated: false, exitCode: 1 },
+            diagnostics: [],
+        }), cwd);
+        const wrapped = withThenRun(fakeMutationTool(cwd));
+
+        const result = await wrapped.execute(
+            { path: "a.ts", then_run: { command: "npm test" } } as never,
+            api as never,
+            {} as never,
+        );
+
+        const text = outputText(result);
+        expect(text).toContain(THEN_RUN_FAILED);
+        expect(text).toContain("TAIL-MARKER: 1 failed");
+        expect(text).toContain("output truncated");
+        expect(text).not.toContain("HEAD-MARKER");
+        expect(text.length).toBeLessThan(50 * 1024);
+    });
+
     it("命令被门禁拦截（无 structuredOutput + 诊断）：标 SKIPPED + 原因", async () => {
         const cwd = mkdtempSync(join(tmpdir(), "action-fusion-wrap-"));
         const api = fakeApi(fakeApiExecuteTool({

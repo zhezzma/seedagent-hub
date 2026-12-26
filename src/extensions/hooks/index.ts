@@ -3,6 +3,7 @@
  * （session.start / prompt.submit / server.start / server.stop）+ HTTP CRUD。
  */
 import type { Context } from "@earendil-works/chord/context";
+import { characterEnd } from "@earendil-works/chord/output";
 import {
     AgentDoc,
     defineExtension,
@@ -31,7 +32,9 @@ function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
-/** output 里 type 为 text 的文本块换行拼接，图片块丢弃。 */
+/** output 里 type 为 text 的文本块换行拼接，图片块丢弃。
+ *  保留显式守卫：structuredOutput 来源不可信，上游 contentText 直读 block.type，
+ *  畸形块（null/非对象）会抛 TypeError（agy 验收 P1）。 */
 function joinTextBlocks(output: readonly unknown[] | undefined): string {
     if (!output) return "";
     return output
@@ -41,10 +44,10 @@ function joinTextBlocks(output: readonly unknown[] | undefined): string {
         .join("\n");
 }
 
-/** 按 UTF-8 字节截断。 */
+/** 按 UTF-8 字节截断（不切碎多字节字符，复用上游 characterEnd）。 */
 function truncateUtf8(text: string, maxBytes: number): string {
     const buf = Buffer.from(text, "utf8");
-    return buf.length <= maxBytes ? text : buf.subarray(0, maxBytes).toString("utf8");
+    return buf.length <= maxBytes ? text : buf.subarray(0, characterEnd(buf, maxBytes)).toString("utf8");
 }
 
 /** resolve 的返回形状（dispatch.DispatchContext.resolve 的值域）。 */

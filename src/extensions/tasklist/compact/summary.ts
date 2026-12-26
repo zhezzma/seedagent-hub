@@ -28,10 +28,6 @@ import { readCompactModelConfig } from "./config.js";
 const TOOL_RESULT_MAX_CHARS = 2000;
 /** 压缩摘要请求超时（毫秒）：防上游 TCP 挂死锁住压缩流程；超时后按 fail-open 回落原生摘要。 */
 export const COMPACT_SUMMARY_TIMEOUT_MS = 60_000;
-/** 摘要输出 token 上限的 reserveTokens 基础。锚定 durable 默认值（settings.compaction
- * 的 reserveTokens 可被宿主调整，调整后此处静默偏离——接受：压缩模型 maxTokens 钳制
- * 偏保守仅影响摘要长度上限，不影响正确性；接宿主设置属后续优化（审核 Minor#2））。 */
-const RESERVE_TOKENS = 16_384;
 
 const SUMMARIZATION_SYSTEM_PROMPT = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
 
@@ -151,10 +147,8 @@ async function beforeCompact(
 					{ role: "user" as const, content: [{ type: "text" as const, text: prompt }], timestamp: Date.now() },
 				],
 			},
-			{
-				maxTokens: Math.min(Math.floor(0.8 * RESERVE_TOKENS), model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY),
-				signal,
-			},
+			// 与 durable 1.12 一致：不传 maxTokens，由 provider 按模型上限与本次上下文决定输出预算。
+			{ signal },
 		);
 		const summary = summaryText(message);
 		if (!summary) {

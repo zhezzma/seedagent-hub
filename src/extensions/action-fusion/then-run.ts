@@ -33,6 +33,7 @@ import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import type { Context } from "@earendil-works/chord/context";
+import { boundOutput } from "@earendil-works/chord/output";
 import type { NestedToolExecutionResult, ToolExecutionApi, ToolExecutionResult, ToolPark, ToolRegistration } from "@earendil-works/pi-durable";
 import { isToolPark } from "@seedagent/sdk";
 
@@ -186,6 +187,24 @@ interface ShellStructuredOutput {
     exitCode: number;
 }
 
+/** then_run 输出给模型前的尾部预算：留出突变结果与外层 50KB/2000 行默认窗口的余量，避免外层 head 截掉失败尾部。 */
+const THEN_RUN_OUTPUT_LIMITS = { maxBytes: 48 * 1024, maxLines: 1900, retain: "tail" } as const;
+/** 门禁/参数/中止类诊断表示命令未真正执行；tool_error（如超时）等其余错误说明已执行后失败。
+ * pi-durable 1.12 新增的 abandoned/faulted/orphaned 恢复场景诊断同样按已执行处理（FAILED）：
+ * parked/重启后命令可能已发生突变，提示未执行会诱导模型重试。 */
+const NOT_EXECUTED_DIAGNOSTIC_CODES = new Set(["blocked", "tool_unavailable", "invalid_arguments", "aborted", "interrupted"]);
+
+function formatShellOutput(shell: ShellStructuredOutput): string {
+    const bounded = boundOutput(shell.output, THEN_RUN_OUTPUT_LIMITS);
+    const lines: string[] = [];
+    if (bounded.droppedBytes > 0 || bounded.droppedLines > 0) {
+        lines.push(`[输出已截断，仅保留末尾；前部省略 ${bounded.droppedLines} 行 / ${bounded.droppedBytes} 字节（output truncated）]`);
+    }
+    lines.push(bounded.text);
+    if (shell.truncated && shell.fullOutputPath) lines.push(`（输出已截断，完整输出：${shell.fullOutputPath}）`);
+    return lines.filter((line) => line !== "").join("\n");
+}
+
 function thenRunSection(
     command: string,
     // 1.6.0 executeTool 双重载（wait?:true→NestedToolExecutionResult / wait:false→
@@ -196,16 +215,25 @@ function thenRunSection(
     const shell = nested.structuredOutput as ShellStructuredOutput | undefined;
 
     if (!nested.isError && shell !== undefined) {
-        const lines = [THEN_RUN_SUCCEEDED, `$ ${command}`, shell.output];
-        if (shell.truncated && shell.fullOutputPath) lines.push(`（输出已截断，完整输出：${shell.fullOutputPath}）`);
-        return lines.filter((line) => line !== "").join("\n");
+        return [THEN_RUN_SUCCEEDED, `$ ${command}`, formatShellOutput(shell)]
+            .filter((line) => line !== "")
+            .join("\n");
     }
 
     if (nested.isError && shell !== undefined) {
         // 真实执行过但失败（非零退出）：突变保留，失败作为文本信号交还模型
-        return [`${THEN_RUN_FAILED} exit=${shell.exitCode}`, `$ ${command}`, shell.output]
+        return [`${THEN_RUN_FAILED} exit=${shell.exitCode}`, `$ ${command}`, formatShellOutput(shell)]
             .filter((line) => line !== "")
             .join("\n");
+    }
+
+    const errors = nested.diagnostics.filter((d) => d.severity === "error");
+    const executedFailure = errors.some(
+        (d) => (d.code !== undefined && !NOT_EXECUTED_DIAGNOSTIC_CODES.has(d.code)) || /timed out|timeout/i.test(d.message),
+    );
+    if (executedFailure) {
+        const reason = errors.map((d) => d.message).filter(Boolean).join("；") || "命令执行失败";
+        return [`${THEN_RUN_FAILED} ${reason}`, `$ ${command}`].join("\n");
     }
 
     // 没执行过（被门禁拦截/工具缺失/中止前失败）：原因取自诊断

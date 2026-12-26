@@ -15,6 +15,7 @@ import {
     validateModelSelection,
     type ModelGroupOption,
 } from "../../shared/model-selection.js";
+import { parseModelRef } from "../../shared/model-ref.js";
 import {
     createVendorInstallController,
     createVendorInstallRoutes,
@@ -26,7 +27,6 @@ import {
     MAX_IDLE_EVICT_MINUTES,
     MIN_EVERY_N_CONVERSATIONS,
     MIN_IDLE_EVICT_MINUTES,
-    parseModelRef,
     readMemoryConfig,
     updateMemoryConfig,
     type MemoryRecallStrategy,
@@ -147,7 +147,7 @@ export function createMemorySettingsRoutes(deps: MemorySettingsRoutesDeps = {}):
             everyNConversations: String(config.everyNConversations),
             idleEvictMinutes: String(config.idleEvictMinutes),
             useSessionModel: ref === undefined,
-            memoryModel: ref ? `${ref.provider}/${ref.modelId}` : "",
+            memoryModel: ref ? `${ref.provider}/${ref.model}` : "",
             modelGroups,
             embedding: {
                 enabled: config.embedding.enabled,
@@ -240,7 +240,7 @@ export function createMemorySettingsRoutes(deps: MemorySettingsRoutesDeps = {}):
                 const prevRef = parseModelRef(readMemoryConfig().memoryModel);
                 const selection = await validateModelSelection(
                     body.memoryModel as string,
-                    prevRef ? { provider: prevRef.provider, model: prevRef.modelId } : undefined,
+                    prevRef,
                     resolveModels(),
                     { type: "chat" },
                 );
