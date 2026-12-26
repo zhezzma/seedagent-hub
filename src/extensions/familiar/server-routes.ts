@@ -10,6 +10,7 @@ import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { FamiliarDocumentConflict,isFamiliarDocumentId,readFamiliarDocument,writeFamiliarDocument } from "./document-store.js";
 import { fail, reply } from "@seedagent/sdk";
+import { listAuthorizedModelGroups } from "../../shared/model-selection.js";
 import {
     applyAppendStep,
     applyCreateActivity,
@@ -21,6 +22,7 @@ import {
 import {
     normalizeAvatarId,
     normalizeFamiliarName,
+    normalizeMemoryModel,
     readFamiliarConfig,
     sanitizeCustomAvatar,
     writeFamiliarConfig,
@@ -33,6 +35,21 @@ import {
     readMemoryOverview,
     searchFamiliarMemory,
 } from "./memory-store.js";
+import {
+    createManualScene,
+    deleteSceneToArchive,
+    FamiliarSceneConflict,
+    FamiliarSceneValidationError,
+    listArchivedScenes,
+    restoreArchivedScene,
+    setSceneOrigin,
+    updateManualScene,
+} from "./scene-store.js";
+import {
+    enqueueSceneFromActivity,
+    noteManualSceneDelete,
+    triggerManualSceneOrganization,
+} from "./scene-organizer.js";
 import {
     broadcastFamiliarState,
     buildFamiliarStatePayload,
@@ -76,6 +93,9 @@ function buildProfilePatch(body: Record<string, unknown>): Partial<FamiliarConfi
     }
     if (typeof body.memorySyncEnabled === "boolean") {
         patch.memorySyncEnabled = body.memorySyncEnabled;
+    }
+    if ("memoryModel" in body) {
+        patch.memoryModel = normalizeMemoryModel(body.memoryModel);
     }
     return patch;
 }
@@ -202,11 +222,13 @@ export function createFamiliarRoutes(): Hono {
                 ? await isFamiliarSessionAlive(config.sessionId, config.boundAgentId, ctx)
                 : false;
             const memory = readMemoryOverview(ctx);
+            const modelGroups = await listAuthorizedModelGroups(ctx.models, { type: "chat" });
             return reply(c, {
                 config,
                 agents,
                 sessionExists,
                 memory,
+                modelGroups,
             });
         } catch (err) {
             return fail(c, err instanceof Error ? err.message : String(err), 500);
@@ -231,6 +253,7 @@ export function createFamiliarRoutes(): Hono {
                 }
                 const rebound = await rebindFamiliarAgent(requestedAgentId, patch, ctx);
                 const state = await buildFamiliarStatePayload({ includeMemory: true, includeCapabilities: true, rebound: true }, ctx);
+                const modelGroups = await listAuthorizedModelGroups(ctx.models, { type: "chat" });
                 return reply(c, {
                     rebound: true,
                     sessionId: rebound.sessionId,
@@ -239,6 +262,7 @@ export function createFamiliarRoutes(): Hono {
                     agents: state.agents,
                     sessionExists: state.sessionExists,
                     memory: state.memory,
+                    modelGroups,
                 });
             }
 
@@ -251,11 +275,15 @@ export function createFamiliarRoutes(): Hono {
                     },
                     ctx,
                 );
-                if (patch.memorySyncEnabled !== undefined) {
-                    writeFamiliarConfig({ memorySyncEnabled: patch.memorySyncEnabled }, ctx);
+                const extraConfigPatch: Partial<FamiliarConfig> = {};
+                if (patch.memorySyncEnabled !== undefined) extraConfigPatch.memorySyncEnabled = patch.memorySyncEnabled;
+                if ("memoryModel" in patch) extraConfigPatch.memoryModel = patch.memoryModel;
+                if (Object.keys(extraConfigPatch).length > 0) {
+                    writeFamiliarConfig(extraConfigPatch, ctx);
                 }
                 await broadcastFamiliarState(ctx);
                 const full = await buildFamiliarStatePayload({ includeMemory: true, includeCapabilities: true }, ctx);
+                const modelGroups = await listAuthorizedModelGroups(ctx.models, { type: "chat" });
                 return reply(c, {
                     rebound: false,
                     sessionId: ensured.sessionId,
@@ -263,12 +291,14 @@ export function createFamiliarRoutes(): Hono {
                     agents: full.agents,
                     sessionExists: full.sessionExists,
                     memory: full.memory,
+                    modelGroups,
                 });
             }
 
             const updated = writeFamiliarConfig(patch, ctx);
             await broadcastFamiliarState(ctx);
             const full = await buildFamiliarStatePayload({ includeMemory: true, includeCapabilities: true }, ctx);
+            const modelGroups = await listAuthorizedModelGroups(ctx.models, { type: "chat" });
             return reply(c, {
                 rebound: false,
                 sessionId: updated.sessionId,
@@ -276,6 +306,7 @@ export function createFamiliarRoutes(): Hono {
                 agents: full.agents,
                 sessionExists: full.sessionExists,
                 memory: full.memory,
+                modelGroups,
             });
         } catch (err) {
             return fail(c, err instanceof Error ? err.message : String(err), 400);
@@ -348,6 +379,7 @@ export function createFamiliarRoutes(): Hono {
                 return { nextState, result: activity, changed: Boolean(activity) };
             }, ctx);
             if (!updated) return fail(c, `未找到活动：${id}`, 404);
+            if (updated.status === "completed") enqueueSceneFromActivity(ctx, updated);
             const state = await broadcastFamiliarState(ctx);
             return reply(c, { activity: updated, activities: sortActivities(state.activities), counts: state.counts });
         } catch (err) {
@@ -376,6 +408,7 @@ export function createFamiliarRoutes(): Hono {
                 return { nextState, result: activity, changed: Boolean(activity) };
             }, ctx);
             if (!updated) return fail(c, `未找到活动：${id}`, 404);
+            if (updated.status === "completed") enqueueSceneFromActivity(ctx, updated);
             const state = await broadcastFamiliarState(ctx);
             return reply(c, { activity: updated, activities: state.activities, counts: state.counts });
         } catch (err) {
@@ -565,6 +598,154 @@ export function createFamiliarRoutes(): Hono {
             return reply(c, doc);
         } catch (err) {
             return fail(c, err instanceof Error ? err.message : String(err), 500);
+        }
+    });
+
+    // ─── 场景记忆管理（手工新建 / 编辑 / 钉住 / 归档删除 / 归档恢复 / 手动整理）──
+
+    app.get("/memory/scenes/archive", (c) => {
+        try {
+            const ctx = getFamiliarContext();
+            return reply(c, { archives: listArchivedScenes(ctx) });
+        } catch (err) {
+            return fail(c, err instanceof Error ? err.message : String(err), 500);
+        }
+    });
+
+    app.post("/memory/scenes/archive/:archiveName/restore", async (c) => {
+        try {
+            const ctx = getFamiliarContext();
+            const archiveName = c.req.param("archiveName");
+            const scene = await restoreArchivedScene(archiveName, ctx);
+            await broadcastFamiliarState(ctx, { includeMemory: true }).catch(() => {});
+            return reply(c, { scene, memory: readMemoryOverview(ctx) });
+        } catch (err) {
+            const status = err instanceof FamiliarSceneConflict ? 409 : err instanceof FamiliarSceneValidationError ? 400 : 500;
+            return fail(c, err instanceof Error ? err.message : String(err), status);
+        }
+    });
+
+    app.post("/memory/scenes/organize", async (c) => {
+        try {
+            const ctx = getFamiliarContext();
+            const res = await triggerManualSceneOrganization(ctx);
+            if (res.started) {
+                return reply(c, { started: true, reason: res.reason }, 202);
+            }
+            const status = res.reason === "already_running"
+                ? 409
+                : res.reason === "cooldown"
+                    ? 429
+                    : 400;
+            const message = res.reason === "already_running"
+                ? "Scene organization is already running"
+                : res.reason === "cooldown"
+                    ? "Scene organization is cooling down; try again shortly"
+                    : res.reason === "no_input"
+                        ? "No new memories, turns, or activities to organize"
+                        : res.reason === "memory_disabled"
+                            ? "Familiar memory sync is disabled"
+                            : "No model available for scene organization";
+            return fail(c, message, status);
+        } catch (err) {
+            return fail(c, err instanceof Error ? err.message : String(err), 500);
+        }
+    });
+
+    app.post("/memory/scenes", bodyLimit({ maxSize: 128 * 1024 }), async (c) => {
+        try {
+            const ctx = getFamiliarContext();
+            const body = await readJsonBody(c);
+            const title = typeof body.title === "string" ? body.title : "";
+            const content = typeof body.body === "string"
+                ? body.body
+                : typeof body.content === "string"
+                    ? body.content
+                    : "";
+            const scene = await createManualScene({
+                filename: typeof body.filename === "string" ? body.filename : undefined,
+                title,
+                topic: typeof body.topic === "string" ? body.topic : undefined,
+                keywords: Array.isArray(body.keywords)
+                    ? body.keywords.filter((x): x is string => typeof x === "string")
+                    : typeof body.keywords === "string"
+                        ? body.keywords
+                        : undefined,
+                summary: typeof body.summary === "string" ? body.summary : undefined,
+                body: content,
+            }, ctx);
+            await broadcastFamiliarState(ctx, { includeMemory: true }).catch(() => {});
+            return reply(c, { scene, memory: readMemoryOverview(ctx) }, 201);
+        } catch (err) {
+            const status = err instanceof FamiliarSceneConflict ? 409 : err instanceof FamiliarSceneValidationError ? 400 : 500;
+            return fail(c, err instanceof Error ? err.message : String(err), status);
+        }
+    });
+
+    app.put("/memory/scenes/:filename", bodyLimit({ maxSize: 128 * 1024 }), async (c) => {
+        try {
+            const ctx = getFamiliarContext();
+            const filename = c.req.param("filename");
+            const body = await readJsonBody(c);
+            const revision = typeof body.revision === "string" ? body.revision : "";
+            const content = typeof body.body === "string"
+                ? body.body
+                : typeof body.content === "string"
+                    ? body.content
+                    : "";
+            const scene = await updateManualScene(filename, {
+                revision,
+                title: typeof body.title === "string" ? body.title : undefined,
+                topic: typeof body.topic === "string" ? body.topic : undefined,
+                keywords: Array.isArray(body.keywords)
+                    ? body.keywords.filter((x): x is string => typeof x === "string")
+                    : typeof body.keywords === "string"
+                        ? body.keywords
+                        : undefined,
+                summary: typeof body.summary === "string" ? body.summary : undefined,
+                body: content,
+            }, ctx);
+            await broadcastFamiliarState(ctx, { includeMemory: true }).catch(() => {});
+            return reply(c, { scene, memory: readMemoryOverview(ctx) });
+        } catch (err) {
+            const status = err instanceof FamiliarSceneConflict ? 409 : err instanceof FamiliarSceneValidationError ? 400 : 500;
+            return fail(c, err instanceof Error ? err.message : String(err), status);
+        }
+    });
+
+    app.patch("/memory/scenes/:filename/origin", async (c) => {
+        try {
+            const ctx = getFamiliarContext();
+            const filename = c.req.param("filename");
+            const body = await readJsonBody(c);
+            if (body.origin !== "auto" && body.origin !== "manual") {
+                return fail(c, "origin must be 'auto' or 'manual'", 400);
+            }
+            const revision = typeof body.revision === "string" ? body.revision : "";
+            const scene = await setSceneOrigin(filename, body.origin, revision, ctx);
+            await broadcastFamiliarState(ctx, { includeMemory: true }).catch(() => {});
+            return reply(c, { scene, memory: readMemoryOverview(ctx) });
+        } catch (err) {
+            const status = err instanceof FamiliarSceneConflict ? 409 : err instanceof FamiliarSceneValidationError ? 400 : 500;
+            return fail(c, err instanceof Error ? err.message : String(err), status);
+        }
+    });
+
+    app.delete("/memory/scenes/:filename", async (c) => {
+        try {
+            const ctx = getFamiliarContext();
+            const filename = c.req.param("filename");
+            const revision = c.req.query("revision") ?? undefined;
+            const res = await deleteSceneToArchive(filename, {
+                reason: "user_deleted",
+                ...(revision ? { expectedRevision: revision } : {}),
+            }, ctx);
+            noteManualSceneDelete(ctx);
+            await broadcastFamiliarState(ctx, { includeMemory: true }).catch(() => {});
+            return reply(c, { deleted: true, archive: res.archive, memory: readMemoryOverview(ctx) });
+        } catch (err) {
+            const status = err instanceof FamiliarSceneConflict ? 409 : err instanceof FamiliarSceneValidationError ? 400 : 500;
+            return fail(c, err instanceof Error ? err.message : String(err), status);
         }
     });
 

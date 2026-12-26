@@ -14,20 +14,22 @@ import {
     DocumentTextIcon,
     ExclamationCircleIcon,
     FolderOpenIcon,
+    ListBulletIcon,
     PhotoIcon,
     PlusIcon,
     SparklesIcon,
     TrashIcon,
     XMarkIcon,
 } from "@heroicons/vue/24/outline";
-import { MarkdownRenderer, pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
-import type { ActivityStatus, FamiliarActivity, FamiliarAvatarId } from "../types.js";
+import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
+import type { ActivityStatus, FamiliarActivity, FamiliarAvatarId, FamiliarMemoryOverview } from "../types.js";
 import { compressAvatarFile, FAMILIAR_AVATAR_PRESETS } from "./avatars.js";
 import FamiliarAvatar from "./FamiliarAvatar.vue";
 import FamiliarTaskList from "./FamiliarTaskList.vue";
 import FamiliarWakePlans from "./FamiliarWakePlans.vue";
 import FamiliarEvents from "./FamiliarEvents.vue";
 import FamiliarMemoryRecords from "./FamiliarMemoryRecords.vue";
+import FamiliarSceneMemories from "./FamiliarSceneMemories.vue";
 import { useFamiliarStore } from "./familiar-store.js";
 
 const props = withDefaults(
@@ -100,8 +102,9 @@ const documentEntries = computed<Array<{ id: DocumentId; filename: string; descr
     { id: "user", filename: "USER.md", description: tr("用户信息、偏好与工作方式", "User profile, preferences and ways of working") },
     { id: "memory", filename: "MEMORY.md", description: tr("手动保存的长期记忆", "Long-term memory you curate by hand") },
 ]);
-const customSection = ref<"avatar" | "document" | "scenes" | "automatic" | null>(null);
+const customSection = ref<"avatar" | "document" | "scenes" | "entries" | null>(null);
 const customDialog = ref<HTMLDialogElement | null>(null);
+const scenePanelRef = ref<InstanceType<typeof FamiliarSceneMemories> | null>(null);
 const confirmingCustomClose = ref(false);
 const uploadingAvatar = ref(false);
 let memoryEditorDisposed = false;
@@ -121,7 +124,6 @@ type DocumentPayload = { id: DocumentId; content: string; revision: string };
 const avatarDraft = reactive({ avatarId: "owl" as FamiliarAvatarId, customAvatar: "" });
 const savedAvatar = ref<typeof avatarDraft | null>(null);
 const savingAvatar = ref(false);
-const pendingMemorySync = ref<boolean | null>(null);
 const clearingHistory = ref(false);
 const avatarFileInputRef = ref<HTMLInputElement | null>(null);
 
@@ -163,27 +165,8 @@ function syncAvatarFromConfig() {
     savedAvatar.value = next;
 }
 
-const memorySyncEnabled = computed(() => pendingMemorySync.value ?? config.value?.memorySyncEnabled ?? false);
 const avatarDirty = computed(() => savedAvatar.value !== null &&
     (avatarDraft.avatarId !== savedAvatar.value.avatarId || avatarDraft.customAvatar !== savedAvatar.value.customAvatar));
-
-async function changeMemorySync(event: Event) {
-    if (pendingMemorySync.value !== null || !config.value) return;
-    const checked = (event.target as HTMLInputElement).checked;
-    pendingMemorySync.value = checked;
-    try {
-        const result = await ctx.api.ext<{ state?: unknown }>("/profile", {
-            method: "PATCH",
-            body: { memorySyncEnabled: checked },
-        });
-        if (result?.state) store.applyIncomingState(result.state);
-        else await store.refreshState(ctx, { silent: true });
-    } catch (err) {
-        ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-        pendingMemorySync.value = null;
-    }
-}
 
 watch(activeTab, (tab) => {
     store.activePanelTab.value = tab;
@@ -353,16 +336,17 @@ const customTitle = computed(() => customSection.value === "avatar"
         ? editingMem.value.filename
         : customSection.value === "scenes"
             ? tr("场景记忆", "Scene memories")
-            : tr("自动记忆", "Automatic memories"));
+            : tr("记忆条目", "Memory entries"));
 const customBusy = computed(() => savingAvatar.value || uploadingAvatar.value
-    || !!editingMem.value?.saving || confirmingCustomClose.value);
+    || !!editingMem.value?.saving || confirmingCustomClose.value
+    || !!scenePanelRef.value?.isBusy());
 
 function newMemoryDocument(filename: string, description: string, id?: DocumentId) {
     return { id, filename, description, content: "", originalContent: "", revision: "",
         error: "", saveError: "", loading: true, saving: false };
 }
 
-async function openCustomDialog(section: "avatar" | "document" | "scenes" | "automatic", id?: DocumentId) {
+async function openCustomDialog(section: "avatar" | "document" | "scenes" | "entries", id?: DocumentId) {
     if (customSection.value || memoryEditorDisposed || !config.value) return;
     if (section === "avatar") syncAvatarFromConfig();
     if (section === "document") {
@@ -381,8 +365,14 @@ async function openCustomDialog(section: "avatar" | "document" | "scenes" | "aut
         ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
         return;
     }
-    if (section === "automatic" || section === "scenes") void store.refreshMemory(ctx);
+    if (section === "entries" || section === "scenes") void store.refreshMemory(ctx);
     if (section === "document") await loadMemoryDocument();
+}
+
+function onSceneMemoryUpdated(memory: FamiliarMemoryOverview) {
+    if (store.state.value) {
+        store.state.value = { ...store.state.value, memory };
+    }
 }
 
 function finishCustomDialog() {
@@ -395,6 +385,9 @@ async function confirmDiscardChanges(): Promise<boolean> {
     const section = customSection.value;
     const ed = editingMem.value;
     if (customBusy.value || !section || memoryEditorDisposed) return false;
+    if (section === "scenes") {
+        return (await scenePanelRef.value?.confirmDiscardIfDirty()) ?? true;
+    }
     const dirty = section === "avatar" ? avatarDirty.value : !!ed?.id && ed.content !== ed.originalContent;
     if (!dirty) return true;
     confirmingCustomClose.value = true;
@@ -412,29 +405,17 @@ async function closeCustomDialog() {
     if (await confirmDiscardChanges()) finishCustomDialog();
 }
 
-async function openSceneDocument(filename: string) {
-    if (customSection.value !== "scenes" || editingMem.value || customBusy.value || memoryEditorDisposed) return;
-    editingMem.value = newMemoryDocument(filename, tr("手工维护的场景资料，仅供查阅。", "Hand-maintained scene material, read-only."));
-    await loadMemoryDocument();
-}
-
 async function loadMemoryDocument() {
     const ed = editingMem.value;
-    if (!ed || ed.saving || memoryEditorDisposed) return;
+    if (!ed?.id || ed.saving || memoryEditorDisposed) return;
     ed.loading = true;
     ed.error = "";
     try {
-        if (ed.id) {
-            const res = await ctx.api.ext<DocumentPayload>(`/documents/${ed.id}`, { silent: true });
-            if (memoryEditorDisposed || editingMem.value !== ed) return;
-            if (res?.id !== ed.id || typeof res.content !== "string" || !res.revision) throw new Error(tr("文档响应无效", "Invalid document response"));
-            ed.content = res.content;
-            ed.revision = res.revision;
-        } else {
-            const res = await ctx.api.ext<{ content: string }>(`/memory/doc?target=scene&filename=${encodeURIComponent(ed.filename)}`, { silent: true });
-            if (memoryEditorDisposed || editingMem.value !== ed) return;
-            ed.content = res?.content ?? "";
-        }
+        const res = await ctx.api.ext<DocumentPayload>(`/documents/${ed.id}`, { silent: true });
+        if (memoryEditorDisposed || editingMem.value !== ed) return;
+        if (res?.id !== ed.id || typeof res.content !== "string" || !res.revision) throw new Error(tr("文档响应无效", "Invalid document response"));
+        ed.content = res.content;
+        ed.revision = res.revision;
         ed.originalContent = ed.content;
         ed.saveError = "";
     } catch (err) {
@@ -448,10 +429,6 @@ async function reloadDocument() {
     const ed = editingMem.value;
     if (!ed?.id || !await confirmDiscardChanges() || editingMem.value !== ed) return;
     await loadMemoryDocument();
-}
-
-function closeSceneDocument() {
-    if (customSection.value === "scenes" && !customBusy.value) editingMem.value = null;
 }
 
 async function saveMemoryEditor() {
@@ -585,7 +562,7 @@ onBeforeUnmount(() => {
         <!-- 顶部身份头（在活动详情态下隐藏，让出空间给时间线） -->
         <div
             v-if="!selectedActivity"
-            class="shrink-0 px-3 pt-3 pb-2 border-b border-base-300/80 flex flex-col gap-2"
+            class="shrink-0 px-3 pt-3 pb-2 border-b border-base-300/80 flex flex-col gap-3"
         >
             <div class="w-full min-w-0 flex items-center gap-2.5">
                 <button
@@ -624,10 +601,10 @@ onBeforeUnmount(() => {
             </div>
 
             <!-- 胶囊分段导航：活动 / 计划 / 消息 / 文件 / 自定义 -->
-            <div class="w-full min-w-0 grid grid-cols-5 gap-1 rounded-full bg-base-200 p-1">
+            <div class="w-full min-w-0 grid grid-cols-5 gap-0.5 rounded-full bg-base-200 p-0.5">
                 <button
                     type="button"
-                    class="min-w-0 min-h-11 rounded-full text-[13px] font-medium transition-all cursor-pointer relative whitespace-nowrap truncate"
+                    class="min-w-0 min-h-9 px-0.5 rounded-full text-xs sm:text-[13px] font-medium transition-all cursor-pointer relative whitespace-nowrap truncate"
                     :class="activeTab === 'activity' ? 'bg-base-100 shadow-sm text-base-content' : 'text-base-content/60 hover:text-base-content'"
                     @click="activeTab = 'activity'"
                 >
@@ -639,7 +616,7 @@ onBeforeUnmount(() => {
                 </button>
                 <button
                     type="button"
-                    class="min-w-0 min-h-11 rounded-full text-[13px] font-medium transition-all cursor-pointer whitespace-nowrap truncate"
+                    class="min-w-0 min-h-9 px-0.5 rounded-full text-xs sm:text-[13px] font-medium transition-all cursor-pointer whitespace-nowrap truncate"
                     :class="activeTab === 'plans' ? 'bg-base-100 shadow-sm text-base-content' : 'text-base-content/60 hover:text-base-content'"
                     @click="activeTab = 'plans'"
                 >
@@ -647,7 +624,7 @@ onBeforeUnmount(() => {
                 </button>
                 <button
                     type="button"
-                    class="min-w-0 min-h-11 rounded-full text-[13px] font-medium transition-all cursor-pointer whitespace-nowrap truncate"
+                    class="min-w-0 min-h-9 px-0.5 rounded-full text-xs sm:text-[13px] font-medium transition-all cursor-pointer whitespace-nowrap truncate"
                     :class="activeTab === 'events' ? 'bg-base-100 shadow-sm text-base-content' : 'text-base-content/60 hover:text-base-content'"
                     @click="activeTab = 'events'"
                 >
@@ -655,7 +632,7 @@ onBeforeUnmount(() => {
                 </button>
                 <button
                     type="button"
-                    class="min-w-0 min-h-11 rounded-full text-[13px] font-medium transition-all cursor-pointer whitespace-nowrap truncate"
+                    class="min-w-0 min-h-9 px-0.5 rounded-full text-xs sm:text-[13px] font-medium transition-all cursor-pointer whitespace-nowrap truncate"
                     :class="activeTab === 'files' ? 'bg-base-100 shadow-sm text-base-content' : 'text-base-content/60 hover:text-base-content'"
                     @click="activeTab = 'files'"
                 >
@@ -663,7 +640,7 @@ onBeforeUnmount(() => {
                 </button>
                 <button
                     type="button"
-                    class="min-w-0 min-h-11 rounded-full text-[13px] font-medium transition-all cursor-pointer whitespace-nowrap truncate"
+                    class="min-w-0 min-h-9 px-0.5 rounded-full text-xs sm:text-[13px] font-medium transition-all cursor-pointer whitespace-nowrap truncate"
                     :class="activeTab === 'customize' ? 'bg-base-100 shadow-sm text-base-content' : 'text-base-content/60 hover:text-base-content'"
                     @click="activeTab = 'customize'"
                 >
@@ -674,7 +651,7 @@ onBeforeUnmount(() => {
 
         <!-- ═══ 活动详情：垂直进度时间线 ═══ -->
         <div v-if="selectedActivity" class="flex-1 min-h-0 flex flex-col">
-            <div class="shrink-0 px-4 py-3 border-b border-base-300/80 flex items-center justify-between gap-2">
+            <div class="shrink-0 px-4 py-2.5 border-b border-base-300/80 flex items-center justify-between gap-2">
                 <button
                     type="button"
                     class="btn btn-sm btn-ghost gap-2"
@@ -686,7 +663,7 @@ onBeforeUnmount(() => {
                 <div class="flex items-center gap-1.5">
                     <select
                         :value="selectedActivity.status"
-                        class="select select-bordered min-h-11"
+                        class="select select-bordered select-sm"
                         @change="updateActivityStatus(selectedActivity, $event)" :disabled="activityBusy" :aria-label="tr('活动状态', 'Activity status')"
                     >
                         <option value="in_progress">{{ tr("进行中", "In Progress") }}</option>
@@ -800,10 +777,10 @@ onBeforeUnmount(() => {
                     </div>
                     <form v-else class="border-y border-base-300 py-3 flex flex-col gap-3 text-sm" @submit.prevent="appendManualStep">
                         <label class="flex flex-col gap-1">{{ tr("进度标题", "Step title") }}
-                            <input v-model="stepTitleInput" type="text" class="input input-bordered w-full min-h-11" required />
+                            <input v-model="stepTitleInput" type="text" class="input input-bordered input-sm w-full" required />
                         </label>
                         <label class="flex flex-col gap-1">{{ tr("补充说明（可选）", "Optional detail") }}
-                            <textarea v-model="stepDetailInput" rows="3" class="textarea textarea-bordered w-full" />
+                            <textarea v-model="stepDetailInput" rows="3" class="textarea textarea-bordered textarea-sm w-full" />
                         </label>
                         <div class="flex justify-end gap-2">
                             <button type="button" class="btn btn-sm btn-ghost" :disabled="appendingStep" @click="addingStep = false">{{ tr("取消", "Cancel") }}</button>
@@ -831,17 +808,17 @@ onBeforeUnmount(() => {
 
             <form v-if="showNewActivity" class="flex flex-col gap-3 border-y border-base-300 py-3 text-sm" @submit.prevent="createManualActivity">
                 <label class="flex flex-col gap-1">{{ tr("活动标题", "Activity title") }}
-                    <input v-model="newActTitle" type="text" class="input input-bordered w-full min-h-11" required />
+                    <input v-model="newActTitle" type="text" class="input input-bordered input-sm w-full" required />
                 </label>
                 <label class="flex flex-col gap-1">{{ tr("当前摘要（可选）", "Summary (optional)") }}
-                    <textarea v-model="newActSummary" rows="3" class="textarea textarea-bordered w-full" />
+                    <textarea v-model="newActSummary" rows="3" class="textarea textarea-bordered textarea-sm w-full" />
                 </label>
                 <div class="flex justify-end gap-2">
                     <button type="button" class="btn btn-sm btn-ghost" :disabled="savingActivity" @click="showNewActivity = false">{{ tr("取消", "Cancel") }}</button>
                     <button type="submit" class="btn btn-sm btn-primary" :disabled="!newActTitle.trim() || savingActivity">{{ savingActivity ? tr("创建中…", "Creating…") : tr("创建活动", "Create activity") }}</button>
                 </div>
             </form>
-            <div v-if="activeActivities.length === 0 && completedActivities.length === 0" class="py-10 text-center flex flex-col items-center gap-2 text-base-content/50">
+            <div v-if="activeActivities.length === 0 && completedActivities.length === 0" class="py-4 text-center flex flex-col items-center gap-2 text-base-content/50">
                 <SparklesIcon class="w-7 h-7 opacity-40" />
                 <p class="text-xs max-w-[220px] leading-relaxed">
                     {{
@@ -858,7 +835,7 @@ onBeforeUnmount(() => {
                     v-for="act in activeActivities"
                     :key="act.id"
                     type="button"
-                    class="w-full text-left rounded-xl px-3 py-2.5 hover:bg-base-200/80 border border-transparent hover:border-base-300/70 transition-all cursor-pointer min-h-14 flex items-center gap-2.5"
+                    class="w-full text-left rounded-xl px-3 py-2 hover:bg-base-200/80 border border-transparent hover:border-base-300/70 transition-all cursor-pointer min-h-10 flex items-center gap-2.5"
                     @click="openActivity(act.id)"
                 >
                     <ExclamationCircleIcon
@@ -896,7 +873,7 @@ onBeforeUnmount(() => {
                         v-for="act in completedActivities"
                         :key="act.id"
                         type="button"
-                        class="w-full text-left rounded-xl px-3 py-2 hover:bg-base-200/70 transition-all cursor-pointer min-h-14 flex items-center gap-2.5 opacity-80 hover:opacity-100"
+                        class="w-full text-left rounded-xl px-3 py-2 hover:bg-base-200/70 transition-all cursor-pointer min-h-10 flex items-center gap-2.5 opacity-80 hover:opacity-100"
                         @click="openActivity(act.id)"
                     >
                         <CheckCircleIcon class="w-4 h-4 text-base-content/50 shrink-0 mt-0.5" />
@@ -921,7 +898,7 @@ onBeforeUnmount(() => {
 
         <!-- ═══ Tab 3：独立文件账本 ═══ -->
         <div v-else-if="activeTab === 'files'" class="flex-1 min-h-0 overflow-y-auto px-4 py-3 flex flex-col gap-2">
-            <div v-if="store.files.value.length === 0" class="py-12 text-center flex flex-col items-center gap-2 text-base-content/50">
+            <div v-if="store.files.value.length === 0" class="py-4 text-center flex flex-col items-center gap-2 text-base-content/50">
                 <FolderOpenIcon class="w-7 h-7 opacity-40" />
                 <p class="text-xs max-w-[220px] leading-relaxed">
                     {{ tr("暂无交付成果。陪伴精灵发布的文档、图片、演示等会显示在这里。", "Documents, images and demos explicitly delivered by Familiar appear here.") }}
@@ -929,7 +906,7 @@ onBeforeUnmount(() => {
             </div>
             <div v-for="item in store.files.value" :key="item.path"
                 class="border-b border-base-300/70 flex items-center gap-1">
-                <button type="button" class="min-w-0 flex-1 flex items-start gap-2.5 px-3 py-3 text-left hover:bg-base-200/70 rounded-xl cursor-pointer"
+                <button type="button" class="min-w-0 flex-1 flex items-start gap-2.5 px-3 py-2 text-left hover:bg-base-200/70 rounded-xl cursor-pointer"
                     :disabled="openingFile" @click="openFamiliarFile(item.path)">
                     <DocumentTextIcon class="w-5 h-5 text-primary shrink-0 mt-0.5" />
                     <div class="min-w-0 flex-1">
@@ -945,15 +922,15 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- 自定义：设置式整行导航；编辑、保存、危险操作均有独立反馈 -->
-        <div v-else class="flex-1 min-h-0 overflow-y-auto px-4 py-4">
+        <div v-else class="flex-1 min-h-0 overflow-y-auto px-4 py-3">
             <div class="divide-y divide-base-300/60">
-                <button type="button" class="select-none w-full min-h-14 py-3 flex items-center gap-3 text-left cursor-pointer"
+                <button type="button" class="select-none w-full min-h-10 py-2.5 flex items-center gap-3 text-left cursor-pointer"
                     :disabled="!config" @click="openCustomDialog('avatar')">
                     <FamiliarAvatar :avatar-id="config?.avatarId ?? 'owl'" :custom-avatar="config?.customAvatar" size="sm" />
                     <span class="min-w-0 flex-1 text-sm font-medium">{{ tr("角色形象", "Avatar") }}</span>
                     <ChevronRightIcon class="w-4 h-4 shrink-0 text-base-content/50" />
                 </button>
-                <button v-for="entry in documentEntries" :key="entry.id" type="button" class="select-none w-full min-h-11 py-3 flex items-center gap-3 text-left cursor-pointer"
+                <button v-for="entry in documentEntries" :key="entry.id" type="button" class="select-none w-full min-h-10 py-2.5 flex items-center gap-3 text-left cursor-pointer"
                     :disabled="!config" @click="openCustomDialog('document', entry.id)">
                     <DocumentTextIcon class="w-5 h-5 shrink-0 text-base-content/55" />
                     <span class="min-w-0 flex-1">
@@ -962,27 +939,28 @@ onBeforeUnmount(() => {
                     </span>
                     <ChevronRightIcon class="w-4 h-4 shrink-0 text-base-content/50" />
                 </button>
-                <button type="button" class="select-none w-full min-h-11 py-3 flex items-center gap-3 text-left cursor-pointer"
+                <button type="button" class="select-none w-full min-h-10 py-2.5 flex items-center gap-3 text-left cursor-pointer"
                     :disabled="!config" @click="openCustomDialog('scenes')">
                     <DocumentTextIcon class="w-5 h-5 shrink-0 text-base-content/55" />
                     <span class="min-w-0 flex-1">
                         <span class="block text-sm font-medium">{{ tr("场景记忆", "Scene memories") }}</span>
-                        <span class="block text-xs text-base-content/60">{{ tr("手工维护的参考资料（只读）", "Hand-maintained references (read-only)") }}</span>
+                        <span class="block text-xs text-base-content/60">{{ tr("自动沉淀与手工维护的主题记忆", "Automatically gathered and hand-maintained topic memories") }}</span>
                     </span>
                     <span class="text-xs text-base-content/55 shrink-0">{{ memoryOverview?.sceneCount ?? 0 }}</span>
                     <ChevronRightIcon class="w-4 h-4 shrink-0 text-base-content/50" />
                 </button>
-                <button type="button" class="select-none w-full min-h-11 py-3 flex items-center gap-2 text-left cursor-pointer"
-                    :disabled="!config" @click="openCustomDialog('automatic')">
+                <button type="button" class="select-none w-full min-h-10 py-2.5 flex items-center gap-3 text-left cursor-pointer"
+                    :disabled="!config" @click="openCustomDialog('entries')">
+                    <ListBulletIcon class="w-5 h-5 shrink-0 text-base-content/55" />
                     <span class="min-w-0 flex-1">
-                        <span class="block text-sm font-medium">{{ tr("自动记忆", "Automatic memories") }}</span>
-                        <span class="block text-xs text-base-content/60">{{ tr("结构化记忆和原始对话（只读）", "Organized memories and captured turns (read-only)") }}</span>
+                        <span class="block text-sm font-medium">{{ tr("记忆条目", "Memory entries") }}</span>
+                        <span class="block text-xs text-base-content/60">{{ tr("记住的事实、偏好与决定", "Remembered facts, preferences and decisions") }}</span>
                     </span>
                     <ChevronRightIcon class="w-4 h-4 shrink-0 text-base-content/50" />
                 </button>
             </div>
-            <p class="py-3 text-xs leading-relaxed text-base-content/55">{{ tr("记忆独立保存，清空聊天和更换智能体都不会丢失。", "Memory persists across chat resets and agent changes.") }}</p>
-            <button type="button" class="w-full min-h-11 flex items-center gap-2 border-t border-base-300/60 pt-3 text-left text-sm text-error cursor-pointer"
+            <p class="py-2.5 text-xs leading-relaxed text-base-content/55">{{ tr("记忆独立保存，清空聊天和更换智能体都不会丢失。", "Memory persists across chat resets and agent changes.") }}</p>
+            <button type="button" class="w-full min-h-9 flex items-center gap-2 border-t border-base-300/60 py-2.5 text-left text-sm text-error cursor-pointer"
                 :disabled="clearingHistory || savingAvatar || !!editingMem" @click="clearConversationRecords">
                 <span class="flex-1">{{ clearingHistory ? tr("清空中…", "Clearing…") : tr("清空聊天记录", "Clear chat history") }}</span>
                 <ChevronRightIcon class="w-4 h-4 shrink-0" />
@@ -992,10 +970,18 @@ onBeforeUnmount(() => {
         <dialog ref="customDialog" class="modal" :aria-label="customTitle"
             @cancel.prevent="closeCustomDialog" @click.self="closeCustomDialog">
             <div v-if="customSection" class="modal-box w-[calc(100vw-1rem)] max-w-lg max-h-[calc(100dvh-1rem)] flex flex-col p-0 overflow-hidden bg-base-100 text-base-content"
-                :class="{ 'sm:max-w-2xl': customSection !== 'avatar', 'h-[min(680px,85dvh)]': !!editingMem }">
+                :class="{ 'sm:max-w-2xl': customSection !== 'avatar', 'h-[min(680px,85dvh)]': !!editingMem || customSection === 'scenes' }">
+                <FamiliarSceneMemories
+                    v-if="customSection === 'scenes'"
+                    ref="scenePanelRef"
+                    :scenes="memoryOverview?.scenes ?? []"
+                    :archived-count="memoryOverview?.archivedSceneCount ?? 0"
+                    @close="closeCustomDialog"
+                    @memory-updated="onSceneMemoryUpdated"
+                />
+
+                <template v-else>
                 <header class="shrink-0 flex items-start gap-2 px-4 py-3 border-b border-base-300/70">
-                    <button v-if="customSection === 'scenes' && editingMem" type="button" class="btn btn-ghost btn-sm btn-circle shrink-0"
-                        :disabled="customBusy" :aria-label="tr('返回', 'Back')" @click="closeSceneDocument"><ArrowLeftIcon class="w-5 h-5" /></button>
                     <div class="min-w-0 flex-1">
                         <h3 class="text-base font-semibold break-all">{{ editingMem?.filename ?? customTitle }}</h3>
                         <p v-if="editingMem" class="text-xs text-base-content/60 mt-1">{{ editingMem.description }}</p>
@@ -1013,7 +999,7 @@ onBeforeUnmount(() => {
                         <div class="flex justify-center"><FamiliarAvatar :avatar-id="avatarDraft.avatarId" :custom-avatar="avatarDraft.customAvatar" size="xl" /></div>
                         <fieldset class="grid grid-cols-4 gap-2" :disabled="customBusy">
                             <button v-for="preset in FAMILIAR_AVATAR_PRESETS" :key="preset.id" type="button"
-                                class="select-none min-w-0 min-h-14 flex flex-col items-center justify-center gap-1 rounded-lg cursor-pointer"
+                                class="select-none min-w-0 min-h-12 py-1.5 flex flex-col items-center justify-center gap-1 rounded-lg cursor-pointer"
                                 :class="avatarDraft.avatarId === preset.id ? 'ring-1 ring-primary bg-primary/10' : 'bg-base-200/50 hover:bg-base-200'"
                                 :aria-pressed="avatarDraft.avatarId === preset.id" @click="avatarDraft.avatarId = preset.id">
                                 <FamiliarAvatar :avatar-id="preset.id" size="sm" :rounded="false" />
@@ -1026,7 +1012,7 @@ onBeforeUnmount(() => {
                             <PhotoIcon v-else class="w-4 h-4" />{{ uploadingAvatar ? tr("处理中…", "Processing…") : tr("上传图片", "Upload image") }}
                         </button>
                         <div v-if="avatarDraft.customAvatar" class="flex items-center gap-2">
-                            <button type="button" class="select-none min-h-11 flex-1 flex items-center gap-2 text-left cursor-pointer" :disabled="customBusy"
+                            <button type="button" class="select-none min-h-9 flex-1 flex items-center gap-2 text-left cursor-pointer" :disabled="customBusy"
                                 @click="avatarDraft.avatarId = 'custom'">
                                 <FamiliarAvatar avatar-id="custom" :custom-avatar="avatarDraft.customAvatar" size="sm" />
                                 <span class="text-sm">{{ tr("已上传的形象", "Uploaded avatar") }}</span>
@@ -1043,54 +1029,9 @@ onBeforeUnmount(() => {
                     </footer>
                 </template>
 
-                <div v-if="customSection === 'scenes'" v-show="!editingMem"
-                    class="flex-1 min-h-0 overflow-y-auto px-4 py-2 divide-y divide-base-300/60">
-                    <p v-if="!memoryOverview?.scenes?.length" class="text-sm text-base-content/55 py-6">{{ tr("暂无场景记忆", "No scene memories") }}</p>
-                    <button v-for="sc in memoryOverview?.scenes ?? []" :key="sc.filename" type="button"
-                        class="select-none w-full min-h-11 py-3 flex items-center gap-2 text-left cursor-pointer" @click="openSceneDocument(sc.filename)">
-                        <span class="min-w-0 flex-1">
-                            <span class="block text-sm font-medium truncate">{{ sc.title }}</span>
-                            <span v-if="sc.excerpt" class="block text-xs text-base-content/60 line-clamp-2 break-words">{{ sc.excerpt }}</span>
-                        </span>
-                        <ChevronRightIcon class="w-4 h-4 text-base-content/50 shrink-0" />
-                    </button>
-                </div>
-
-                <div v-if="customSection === 'automatic'"
-                    class="flex-1 min-h-0 overflow-y-auto px-4 py-2 divide-y divide-base-300/60">
-                    <label class="select-none min-h-11 py-3 flex items-center gap-3 cursor-pointer">
-                        <span class="min-w-0 flex-1">
-                            <span class="block text-sm font-medium">{{ tr("自动记忆", "Auto-memory") }}</span>
-                            <span class="block text-xs text-base-content/60">{{ tr("自动整理对话；开关即时生效。", "Automatically organize chats. Changes save immediately.") }}</span>
-                        </span>
-                        <span v-if="pendingMemorySync !== null" class="loading loading-spinner loading-xs" aria-hidden="true" />
-                        <input type="checkbox" class="toggle toggle-primary shrink-0" :checked="memorySyncEnabled"
-                            :disabled="pendingMemorySync !== null || !config" @change="changeMemorySync" />
-                    </label>
+                <div v-if="customSection === 'entries'"
+                    class="flex-1 min-h-0 overflow-y-auto px-4 py-2">
                     <FamiliarMemoryRecords :records="memoryOverview?.records ?? []" />
-                    <details class="group">
-                        <summary class="list-none w-full min-h-11 py-2 flex items-center gap-2 text-sm cursor-pointer select-none">
-                            <span class="flex-1 font-medium">{{ tr("原始对话记录", "Captured turns") }}</span>
-                            <span class="text-xs text-base-content/55">{{ memoryOverview?.episodeCount ?? 0 }}</span>
-                            <ChevronRightIcon class="w-4 h-4 text-base-content/50 group-open:rotate-90" />
-                        </summary>
-                        <div class="divide-y divide-base-300/60 pb-2">
-                            <p v-if="!memoryOverview?.recentEpisodes?.length" class="text-sm text-base-content/55 py-3">{{ tr("暂无记录", "No captured turns") }}</p>
-                            <p v-else-if="memoryOverview.episodeCount > memoryOverview.recentEpisodes.length" class="text-xs text-base-content/55 py-2">
-                                {{ tr("最近保存的对话", "Most recent captured turns") }}
-                            </p>
-                            <details v-for="ep in memoryOverview?.recentEpisodes ?? []" :key="ep.id" class="py-2">
-                                <summary class="cursor-pointer select-none text-sm min-h-11 flex flex-col justify-center gap-1">
-                                    <span class="flex justify-between gap-2 text-xs text-base-content/50"><span class="truncate">{{ ep.agentId }}</span><span class="shrink-0">{{ formatTime(ep.ts) }}</span></span>
-                                    <span class="line-clamp-2 break-words">{{ ep.user }}</span>
-                                </summary>
-                                <div class="py-2 space-y-3 text-sm break-words">
-                                    <div><p class="text-xs text-base-content/55">{{ tr("用户", "User") }}</p><p class="whitespace-pre-wrap">{{ ep.user }}</p></div>
-                                    <div><p class="text-xs text-base-content/55">{{ tr("陪伴精灵", "Familiar") }}</p><p class="whitespace-pre-wrap">{{ ep.assistant }}</p></div>
-                                </div>
-                            </details>
-                        </div>
-                    </details>
                 </div>
 
                 <template v-if="editingMem">
@@ -1098,17 +1039,13 @@ onBeforeUnmount(() => {
                         <div v-if="editingMem.loading" class="flex flex-1 items-center justify-center gap-2 text-sm text-base-content/60" role="status">
                             <span class="loading loading-spinner loading-sm" />{{ tr("正在读取文档…", "Loading document…") }}
                         </div>
-                        <div v-else-if="editingMem.error" class="flex flex-col gap-3 py-6 text-sm">
+                        <div v-else-if="editingMem.error" class="flex flex-col gap-3 py-4 text-sm">
                             <p class="text-error break-words" role="alert">{{ editingMem.error }}</p>
                             <button type="button" class="btn btn-outline btn-sm self-start" @click="loadMemoryDocument">{{ tr("重试", "Retry") }}</button>
                         </div>
                         <textarea v-else-if="editingMem.id" v-model="editingMem.content" :disabled="editingMem.saving"
                             maxlength="100000" :aria-label="tr('Markdown 文档', 'Markdown document')"
                             class="textarea textarea-bordered text-sm font-mono leading-relaxed resize-none w-full flex-1 min-h-0" />
-                        <div v-else-if="editingMem.content.trim()" class="min-w-0 text-sm leading-relaxed break-words">
-                            <MarkdownRenderer :content="editingMem.content" />
-                        </div>
-                        <p v-else class="text-sm text-base-content/55 py-6">{{ tr("尚无内容", "No content yet") }}</p>
                     </div>
                     <p v-if="editingMem.id && editingMem.saveError" role="alert"
                         class="shrink-0 max-h-24 overflow-y-auto px-4 pb-2 text-sm text-error whitespace-pre-wrap break-words">{{ editingMem.saveError }}</p>
@@ -1119,6 +1056,7 @@ onBeforeUnmount(() => {
                             <span v-if="editingMem.saving" class="loading loading-spinner loading-xs" />{{ editingMem.saving ? tr("保存中…", "Saving…") : tr("保存", "Save") }}
                         </button>
                     </footer>
+                </template>
                 </template>
             </div>
         </dialog>

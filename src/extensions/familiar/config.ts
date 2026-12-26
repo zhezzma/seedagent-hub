@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } fr
 import { basename, join } from "node:path";
 import type { ExtensionContext } from "@seedagent/sdk";
 import { writeFileAtomicSync } from "../../shared/atomic-write.js";
+import { parseModelRef } from "../../shared/model-ref.js";
 import { getFamiliarContext } from "./ctx.js";
 import { DEFAULT_IDENTITY, identityName, initializeFamiliarDocuments, readFamiliarDocument, replaceIdentityName, writeFamiliarDocument } from "./document-store.js";
 import {
@@ -18,6 +19,7 @@ import {
     FAMILIAR_NAME_MAX_CHARS,
     type FamiliarAvatarId,
     type FamiliarConfig,
+    type FamiliarMemoryModelConfig,
 } from "./types.js";
 
 const AVATAR_PRESET_SET = new Set<string>(AVATAR_PRESET_IDS);
@@ -49,7 +51,128 @@ interface StoredProfileFile {
     customAvatar?: string;
     instructions?: string;
     memorySyncEnabled: boolean;
+    memoryModel?: FamiliarMemoryModelConfig;
     updatedAt: number;
+}
+
+const MEMORY_MODEL_PROVIDER_MAX_CHARS = 64;
+const MEMORY_MODEL_ID_MAX_CHARS = 160;
+const CONTROL_OR_SPACE_RE = /[\x00-\x1f\x7f\s]/;
+
+export function normalizeMemoryModel(raw: unknown): FamiliarMemoryModelConfig | undefined {
+    if (raw === undefined || raw === null || raw === "") return undefined;
+    let provider: unknown;
+    let modelId: unknown;
+    if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        if (!trimmed) return undefined;
+        const parsed = parseModelRef(trimmed);
+        if (!parsed) {
+            throw new Error("Invalid memoryModel: expected 'provider/modelId'");
+        }
+        provider = parsed.provider;
+        modelId = parsed.model;
+    } else if (typeof raw === "object" && !Array.isArray(raw)) {
+        const obj = raw as Record<string, unknown>;
+        provider = obj.provider;
+        modelId = obj.modelId;
+        if (
+            (provider === undefined || provider === null || provider === "")
+            && (modelId === undefined || modelId === null || modelId === "")
+        ) {
+            return undefined;
+        }
+    } else {
+        throw new Error("Invalid memoryModel: expected { provider, modelId } or 'provider/modelId'");
+    }
+    if (typeof provider !== "string" || typeof modelId !== "string") {
+        throw new Error("Invalid memoryModel: provider and modelId must be strings");
+    }
+    const cleanProvider = provider.trim();
+    const cleanModelId = modelId.trim();
+    if (
+        !cleanProvider
+        || !cleanModelId
+        || cleanProvider.length > MEMORY_MODEL_PROVIDER_MAX_CHARS
+        || cleanModelId.length > MEMORY_MODEL_ID_MAX_CHARS
+        || cleanProvider.includes("/")
+        || CONTROL_OR_SPACE_RE.test(cleanProvider)
+        || CONTROL_OR_SPACE_RE.test(cleanModelId)
+    ) {
+        throw new Error("Invalid memoryModel: provider and modelId must be safe non-empty identifiers");
+    }
+    return { provider: cleanProvider, modelId: cleanModelId };
+}
+
+/**
+ * 解析自动记忆（记录整理 / 场景整理）的目标模型：
+ * 1. 配置了固定 memoryModel 时优先解析；解析失败或抛错则记 warn 并回退到会话模型；
+ * 2. 未配置或回退后使用会话模型；
+ * 3. 若允许默认回退（如手动触发且当前进程尚无会话模型记录），最终回退到宿主默认模型。
+ */
+export async function resolveFamiliarMemoryModel(
+    ctx: ExtensionContext,
+    configured: FamiliarMemoryModelConfig | undefined,
+    sessionModel: FamiliarMemoryModelConfig | undefined,
+    opts?: { allowDefaultFallback?: boolean; caller?: string },
+): Promise<unknown> {
+    if (!ctx.models?.resolveModel) return undefined;
+    const tag = opts?.caller ? `[familiar][${opts.caller}]` : "[familiar]";
+    if (configured?.provider && configured.modelId) {
+        try {
+            const fixed = await ctx.models.resolveModel({
+                provider: configured.provider,
+                model: configured.modelId,
+            });
+            if (fixed) return fixed;
+        } catch (err) {
+            ctx.log?.warn?.(
+                `${tag} configured memoryModel ${configured.provider}/${configured.modelId} resolution failed (${err instanceof Error ? err.message : String(err)}); falling back to session model`,
+            );
+            // fall through to session model
+            if (sessionModel?.provider && sessionModel.modelId) {
+                try {
+                    const fallback = await ctx.models.resolveModel({
+                        provider: sessionModel.provider,
+                        model: sessionModel.modelId,
+                    });
+                    if (fallback) return fallback;
+                } catch {
+                    // fall through to optional default
+                }
+            }
+            if (opts?.allowDefaultFallback) {
+                try {
+                    return await ctx.models.resolveModel({});
+                } catch {
+                    return undefined;
+                }
+            }
+            return undefined;
+        }
+        ctx.log?.warn?.(
+            `${tag} configured memoryModel ${configured.provider}/${configured.modelId} unavailable; falling back to session model`,
+        );
+    }
+    if (sessionModel?.provider && sessionModel.modelId) {
+        try {
+            const resolved = await ctx.models.resolveModel({
+                provider: sessionModel.provider,
+                model: sessionModel.modelId,
+            });
+            if (resolved) return resolved;
+        } catch {
+            // fall through to optional default
+        }
+    }
+    if (opts?.allowDefaultFallback) {
+        try {
+            return await ctx.models.resolveModel({});
+        } catch {
+            return undefined;
+        }
+    }
+    return undefined;
 }
 
 const MIME_TO_EXT: Record<string, string> = {
@@ -122,6 +245,7 @@ export function normalizeFamiliarConfig(raw: Record<string, unknown> | undefined
     }
     const instructions = normalizeFamiliarInstructions(obj.instructions);
     const memorySyncEnabled = obj.memorySyncEnabled !== false;
+    const memoryModel = normalizeMemoryModel(obj.memoryModel);
     const updatedAt = typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0;
 
     return {
@@ -133,6 +257,7 @@ export function normalizeFamiliarConfig(raw: Record<string, unknown> | undefined
         ...(customAvatar ? { customAvatar } : {}),
         instructions,
         memorySyncEnabled,
+        ...(memoryModel ? { memoryModel } : {}),
         updatedAt,
     };
 }
@@ -232,6 +357,7 @@ function writeProfileToDisk(cfg: FamiliarConfig, ctx: ExtensionContext): void {
         documentsVersion: 1,
         avatarId: cfg.avatarId,
         memorySyncEnabled: cfg.memorySyncEnabled,
+        ...(cfg.memoryModel ? { memoryModel: cfg.memoryModel } : {}),
         updatedAt: cfg.updatedAt,
     };
 
@@ -341,6 +467,9 @@ export function writeFamiliarConfig(
     };
     if ("customAvatar" in patch && !patch.customAvatar) {
         delete merged.customAvatar;
+    }
+    if ("memoryModel" in patch && !patch.memoryModel) {
+        delete merged.memoryModel;
     }
     const next = normalizeFamiliarConfig(merged);
     writeProfileToDisk(next, ctx);

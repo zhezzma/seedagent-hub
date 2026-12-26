@@ -135,4 +135,51 @@ describe("organization backlog", () => {
         await vi.waitFor(() => expect(directCall).toHaveBeenCalledTimes(2));
         await vi.waitFor(() => expect(listFamiliarMemoryRecords(ctx)).toHaveLength(1));
     });
+
+    it("uses configured memoryModel when available, falls back to session model with warn when unavailable, and defaults to session model", async () => {
+        // 1. 固定模型可用 → directCall 使用固定模型而非会话模型
+        const h1 = harness();
+        const fixedResolved = { id: "fixed-resolved" };
+        const sessionResolved = { id: "session-resolved" };
+        h1.resolveModel.mockImplementation(async (req: unknown) => {
+            const r = req as { provider?: string; model?: string };
+            if (r.provider === "fixed" && r.model === "mem-mini") return fixedResolved;
+            if (r.provider === "demo" && r.model === "chosen") return sessionResolved;
+            return undefined;
+        });
+        writeFamiliarConfig({ memoryModel: { provider: "fixed", modelId: "mem-mini" } }, h1.ctx);
+        await episodes(h1.ctx, 0, 4);
+        await vi.waitFor(() => expect(h1.directCall).toHaveBeenCalledTimes(1));
+        expect(h1.resolveModel).toHaveBeenCalledWith({ provider: "fixed", model: "mem-mini" });
+        expect(h1.directCall.mock.calls[0]![0]).toBe(fixedResolved);
+
+        // 2. 固定模型解析失败 → 记 warn 日志并回退到会话模型
+        const h2 = harness();
+        h2.resolveModel.mockImplementation(async (req: unknown) => {
+            const r = req as { provider?: string; model?: string };
+            if (r.provider === "gone" && r.model === "old-model") return undefined;
+            if (r.provider === "demo" && r.model === "chosen") return sessionResolved;
+            return undefined;
+        });
+        writeFamiliarConfig({ memoryModel: { provider: "gone", modelId: "old-model" } }, h2.ctx);
+        await episodes(h2.ctx, 0, 4);
+        await vi.waitFor(() => expect(h2.directCall).toHaveBeenCalledTimes(1));
+        expect(h2.resolveModel).toHaveBeenNthCalledWith(1, { provider: "gone", model: "old-model" });
+        expect(h2.resolveModel).toHaveBeenNthCalledWith(2, { provider: "demo", model: "chosen" });
+        expect(h2.directCall.mock.calls[0]![0]).toBe(sessionResolved);
+        expect(h2.ctx.log.warn).toHaveBeenCalledWith(expect.stringContaining("gone/old-model"));
+
+        // 3. 未配置 memoryModel（默认）→ 直接跟随会话模型
+        const h3 = harness();
+        h3.resolveModel.mockImplementation(async (req: unknown) => {
+            const r = req as { provider?: string; model?: string };
+            if (r.provider === "demo" && r.model === "chosen") return sessionResolved;
+            return undefined;
+        });
+        await episodes(h3.ctx, 0, 4);
+        await vi.waitFor(() => expect(h3.directCall).toHaveBeenCalledTimes(1));
+        expect(h3.resolveModel).toHaveBeenCalledTimes(1);
+        expect(h3.resolveModel).toHaveBeenCalledWith({ provider: "demo", model: "chosen" });
+        expect(h3.directCall.mock.calls[0]![0]).toBe(sessionResolved);
+    });
 });

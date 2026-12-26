@@ -2,13 +2,14 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionContext } from "@seedagent/sdk";
 import { writeFileAtomicSync } from "../../shared/atomic-write.js";
-import { readFamiliarConfig } from "./config.js";
+import { readFamiliarConfig, resolveFamiliarMemoryModel } from "./config.js";
 import {
     familiarMemoryRecordId, isUnsafeMemoryText, listFamiliarMemoryRecords,
     rankMemoryRecords, upsertFamiliarMemoryRecord,
 } from "./memory-records.js";
 import { readEpisodesSync } from "./memory-store.js";
-import { FAMILIAR_MEMORY_KINDS, type FamiliarEpisode, type FamiliarMemoryKind } from "./types.js";
+import { enqueueSceneFromRecords } from "./scene-organizer.js";
+import { FAMILIAR_MEMORY_KINDS, type FamiliarEpisode, type FamiliarMemoryKind, type FamiliarMemoryModelConfig } from "./types.js";
 
 const BATCH_SIZE = 4;
 const MAX_BATCH = 6;
@@ -29,7 +30,7 @@ interface OrganizerState {
     running?: AbortController;
     model?: FamiliarOrganizerModel;
 }
-export interface FamiliarOrganizerModel { provider: string; modelId: string }
+export type FamiliarOrganizerModel = FamiliarMemoryModelConfig;
 const states = new WeakMap<ExtensionContext, OrganizerState>();
 
 function cursorPath(ctx: ExtensionContext): string {
@@ -65,7 +66,7 @@ function extractCandidates(raw: unknown, episodes: FamiliarEpisode[]) {
 }
 
 async function organize(
-    ctx: ExtensionContext, model: FamiliarOrganizerModel, episodes: FamiliarEpisode[],
+    ctx: ExtensionContext, sessionModel: FamiliarOrganizerModel | undefined, episodes: FamiliarEpisode[],
     configUpdatedAt: number, controller: AbortController,
 ): Promise<void> {
     const signal = controller.signal;
@@ -75,6 +76,7 @@ async function organize(
         return !signal.aborted && cfg.memorySyncEnabled && cfg.sessionId === sessionId && cfg.updatedAt === configUpdatedAt;
     };
     if (!valid()) return;
+    const cfg = readFamiliarConfig(ctx);
     const records = listFamiliarMemoryRecords(ctx);
     const query = episodes.map((ep) => ep.user).join("\n");
     const related = rankMemoryRecords(query, records).slice(0, 8).map(({ record }) => ({
@@ -83,7 +85,10 @@ async function organize(
     const input = episodes.map((ep) => ({
         id: ep.id, ts: ep.ts, user: ep.user.slice(0, 1500), assistant: ep.assistant.slice(0, 600),
     }));
-    const resolved = await ctx.models.resolveModel({ provider: model.provider, model: model.modelId });
+    const resolved = await resolveFamiliarMemoryModel(ctx, cfg.memoryModel, sessionModel, {
+        allowDefaultFallback: false,
+        caller: "memory-organizer",
+    });
     if (!resolved || !valid()) return;
     const result = await ctx.models.directCall(resolved, {
         systemPrompt: SYSTEM_PROMPT,
@@ -105,10 +110,11 @@ async function organize(
         if ((unique.get(id)?.episode.ts ?? -1) <= item.episode.ts) unique.set(id, item);
     }
     const versions = new Map(records.map((r) => [r.id, r.updatedAt]));
+    const savedIds: string[] = [];
     for (const [id, item] of unique) {
         if (!valid()) return;
         try {
-            await upsertFamiliarMemoryRecord({
+            const saved = await upsertFamiliarMemoryRecord({
                 kind: item.kind, topic: item.topic, key: item.key, content: item.content, sessionId,
                 ...(item.existingId ? { target: { id, updatedAt: versions.get(id)! } } : {}),
                 organization: {
@@ -116,14 +122,19 @@ async function organize(
                     expectedUpdatedAt: versions.get(id) ?? null, configUpdatedAt, signal,
                 },
             }, ctx);
+            savedIds.push(saved.id);
         } catch { /* stale/invalid record rejected, other candidates remain independent */ }
+    }
+    if (savedIds.length > 0 && valid()) {
+        enqueueSceneFromRecords(ctx, savedIds, sessionModel);
     }
 }
 
 function launchPending(ctx: ExtensionContext, state: OrganizerState): void {
-    if (state.stopped || state.running || !state.model) return;
+    if (state.stopped || state.running) return;
     try {
         const cfg = readFamiliarConfig(ctx);
+        if (!state.model && !cfg.memoryModel) return;
         const cursor = readCursor(ctx);
         if (!cfg.memorySyncEnabled || !cursor || cursor.sessionId !== cfg.sessionId ||
             cursor.configUpdatedAt !== cfg.updatedAt || cursor.pending.length < BATCH_SIZE) return;
@@ -155,15 +166,16 @@ function launchPending(ctx: ExtensionContext, state: OrganizerState): void {
 /** Called after a clean episode has been stored. Never waits for model inference. */
 export function scheduleFamiliarMemoryOrganization(ctx: ExtensionContext, episode: FamiliarEpisode, model?: FamiliarOrganizerModel): void {
     const cfg = readFamiliarConfig(ctx);
+    const hasSessionModel = Boolean(model?.provider && model.modelId);
     if (!cfg.memorySyncEnabled || !cfg.sessionId || episode.sessionId !== cfg.sessionId || episode.agentId !== cfg.boundAgentId
-        || !model?.provider || !model.modelId || !ctx.models?.resolveModel || !ctx.models.directCall) return;
+        || (!hasSessionModel && !cfg.memoryModel) || !ctx.models?.resolveModel || !ctx.models.directCall) return;
     let state = states.get(ctx);
     if (!state) {
         state = { stopped: false };
         states.set(ctx, state);
     }
     if (state.stopped) return;
-    state.model = model;
+    if (hasSessionModel) state.model = model;
     try {
         let cursor = readCursor(ctx);
         if (!cursor || cursor.sessionId !== cfg.sessionId || cursor.configUpdatedAt !== cfg.updatedAt) {

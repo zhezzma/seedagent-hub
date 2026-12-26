@@ -403,9 +403,9 @@ export async function buildFamiliarStatePayload(
 
 export async function broadcastFamiliarState(
     ctx: ExtensionContext = getFamiliarContext(),
-    opts?: { rebound?: boolean; extraSessionIds?: string[] },
+    opts?: { rebound?: boolean; extraSessionIds?: string[]; includeMemory?: boolean },
 ): Promise<FamiliarStatePayload> {
-    const payload = await buildFamiliarStatePayload({ rebound: opts?.rebound }, ctx);
+    const payload = await buildFamiliarStatePayload({ rebound: opts?.rebound, includeMemory: opts?.includeMemory }, ctx);
     const targetSessionIds = new Set<string>();
     if (payload.config.sessionId) targetSessionIds.add(payload.config.sessionId);
     for (const extra of opts?.extraSessionIds ?? []) {

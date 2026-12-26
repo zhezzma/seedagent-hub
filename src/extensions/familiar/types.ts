@@ -18,6 +18,15 @@ export const FAMILIAR_CUSTOM_AVATAR_MAX_CHARS = 400_000;
 export const FAMILIAR_MAX_ACTIVITIES = 120;
 export const FAMILIAR_MAX_STEPS_PER_ACTIVITY = 60;
 export const FAMILIAR_MAX_EPISODES = 500;
+export const FAMILIAR_SCENE_MAX_AUTO = 12;
+export const FAMILIAR_SCENE_MAX_TOTAL = 50;
+export const FAMILIAR_SCENE_AUTO_MAX_CHARS = 4_000;
+export const FAMILIAR_SCENE_AUTO_MAX_BYTES = 16_384;
+export const FAMILIAR_SCENE_MANUAL_MAX_BYTES = 32_768;
+export const FAMILIAR_SCENE_BACKUP_KEEP = 10;
+export const FAMILIAR_SCENE_ARCHIVE_KEEP = 30;
+export const FAMILIAR_SCENE_TOMBSTONE_KEEP = 100;
+export const FAMILIAR_SCENE_SOURCE_ID_LIMIT = 20;
 
 export const AVATAR_PRESET_IDS = [
     "owl",
@@ -32,6 +41,11 @@ export const AVATAR_PRESET_IDS = [
 
 export type AvatarPresetId = (typeof AVATAR_PRESET_IDS)[number];
 export type FamiliarAvatarId = AvatarPresetId | "custom";
+
+export interface FamiliarMemoryModelConfig {
+    provider: string;
+    modelId: string;
+}
 
 export interface FamiliarConfig {
     /** 绑定的宿主 Agent ID（空串表示尚未初始化，待引导或默认挑选） */
@@ -50,6 +64,8 @@ export interface FamiliarConfig {
     instructions: string;
     /** 是否启用陪伴精灵独立长期记忆自动捕获与注入（默认 true） */
     memorySyncEnabled: boolean;
+    /** 自动记忆整理使用的固定模型（缺省表示跟随当前会话模型） */
+    memoryModel?: FamiliarMemoryModelConfig;
     /** 最近配置更新时间（Unix ms） */
     updatedAt: number;
 }
@@ -123,12 +139,76 @@ export interface FamiliarAgentOption {
     workspaceDir?: string;
 }
 
+export type FamiliarSceneOrigin = "auto" | "manual";
+
+export interface FamiliarSceneSourceCounts {
+    records: number;
+    episodes: number;
+    activities: number;
+}
+
+export interface FamiliarSceneMeta {
+    title: string;
+    topic: string;
+    keywords: string[];
+    summary: string;
+    origin: FamiliarSceneOrigin;
+    heat: number;
+    version: number;
+    created: string;
+    updated: string;
+    sourceRecords: string[];
+    sourceEpisodes: string[];
+    sourceActivities: string[];
+    /** True when the file on disk contains a valid META header block. */
+    hasMeta: boolean;
+}
+
 export interface FamiliarMemorySceneSummary {
     filename: string;
     title: string;
     excerpt: string;
     updatedAt?: string;
     sizeBytes: number;
+    topic: string;
+    keywords: string[];
+    summary: string;
+    origin: FamiliarSceneOrigin;
+    heat: number;
+    version: number;
+    createdAt?: string;
+    sourceCounts: FamiliarSceneSourceCounts;
+    sensitive?: boolean;
+}
+
+export interface FamiliarSceneDocumentDetail {
+    filename: string;
+    exists: boolean;
+    content: string;
+    body: string;
+    revision: string;
+    meta: FamiliarSceneMeta;
+    sensitive: boolean;
+}
+
+export interface FamiliarArchivedSceneSummary {
+    archiveName: string;
+    originalFilename: string;
+    title: string;
+    topic: string;
+    origin: FamiliarSceneOrigin;
+    archivedAt: string;
+    reason: string;
+    sizeBytes: number;
+}
+
+export interface FamiliarSceneDiagnostics {
+    queries: number;
+    hits: number;
+    hitRate: number;
+    avgSceneChars: number;
+    truncatedCount: number;
+    readSceneCalls: number;
 }
 
 export interface FamiliarEpisode {
@@ -169,11 +249,15 @@ export interface FamiliarMemoryOverview {
     personaExcerpt: string;
     personaUpdatedAt?: string;
     sceneCount: number;
+    autoSceneCount: number;
+    manualSceneCount: number;
+    archivedSceneCount: number;
     scenes: FamiliarMemorySceneSummary[];
     episodeCount: number;
     recentEpisodes: FamiliarEpisode[];
     recordCount: number;
     records: FamiliarMemoryRecord[];
+    sceneDiagnostics?: FamiliarSceneDiagnostics;
 }
 
 export interface FamiliarFileItem {

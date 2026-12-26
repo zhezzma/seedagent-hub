@@ -72,18 +72,18 @@ async function remove(task: FamiliarActivityTask) {
         <form v-if="draft" class="border-y border-base-300 py-3 flex flex-col gap-3" @submit.prevent="save">
             <h4 class="font-medium">{{ activity.tasks?.some(t => t.id === draft?.id) ? tr("编辑任务", "Edit task") : tr("新建任务", "New task") }}</h4>
             <label class="flex flex-col gap-1">{{ tr("任务标题", "Task title") }}
-                <input v-model="draft.title" class="input input-bordered w-full min-h-11" maxlength="120" required />
+                <input v-model="draft.title" class="input input-bordered input-sm w-full" maxlength="120" required />
             </label>
             <label class="flex flex-col gap-1">{{ tr("任务状态", "Task status") }}
-                <select v-model="draft.status" class="select select-bordered w-full min-h-11">
+                <select v-model="draft.status" class="select select-bordered select-sm w-full">
                     <option v-for="[key, zh, en] in statuses" :key="key" :value="key">{{ tr(zh, en) }}</option>
                 </select>
             </label>
             <label class="flex flex-col gap-1">{{ tr("当前进展", "Checkpoint") }}
-                <textarea v-model="draft.checkpoint" class="textarea textarea-bordered w-full" rows="2" maxlength="1000" />
+                <textarea v-model="draft.checkpoint" class="textarea textarea-bordered textarea-sm w-full" rows="2" maxlength="1000" />
             </label>
             <label class="flex flex-col gap-1">{{ tr("下一步", "Next step") }}
-                <textarea v-model="draft.nextStep" class="textarea textarea-bordered w-full" rows="2" maxlength="1000" />
+                <textarea v-model="draft.nextStep" class="textarea textarea-bordered textarea-sm w-full" rows="2" maxlength="1000" />
             </label>
             <div class="flex justify-end gap-2">
                 <button type="button" class="btn btn-sm btn-ghost" :disabled="busy" @click="draft = null">{{ tr("取消", "Cancel") }}</button>
@@ -93,7 +93,7 @@ async function remove(task: FamiliarActivityTask) {
         <template v-else>
             <p v-if="!activity.tasks?.length" class="text-base-content/55 text-xs">{{ tr("暂无关联任务", "No tasks yet") }}</p>
             <article v-for="task in activity.tasks ?? []" :key="task.id" class="border-b border-base-300/70">
-                <button type="button" class="w-full flex gap-2 items-center text-left min-h-12 py-2 hover:bg-base-200/70 rounded-lg" :aria-expanded="expandedId === task.id" @click="expandedId = expandedId === task.id ? '' : task.id">
+                <button type="button" class="w-full flex gap-2 items-center text-left min-h-9 py-1.5 hover:bg-base-200/70 rounded-lg" :aria-expanded="expandedId === task.id" @click="expandedId = expandedId === task.id ? '' : task.id">
                     <span class="font-medium break-words min-w-0 flex-1">{{ task.title }}</span>
                     <span class="badge shrink-0" :class="task.status === 'needs_attention' ? 'badge-warning' : task.status === 'failed' ? 'badge-error' : task.status === 'completed' ? 'badge-success' : 'badge-ghost'">{{ label(task.status) }}</span>
                     <ChevronDownIcon class="w-4 h-4 shrink-0" :class="{ 'rotate-180': expandedId === task.id }" />

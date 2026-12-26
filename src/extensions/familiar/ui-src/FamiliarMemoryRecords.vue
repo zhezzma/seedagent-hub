@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { ChevronRightIcon } from "@heroicons/vue/24/outline";
 import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
 import type { FamiliarMemoryKind as RecordKind, FamiliarMemoryRecord as MemoryRecord } from "../types.js";
 
@@ -17,22 +16,25 @@ const label = (kind: RecordKind) => {
 </script>
 
 <template>
-    <details class="group">
-        <summary class="list-none w-full min-h-11 py-2 flex items-center gap-2 text-sm cursor-pointer select-none">
-            <span class="flex-1 font-medium">{{ tr("结构化记忆", "Organized memories") }}</span>
+    <section class="flex flex-col">
+        <div class="flex items-center justify-between gap-2 py-2 text-sm border-b border-base-300/60">
+            <span class="font-medium">{{ tr("记忆条目", "Memory entries") }}</span>
             <span class="text-xs text-base-content/55">{{ records.length }}</span>
-            <ChevronRightIcon class="w-4 h-4 text-base-content/50 group-open:rotate-90" />
-        </summary>
-        <div class="divide-y divide-base-300/60 pb-2">
-            <p v-if="!records.length" class="text-sm text-base-content/55 py-3">{{ tr("尚无整理的记忆", "No organized memories") }}</p>
-            <details v-for="record in records" :key="record.id" class="py-2">
-                <summary class="min-h-11 cursor-pointer select-none text-sm">
-                    <span class="block font-medium break-words">{{ record.topic }} · {{ record.key }}</span>
-                    <span class="block text-xs text-base-content/60 line-clamp-2 break-words">{{ record.content }}</span>
-                    <span class="block text-xs text-base-content/55 mt-1">{{ label(record.kind) }} · {{ record.source.kind === "manual" ? tr("手动记录", "Manual") : tr("来自对话", "From chat") }} · {{ new Date(record.updatedAt).toLocaleString() }}</span>
-                </summary>
-                <p class="py-2 text-sm whitespace-pre-wrap break-words">{{ record.content }}</p>
-            </details>
         </div>
-    </details>
+        <div class="divide-y divide-base-300/60 pb-2">
+            <p v-if="!records.length" class="text-sm text-base-content/55 py-4 text-center">{{ tr("尚无整理的记忆条目", "No memory entries yet") }}</p>
+            <article v-for="record in records" :key="record.id" class="py-2.5 flex flex-col gap-1.5">
+                <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                    <span class="badge badge-xs badge-ghost shrink-0">{{ label(record.kind) }}</span>
+                    <span class="font-medium text-sm text-base-content break-words min-w-0">{{ record.topic }} · {{ record.key }}</span>
+                </div>
+                <p class="text-sm leading-relaxed whitespace-pre-wrap break-words text-base-content/90">{{ record.content }}</p>
+                <div class="text-[11px] text-base-content/55 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                    <span>{{ record.source.kind === "manual" ? tr("手动记录", "Manual") : tr("来自对话", "From chat") }}</span>
+                    <span>·</span>
+                    <time>{{ new Date(record.updatedAt).toLocaleString() }}</time>
+                </div>
+            </article>
+        </div>
+    </section>
 </template>

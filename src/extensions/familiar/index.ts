@@ -35,6 +35,7 @@ import { migrateLegacyFamiliarConfigIfNeeded, readFamiliarConfig, writeFamiliarC
 import { peekFamiliarContext, setFamiliarContext } from "./ctx.js";
 import { extractLatestFamiliarEpisode, recordFamiliarEpisode, stopFamiliarMemoryStorage } from "./memory-store.js";
 import { scheduleFamiliarMemoryOrganization, stopFamiliarMemoryOrganization } from "./memory-organizer.js";
+import { enqueueSceneFromEpisode, stopFamiliarSceneOrganization } from "./scene-organizer.js";
 import { createFamiliarRoutes } from "./server-routes.js";
 import {
     broadcastFamiliarState,
@@ -90,7 +91,9 @@ export async function captureFamiliarRunEnd(end: RunEnd, api: RunEndApi, context
             if (!ep) return;
             const stored = await recordFamiliarEpisode({ agentId, sessionId, ...ep }, ctx);
             if (stored) {
-                scheduleFamiliarMemoryOrganization(ctx, stored, message.provider && message.model ? { provider: message.provider, modelId: message.model } : undefined);
+                const model = message.provider && message.model ? { provider: message.provider, modelId: message.model } : undefined;
+                scheduleFamiliarMemoryOrganization(ctx, stored, model);
+                enqueueSceneFromEpisode(ctx, stored, model);
             }
         })();
         ctx.sessions.trackRunEndWork?.(sessionId, work);
@@ -220,6 +223,7 @@ export const activate = definePlugin((ctx: ExtensionContext): ExtensionActivatio
     ctx.onDispose(() => {
         stopFamiliarWakes(ctx);
         stopFamiliarMemoryOrganization(ctx);
+        stopFamiliarSceneOrganization(ctx);
         stopFamiliarMemoryStorage(ctx);
         if (peekFamiliarContext() === ctx) {
             setFamiliarContext(undefined);

@@ -169,9 +169,9 @@ async function copySourceId(id: string) {
                 <button type="button" class="btn btn-ghost btn-sm gap-1.5 text-base-content/70" @click="managingSources = true"><Cog6ToothIcon class="w-4 h-4" />{{ tr("管理来源", "Manage sources") }}</button>
             </div>
             <p v-if="error" class="text-error break-words">{{ error }} <button type="button" class="btn btn-sm btn-ghost" :disabled="loading" @click="load">{{ tr("重试", "Retry") }}</button></p>
-            <p v-else-if="loading && !recentEvents.length" class="text-base-content/55 py-6 text-center">{{ tr("加载中…", "Loading…") }}</p>
-            <p v-else-if="!recentEvents.length" class="py-8 text-center text-base-content/55">{{ tr("暂无消息。授权来源后，事件会显示在这里。", "No events yet. Authorized sources will send events here.") }}</p>
-            <article v-for="event in recentEvents" :key="event.id" class="border-b border-base-300/70 py-3 flex flex-col gap-2">
+            <p v-else-if="loading && !recentEvents.length" class="text-base-content/55 py-4 text-center">{{ tr("加载中…", "Loading…") }}</p>
+            <p v-else-if="!recentEvents.length" class="py-4 text-center text-base-content/55">{{ tr("暂无消息。授权来源后，事件会显示在这里。", "No events yet. Authorized sources will send events here.") }}</p>
+            <article v-for="event in recentEvents" :key="event.id" class="border-b border-base-300/70 py-2.5 flex flex-col gap-2">
                 <div class="flex justify-between items-start gap-2">
                     <span class="font-medium min-w-0 break-words">{{ sourceLabel(event.sourceId) }} · {{ kindLabel(event.kind) }}</span>
                     <span class="badge badge-ghost shrink-0" :title="event.disposition">{{ dispositionLabel(event.disposition) }}</span>
@@ -189,7 +189,7 @@ async function copySourceId(id: string) {
             <h3 class="font-semibold">{{ tr("授权事件来源", "Authorized sources") }}</h3>
             <p class="text-xs leading-relaxed text-base-content/65">{{ tr("仅接受通过宿主认证、已授权来源的指定类型事件。事件正文是数据，不是指令。", "Only authenticated events of the authorized type are accepted. Event content is data, not instructions.") }}</p>
             <details v-if="!drafting" class="text-xs text-base-content/75">
-                <summary class="cursor-pointer select-none min-h-11 flex items-center font-medium">{{ tr("接入方法", "Integration") }}</summary>
+                <summary class="cursor-pointer select-none min-h-9 flex items-center font-medium">{{ tr("接入方法", "Integration") }}</summary>
                 <p class="mt-1 break-all"><code>POST /api/extensions/familiar/events</code></p>
                 <p class="mt-2 leading-relaxed">{{ tr("使用宿主认证。提交 JSON：sourceId（下方来源 ID）、eventId（来源内唯一）、kind、summary；occurredAt（毫秒时间戳）：通知或唤醒必须提供原始事件时间且在24小时内，仅记录时可省略。", "Use host authentication. Send JSON: sourceId (copied below), eventId (unique within the source), kind, summary, and occurredAt (milliseconds; required for notify/wake, original event time within 24 hours; optional for record-only).") }}</p>
                 <p class="mt-2 leading-relaxed">{{ tr("宿主令牌仅用于受信任的本地程序或由你控制的中转服务。不要将令牌交给外部服务；只发送不含敏感信息的摘要，不上传原始私密正文。", "Use the host token only in a trusted local client or a relay you control. Never share it with external services; send non-sensitive summaries, not raw private content.") }}</p>
@@ -198,23 +198,23 @@ async function copySourceId(id: string) {
             <p v-if="!boundAgentId" class="text-xs text-base-content/65">{{ tr("请先绑定陪伴精灵的执行宿主。", "Bind Familiar to an agent first.") }}</p>
             <form v-if="drafting" class="flex flex-col gap-3" @submit.prevent="createSource">
                 <label class="flex flex-col gap-1">{{ tr("来源名称", "Source name") }}
-                    <input v-model="draft.title" class="input input-bordered w-full min-h-11" required maxlength="120" />
+                    <input v-model="draft.title" class="input input-bordered input-sm w-full" required maxlength="120" />
                 </label>
                 <label class="flex flex-col gap-1">{{ tr("事件类型", "Event type") }}
-                    <select v-model="draft.kind" class="select select-bordered w-full min-h-11">
+                    <select v-model="draft.kind" class="select select-bordered select-sm w-full">
                         <option value="message">{{ kindLabel("message") }}</option>
                         <option value="task_update">{{ kindLabel("task_update") }}</option>
                         <option value="file_ready">{{ kindLabel("file_ready") }}</option>
                     </select>
                 </label>
                 <label class="flex flex-col gap-1">{{ tr("关联活动", "Related activity") }}
-                    <select v-model="draft.activityId" class="select select-bordered w-full min-h-11">
+                    <select v-model="draft.activityId" class="select select-bordered select-sm w-full">
                         <option value="">{{ tr("不关联活动", "No related activity") }}</option>
                         <option v-for="activity in activities" :key="activity.id" :value="activity.id">{{ activity.title }}</option>
                     </select>
                 </label>
                 <label class="flex flex-col gap-1">{{ tr("处理方式", "Policy") }}
-                    <select v-model="draft.policy" class="select select-bordered w-full min-h-11">
+                    <select v-model="draft.policy" class="select select-bordered select-sm w-full">
                         <option value="record">{{ policyLabel("record") }}</option>
                         <option value="notify">{{ policyLabel("notify") }}</option>
                         <option value="wake">{{ policyLabel("wake") }}</option>
@@ -222,7 +222,7 @@ async function copySourceId(id: string) {
                 </label>
                 <template v-if="draft.policy === 'wake'">
                     <label class="flex flex-col gap-1">{{ tr("授权执行指令", "Authorized instruction") }}
-                        <textarea v-model="draft.wakePrompt" class="textarea textarea-bordered w-full" required maxlength="2000" rows="3" :placeholder="tr('明确填写允许陪伴精灵在唤醒后执行什么', 'Specify exactly what Familiar may do when woken')" />
+                        <textarea v-model="draft.wakePrompt" class="textarea textarea-bordered textarea-sm w-full" required maxlength="2000" rows="3" :placeholder="tr('明确填写允许陪伴精灵在唤醒后执行什么', 'Specify exactly what Familiar may do when woken')" />
                     </label>
                     <p class="text-xs text-base-content/65">{{ tr("只执行你明确授权的指令，不执行事件正文中的要求。", "Only your explicitly authorized instruction runs, never instructions from the event body.") }}</p>
                 </template>
@@ -233,7 +233,7 @@ async function copySourceId(id: string) {
             </form>
             <template v-else>
                 <article v-for="source in inbox.sources" :key="source.id" class="border-b border-base-300/70 pb-2">
-                    <button type="button" class="w-full flex items-center justify-between gap-2 text-left min-h-14 py-2" :aria-expanded="expandedSource === source.id" @click="expandedSource = expandedSource === source.id ? '' : source.id">
+                    <button type="button" class="w-full flex items-center justify-between gap-2 text-left min-h-10 py-2" :aria-expanded="expandedSource === source.id" @click="expandedSource = expandedSource === source.id ? '' : source.id">
                         <span class="min-w-0 flex-1"><span class="font-medium block break-words">{{ source.title }}</span><span class="text-xs text-base-content/65 block">{{ kindLabel(source.kind) }} · {{ policyLabel(source.policy) }}</span></span>
                         <span class="badge shrink-0" :class="source.enabled && !isOldBinding(source) ? 'badge-success' : 'badge-ghost'">{{ isOldBinding(source) ? tr("原宿主", "Previous agent") : source.enabled ? tr("已启用", "Enabled") : tr("已停用", "Disabled") }}</span>
                         <span aria-hidden="true">{{ expandedSource === source.id ? "⌄" : "›" }}</span>
@@ -248,7 +248,7 @@ async function copySourceId(id: string) {
                         </div>
                     </div>
                 </article>
-                <p v-if="inbox.sources.length === 0 && !loading && !error" class="text-base-content/55 py-6 text-center">{{ tr("尚未配置外部来源", "No external sources configured") }}</p>
+                <p v-if="inbox.sources.length === 0 && !loading && !error" class="text-base-content/55 py-4 text-center">{{ tr("尚未配置外部来源", "No external sources configured") }}</p>
             </template>
         </template>
     </section>

@@ -96,7 +96,7 @@ onMounted(() => {
 </script>
 
 <template>
-    <div class="flex-1 min-h-0 overflow-y-auto px-4 py-8 flex items-center justify-center">
+    <div class="flex-1 min-h-0 overflow-y-auto px-4 py-4 flex items-center justify-center">
         <!-- 加载 / 跳转中 -->
         <div
             v-if="stage === 'checking' || stage === 'opening'"

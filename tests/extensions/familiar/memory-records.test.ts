@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,9 +11,11 @@ import { readFamiliarConfig,writeFamiliarConfig } from "@/extensions/familiar/co
 import { readFamiliarDocument,writeFamiliarDocument } from "@/extensions/familiar/document-store.js";
 import {
     buildFamiliarCuratedPromptBlock, buildFamiliarMemoryPromptBlock, deleteFamiliarMemoryRecord, familiarMemoryRecordsPath,
-    listFamiliarMemoryRecords, readMemoryOverview, recordFamiliarEpisode,
+    getSceneDiagnostics, listFamiliarMemoryRecords, readMemoryOverview, recordFamiliarEpisode,
     searchFamiliarMemory, upsertFamiliarMemoryRecord, extractLatestFamiliarEpisode, familiarEpisodesPath, readEpisodesSync, resolveSafeScenePath, stopFamiliarMemoryStorage,
 } from "@/extensions/familiar/memory-store.js";
+import * as sceneStore from "@/extensions/familiar/scene-store.js";
+import { createManualScene } from "@/extensions/familiar/scene-store.js";
 
 const roots: string[] = [];
 function context(): ExtensionContext {
@@ -207,5 +209,158 @@ describe("memory cross-session and provenance regression", () => {
         expect(buildFamiliarCuratedPromptBlock(ctx)).not.toContain("ordinary text");
         expect(resolveSafeScenePath("ordinary:secret.md", ctx)).toBeNull();
         expect(resolveSafeScenePath("CON.md", ctx)).toBeNull();
+    });
+
+    it("ranks scenes by keywords, strips META from snippets, reserves scene prompt budget, and supports scene tool actions", async () => {
+        const ctx = context();
+        setFamiliarContext(ctx);
+        const sessionId = encodeSessionId("main", 1);
+        writeFamiliarConfig({ sessionId, boundAgentId: "main" }, ctx);
+
+        // 写入 8 条超长记录制造预算压力，验证场景保底预留不被饿死
+        for (let i = 0; i < 8; i += 1) {
+            await upsertFamiliarMemoryRecord({
+                kind: "fact",
+                topic: "林区",
+                key: `long_${i}`,
+                content: `林区细节记录 ${i}：` + "细节内容".repeat(120),
+                sessionId,
+            }, ctx);
+        }
+
+        await createManualScene({
+            filename: "forest-rules.md",
+            title: "森林迷宫规范",
+            topic: "project/forest",
+            keywords: ["森林迷宫", "林区", "地表尺寸"],
+            summary: "森林迷宫 V3 砖块比例与根洞入口规范",
+            body: "# 森林迷宫规范\n\n地表砖块统一采用 0.12 比例，避免违和。",
+        }, ctx);
+
+        const block = buildFamiliarMemoryPromptBlock(ctx, "查一下林区地表尺寸");
+        expect(block.length).toBeLessThanOrEqual(6000);
+        expect(block).toContain("[相关场景 forest-rules.md");
+        expect(block).toContain("地表砖块统一采用 0.12 比例");
+        expect(block).not.toContain("-----META-START-----");
+        expect(block).toContain("[可按需查询的场景记忆");
+        expect(block).toContain("森林迷宫 V3 砖块比例与根洞入口规范");
+
+        const tool = buildFamiliarMemoryTool();
+        const api = { conversationId: 1, __agentId: "main" } as never;
+
+        const listed = await tool.execute({ action: "list_scenes" }, api, BACKGROUND_CONTEXT);
+        expect(listed.details).toMatchObject({ ok: true, total: 1 });
+        expect(String((listed.output[0] as { text: string }).text)).toContain("forest-rules.md");
+
+        const read = await tool.execute({ action: "read_scene", scene: "forest-rules.md", offset: 0, limit: 15 }, api, BACKGROUND_CONTEXT);
+        expect(read.details).toMatchObject({ ok: true, origin: "manual", version: 1, nextOffset: 15 });
+        expect(String((read.output[0] as { text: string }).text)).toContain("[scene:forest-rules.md;");
+
+        const diag = getSceneDiagnostics(ctx);
+        expect(diag.queries).toBeGreaterThanOrEqual(1);
+        expect(diag.hits).toBeGreaterThanOrEqual(1);
+        expect(diag.readSceneCalls).toBe(1);
+
+        const written = await tool.execute({
+            action: "write_scene",
+            title: "新主题场景",
+            topic: "workflow/new",
+            keywords: ["新主题", "约定"],
+            summary: "通过工具显式保存的场景",
+            content: "# 新主题场景\n\n关键约定内容。",
+        }, api, BACKGROUND_CONTEXT);
+        expect(written.details).toMatchObject({ ok: true, version: 1 });
+
+        // 删除手工场景必须显式 confirm_delete_manual=true
+        const deniedDelete = await tool.execute({
+            action: "delete_scene",
+            scene: (written.details as { filename: string }).filename,
+            version: 1,
+        }, api, BACKGROUND_CONTEXT);
+        expect(deniedDelete.details).toMatchObject({ ok: false });
+
+        const deleted = await tool.execute({
+            action: "delete_scene",
+            scene: (written.details as { filename: string }).filename,
+            version: 1,
+            confirm_delete_manual: true,
+        }, api, BACKGROUND_CONTEXT);
+        expect(deleted.details).toMatchObject({ ok: true });
+    });
+
+    it("avoids disk reads for unrelated META scenes on the prompt injection hot path and broadcasts includeMemory on tool writes", async () => {
+        const ctx = context();
+        const broadcasts: unknown[] = [];
+        Object.assign(ctx, {
+            agents: { list: () => ["main"], load: () => ({ id: "main", name: "Main" }), has: () => true, getDisplayName: () => "Main" },
+            events: { emit: vi.fn(), broadcast: vi.fn((ev: unknown) => broadcasts.push(ev)) },
+        });
+        Object.assign(ctx.sessions, {
+            exists: async () => false,
+            info: async () => undefined,
+            getOrigin: async () => undefined,
+        });
+        setFamiliarContext(ctx);
+        const sessionId = encodeSessionId("main", 1);
+        writeFamiliarConfig({ sessionId, boundAgentId: "main" }, ctx);
+
+        // 预置 5 篇不相关 META 场景 + 1 篇关键词命中 META 场景 + 1 篇无 META 存量手工场景
+        for (let i = 0; i < 5; i += 1) {
+            await createManualScene({
+                filename: `unrelated-${i}.md`,
+                title: `无关主题 ${i}`,
+                topic: `other/t${i}`,
+                keywords: [`无关词${i}`],
+                summary: `无关摘要 ${i}`,
+                body: `正文内容 ${i}`,
+            }, ctx);
+        }
+        await createManualScene({
+            filename: "matched-target.md",
+            title: "目标架构规范",
+            topic: "project/target",
+            keywords: ["目标架构", "热路径"],
+            summary: "热路径性能目标",
+            body: "只读索引避免全量读盘。",
+        }, ctx);
+        const legacyDir = sceneStore.familiarSceneBlocksDir(ctx);
+        mkdirSync(legacyDir, { recursive: true });
+        writeFileSync(join(legacyDir, "legacy-note.md"), "# 存量手工笔记\n\n包含特殊暗语：蓝鲸回声。\n", "utf8");
+        sceneStore.syncAndReadSceneIndex(ctx);
+
+        const readDetailSpy = vi.spyOn(sceneStore, "readSceneDetailSync");
+        const readBodySpy = vi.spyOn(sceneStore, "readSceneBodySync");
+        const block = buildFamiliarMemoryPromptBlock(ctx, "查一下目标架构热路径");
+        expect(block).toContain("matched-target.md");
+        expect(block).toContain("只读索引避免全量读盘");
+        // 注入热路径绝不调用带 sha256 的 readSceneDetailSync
+        expect(readDetailSpy).not.toHaveBeenCalled();
+        // 仅对命中的 matched-target.md 与无 META 存量场景 legacy-note.md 读正文，5 篇不相关 META 场景绝不读盘
+        const readFiles = readBodySpy.mock.calls.map((c) => c[0]);
+        expect(readFiles).toContain("matched-target.md");
+        for (let i = 0; i < 5; i += 1) {
+            expect(readFiles).not.toContain(`unrelated-${i}.md`);
+        }
+
+        // 无 META 存量手工场景仍可通过正文兜底被命中
+        const legacyBlock = buildFamiliarMemoryPromptBlock(ctx, "蓝鲸回声在哪里");
+        expect(legacyBlock).toContain("legacy-note.md");
+        expect(legacyBlock).toContain("蓝鲸回声");
+        readDetailSpy.mockRestore();
+        readBodySpy.mockRestore();
+
+        // 工具 write_scene 广播必须携带 memory 概览
+        const tool = buildFamiliarMemoryTool();
+        const api = { conversationId: 1, __agentId: "main" } as never;
+        const w = await tool.execute({
+            action: "write_scene",
+            title: "广播验证场景",
+            topic: "workflow/broadcast",
+            keywords: ["广播"],
+            summary: "验证 includeMemory",
+            content: "# 广播验证场景\n\n内容",
+        }, api, BACKGROUND_CONTEXT);
+        expect(w.details).toMatchObject({ ok: true });
+        expect(broadcasts.some((b) => Boolean((b as { data?: { memory?: { sceneCount?: number } } }).data?.memory?.sceneCount))).toBe(true);
     });
 });

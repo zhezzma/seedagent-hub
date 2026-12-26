@@ -30,8 +30,19 @@ import {
     listFamiliarMemoryRecords,
     readMemoryDoc,
     readMemoryOverview,
+    recordReadSceneCall,
     searchFamiliarMemory,
 } from "./memory-store.js";
+import {
+    deleteSceneToArchive,
+    listFamiliarScenes,
+    writeSceneFromTool,
+} from "./scene-store.js";
+import {
+    enqueueSceneFromActivity,
+    enqueueSceneFromRecords,
+    noteManualSceneDelete,
+} from "./scene-organizer.js";
 import { broadcastFamiliarState, resolveCurrentSessionId } from "./session-manager.js";
 import type { ActivityStatus, ActivityStepKind, ActivityTaskStatus, ActivityTaskSource, FamiliarActivity, FamiliarMemoryKind } from "./types.js";
 
@@ -318,6 +329,9 @@ export function buildFamiliarActivityTool(): ToolRegistration {
             }, ctx);
 
             if (result.ok) {
+                if (result.activity?.status === "completed") {
+                    enqueueSceneFromActivity(ctx, result.activity);
+                }
                 void broadcastFamiliarState(ctx).catch(() => {});
             }
 
@@ -334,20 +348,28 @@ export function buildFamiliarMemoryTool(): ToolRegistration {
         name: "familiar_memory",
         description: [
             "陪伴精灵独立长期记忆工具（存储于扩展专属目录 extension-data/familiar/memory/，不跟随任何 Agent 或会话，换绑智能体后永久保留）。",
-            "动作：search（检索画像/场景块/历史对话轮次）、overview（查看记忆概览与场景列表）、read_document（只读 IDENTITY.md / SOUL.md / USER.md / MEMORY.md；用户维护，不自动修改，可按 offset/limit 分段读取）、read_scene（读取场景块）、upsert_record（用户明确纠正、记住或作废决定时，本轮先检索并更新；同一事项同义措辞复用 id 与 updated_at，只有新事项才填写新 kind/topic/key）、list_records（查看结构化记忆）、delete_record（删除记录）。",
+            "动作：search（检索记忆条目/画像/场景块/历史对话轮次）、overview（查看记忆概览与场景列表）、read_document（只读 IDENTITY.md / SOUL.md / USER.md / MEMORY.md；用户维护，不自动修改，可按 offset/limit 分段读取）、list_scenes（列出陪伴精灵场景记忆列表）、read_scene（读取场景块全文，支持 offset/limit 分段）、write_scene（仅当用户明确要求整理、保存或更新某主题场景文档时调用；更新已有场景须提供 version，修改手工场景须 confirm_overwrite_manual=true）、delete_scene（仅当用户明确要求删除某场景时调用，须提供 version，删除手工场景须 confirm_delete_manual=true，软删入归档）、upsert_record（用户明确纠正、记住或作废决定时，本轮先检索并更新记忆条目；同一事项同义措辞复用 id 与 updated_at，只有新事项才填写新 kind/topic/key）、list_records（查看记忆条目）、delete_record（删除记忆条目）。",
         ].join("\n"),
         parameters: Type.Object({
             action: Type.String({
-                enum: ["search", "overview", "read_document", "read_scene", "upsert_record", "list_records", "delete_record"],
+                enum: ["search", "overview", "read_document", "list_scenes", "read_scene", "write_scene", "delete_scene", "upsert_record", "list_records", "delete_record"],
                 description: "记忆操作类型",
             }),
             query: Type.Optional(Type.String({ description: "search 时的检索关键词或短语" })),
-            limit: Type.Optional(Type.Number({ description: "search/list_records 返回条数；read_document 返回字符数（默认及最多 8000）" })),
-            content: Type.Optional(Type.String({ description: "upsert_record 时必填的记忆内容" })),
-            topic: Type.Optional(Type.String({ description: "长期记忆主题，如 project/GYJClient" })),
-            document: Type.Optional(Type.String({ enum: ["identity","soul","user","memory"], description:"read_document document id" })),
-            offset: Type.Optional(Type.Integer({ minimum:0, description:"read_document zero-based character offset" })),
-            scene: Type.Optional(Type.String({ description: "read_scene 时的场景文件名" })),
+            limit: Type.Optional(Type.Number({ description: "search/list_records/list_scenes 返回条数；read_document/read_scene 返回字符数（默认及最多 8000）" })),
+            content: Type.Optional(Type.String({ description: "upsert_record 或 write_scene 时必填的正文内容" })),
+            topic: Type.Optional(Type.String({ description: "长期记忆或场景主题，如 project/GYJClient" })),
+            title: Type.Optional(Type.String({ description: "write_scene 时的场景标题（1–80 字符）" })),
+            keywords: Type.Optional(Type.Union([Type.String(), Type.Array(Type.String())], { description: "write_scene 时的检索关键词列表（或逗号分隔字符串）" })),
+            summary: Type.Optional(Type.String({ description: "write_scene 时的简短摘要（15–200 字符）" })),
+            document: Type.Optional(Type.String({ enum: ["identity", "soul", "user", "memory"], description: "read_document document id" })),
+            offset: Type.Optional(Type.Integer({ minimum: 0, description: "read_document / read_scene zero-based character offset" })),
+            scene: Type.Optional(Type.String({ description: "read_scene / write_scene（更新）/ delete_scene 时的场景文件名" })),
+            origin: Type.Optional(Type.String({ enum: ["auto", "manual"], description: "list_scenes 可选来源过滤" })),
+            version: Type.Optional(Type.Integer({ minimum: 0, description: "write_scene（更新）或 delete_scene 时的乐观锁版本号（从 list_scenes / read_scene 读取）" })),
+            confirm_overwrite_manual: Type.Optional(Type.Boolean({ description: "write_scene 更新手工维护场景时，仅在用户明确要求下传 true" })),
+            confirm_delete_manual: Type.Optional(Type.Boolean({ description: "delete_scene 删除手工维护场景时，仅在用户明确要求下传 true" })),
+            reason: Type.Optional(Type.String({ description: "delete_scene 时的可选删除原因" })),
             kind: Type.Optional(Type.String({ enum: ["preference", "decision", "project", "commitment", "fact"] })),
             key: Type.Optional(Type.String({ description: "稳定语义键，同主题及同键更新，不重复追加" })),
             id: Type.Optional(Type.String({ description: "upsert_record 更新原记忆或 delete_record 删除时的记录 ID" })),
@@ -365,7 +387,7 @@ export function buildFamiliarMemoryTool(): ToolRegistration {
             }
 
             const action = String(args.action || "");
-            if (!cfg.memorySyncEnabled && action !== "read_document") return { output: [{ type: "text" as const, text: "陪伴精灵自动记忆已关闭，请在面板手动查看或编辑。" }], details: { ok: false, error: "memory_disabled" } as Record<string, JsonValue> };
+            if (!cfg.memorySyncEnabled && action !== "read_document") return { output: [{ type: "text" as const, text: "陪伴精灵独立记忆同步已关闭，请在面板手动查看或编辑。" }], details: { ok: false, error: "memory_disabled" } as Record<string, JsonValue> };
             if (action === "list_records") {
                 const records = listFamiliarMemoryRecords(ctx).filter(r => !isUnsafeMemoryText([r.topic, r.key, r.content].join("\n")));
                 const limit = typeof args.limit === "number" ? Math.max(1, Math.min(50, Math.floor(args.limit))) : 20;
@@ -382,7 +404,8 @@ export function buildFamiliarMemoryTool(): ToolRegistration {
                         ...(targetId ? { target: { id: targetId, updatedAt: expectedUpdatedAt! } } : {}),
                     }, ctx) : undefined;
                     const ok = record ? true : await deleteFamiliarMemoryRecord(targetId, ctx, expectedUpdatedAt, sessionId);
-                    if (ok) await broadcastFamiliarState(ctx).catch(err => ctx.log.warn(String(err)));
+                    if (record) enqueueSceneFromRecords(ctx, [record.id]);
+                    if (ok) await broadcastFamiliarState(ctx, { includeMemory: true }).catch(err => ctx.log.warn(String(err)));
                     return { output: [{ type: "text" as const, text: ok ? (record ? JSON.stringify(record) : "已删除记录") : "未找到记录" }], details: { ok } as Record<string, JsonValue> };
                 } catch (err) { return { output: [{ type: "text" as const, text: String(err) }], details: { ok: false } as Record<string, JsonValue> }; }
             }
@@ -452,18 +475,138 @@ export function buildFamiliarMemoryTool(): ToolRegistration {
                 return {output:[{type:"text" as const,text}],details:{ok:true,id:doc.id,offset,nextOffset,total:chars.length}};
             }
 
+            if (action === "list_scenes") {
+                const originFilter = args.origin === "auto" || args.origin === "manual" ? args.origin : undefined;
+                const limit = typeof args.limit === "number" && Number.isFinite(args.limit)
+                    ? Math.max(1, Math.min(50, Math.floor(args.limit)))
+                    : 20;
+                const scenes = listFamiliarScenes(ctx, true)
+                    .filter((s) => !originFilter || s.origin === originFilter)
+                    .slice(0, limit);
+                const payload = scenes.map((s) => ({
+                    filename: s.filename,
+                    title: s.title,
+                    topic: s.topic,
+                    keywords: s.keywords,
+                    summary: s.summary || s.excerpt,
+                    origin: s.origin,
+                    heat: s.heat,
+                    version: s.version,
+                    updated: s.updatedAt ?? "",
+                }));
+                return {
+                    output: [{ type: "text" as const, text: payload.length > 0 ? JSON.stringify(payload) : "当前暂无场景记忆。" }],
+                    details: { ok: true, total: payload.length } as Record<string, JsonValue>,
+                };
+            }
+
+            if (action === "write_scene") {
+                try {
+                    const detail = await writeSceneFromTool({
+                        sessionId,
+                        scene: typeof args.scene === "string" && args.scene.trim() ? args.scene.trim() : undefined,
+                        version: typeof args.version === "number" ? args.version : undefined,
+                        title: String(args.title ?? ""),
+                        topic: String(args.topic ?? ""),
+                        keywords: Array.isArray(args.keywords) ? args.keywords : String(args.keywords ?? ""),
+                        summary: String(args.summary ?? ""),
+                        content: String(args.content ?? ""),
+                        confirmOverwriteManual: args.confirm_overwrite_manual === true,
+                    }, ctx);
+                    await broadcastFamiliarState(ctx, { includeMemory: true }).catch((err) => ctx.log.warn(String(err)));
+                    return {
+                        output: [{
+                            type: "text" as const,
+                            text: JSON.stringify({
+                                filename: detail.filename,
+                                title: detail.meta.title,
+                                topic: detail.meta.topic,
+                                origin: detail.meta.origin,
+                                version: detail.meta.version,
+                                updated: detail.meta.updated,
+                            }),
+                        }],
+                        details: { ok: true, filename: detail.filename, version: detail.meta.version } as Record<string, JsonValue>,
+                    };
+                } catch (err) {
+                    return {
+                        output: [{ type: "text" as const, text: err instanceof Error ? err.message : String(err) }],
+                        details: { ok: false } as Record<string, JsonValue>,
+                    };
+                }
+            }
+
+            if (action === "delete_scene") {
+                try {
+                    const target = String(args.scene ?? "").trim();
+                    if (!target) throw new Error("delete_scene 需要提供场景文件名 scene");
+                    if (typeof args.version !== "number" || !Number.isInteger(args.version) || args.version < 0) {
+                        throw new Error("delete_scene 需要提供检索结果中的 version");
+                    }
+                    const res = await deleteSceneToArchive(target, {
+                        sessionId,
+                        expectedVersion: args.version,
+                        confirmDeleteManual: args.confirm_delete_manual === true,
+                        reason: typeof args.reason === "string" && args.reason.trim() ? args.reason.trim() : "tool_deleted",
+                    }, ctx);
+                    noteManualSceneDelete(ctx);
+                    await broadcastFamiliarState(ctx, { includeMemory: true }).catch((err) => ctx.log.warn(String(err)));
+                    return {
+                        output: [{ type: "text" as const, text: `已将场景 ${target} 移入归档（${res.archive.archiveName}）。` }],
+                        details: { ok: true, archiveName: res.archive.archiveName } as Record<string, JsonValue>,
+                    };
+                } catch (err) {
+                    return {
+                        output: [{ type: "text" as const, text: err instanceof Error ? err.message : String(err) }],
+                        details: { ok: false } as Record<string, JsonValue>,
+                    };
+                }
+            }
+
             if (action === "read_scene") {
+                const offset = args.offset ?? 0;
+                const limit = args.limit ?? 8000;
+                if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 8000) {
+                    return {
+                        output: [{ type: "text" as const, text: "Use a nonnegative integer offset and a limit of 1–8000 characters" }],
+                        details: { ok: false } as Record<string, JsonValue>,
+                    };
+                }
                 const doc = await readMemoryDoc("scene", String(args.scene ?? ""), ctx);
-                if (!isCurrentMemorySession(sessionId, ctx) || doc.ok && isUnsafeMemoryText(doc.content)) return { output: [{ type: "text" as const, text: "Memory is unavailable or contains sensitive content" }], details: { ok: false } as Record<string, JsonValue> };
+                if (!isCurrentMemorySession(sessionId, ctx) || (doc.ok && doc.sensitive)) {
+                    return { output: [{ type: "text" as const, text: "Memory is unavailable or contains sensitive content" }], details: { ok: false } as Record<string, JsonValue> };
+                }
                 if (!doc.ok) {
                     return {
                         output: [{ type: "text" as const, text: doc.error }],
                         details: { ok: false } as Record<string, JsonValue>,
                     };
                 }
+                if (!doc.exists) {
+                    return {
+                        output: [{ type: "text" as const, text: `场景文件 ${doc.filename} 不存在或为空。` }],
+                        details: { ok: true, filename: doc.filename, exists: false } as Record<string, JsonValue>,
+                    };
+                }
+                recordReadSceneCall(ctx);
+                const chars = Array.from(doc.body);
+                if (offset > chars.length) {
+                    return { output: [{ type: "text" as const, text: "Offset exceeds scene length" }], details: { ok: false } as Record<string, JsonValue> };
+                }
+                const end = Math.min(chars.length, offset + limit);
+                const nextOffset = end < chars.length ? end : null;
+                const header = `[scene:${doc.filename}; title=${doc.meta.title}; topic=${doc.meta.topic || "-"}; origin=${doc.meta.origin}; version=${doc.meta.version}; updated=${doc.meta.updated || "-"}; offset=${offset}; end=${end}; total=${chars.length}; next_offset=${nextOffset ?? "none"}]`;
                 return {
-                    output: [{ type: "text" as const, text: doc.content || `场景文件 ${doc.filename} 为空。` }],
-                    details: { ok: true, filename: doc.filename } as Record<string, JsonValue>,
+                    output: [{ type: "text" as const, text: `${header}\n${chars.slice(offset, end).join("")}` }],
+                    details: {
+                        ok: true,
+                        filename: doc.filename,
+                        origin: doc.meta.origin,
+                        version: doc.meta.version,
+                        offset,
+                        nextOffset,
+                        total: chars.length,
+                    } as Record<string, JsonValue>,
                 };
             }
 

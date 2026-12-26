@@ -97,22 +97,22 @@ async function cancel(plan: Plan) {
             <form class="flex flex-col gap-3" @submit.prevent="create">
                 <h3 class="font-semibold">{{ tr("新建计划", "New plan") }}</h3>
                 <label class="flex flex-col gap-1">{{ tr("标题", "Title") }}
-                    <input v-model="draft.title" class="input input-bordered w-full min-h-11" required maxlength="200" />
+                    <input v-model="draft.title" class="input input-bordered input-sm w-full" required maxlength="200" />
                 </label>
                 <label class="flex flex-col gap-1">{{ tr("执行事项", "What to do") }}
-                    <textarea v-model="draft.prompt" class="textarea textarea-bordered w-full" required maxlength="8000" rows="4" />
+                    <textarea v-model="draft.prompt" class="textarea textarea-bordered textarea-sm w-full" required maxlength="8000" rows="4" />
                 </label>
                 <label class="flex flex-col gap-1">{{ tr("首次执行时间（本地时间）", "First run (local time)") }}
-                    <input v-model="draft.runAt" type="datetime-local" class="input input-bordered w-full min-w-0 min-h-11" required />
+                    <input v-model="draft.runAt" type="datetime-local" class="input input-bordered input-sm w-full min-w-0" required />
                 </label>
-                <label class="flex items-center justify-between gap-2 min-h-11">{{ tr("重复执行", "Repeat") }}
-                    <input v-model="draft.repeat" type="checkbox" class="toggle" />
+                <label class="flex items-center justify-between gap-2 min-h-9">{{ tr("重复执行", "Repeat") }}
+                    <input v-model="draft.repeat" type="checkbox" class="toggle toggle-sm" />
                 </label>
                 <label v-if="draft.repeat" class="flex flex-col gap-1">{{ tr("每隔（分钟）", "Every (minutes)") }}
-                    <input v-model.number="draft.everyMinutes" type="number" min="5" step="1" max="525600" required class="input input-bordered w-full min-h-11" />
+                    <input v-model.number="draft.everyMinutes" type="number" min="5" step="1" max="525600" required class="input input-bordered input-sm w-full" />
                 </label>
                 <label class="flex flex-col gap-1">{{ tr("关联活动", "Related activity") }}
-                    <select v-model="draft.activityId" class="select select-bordered w-full min-h-11">
+                    <select v-model="draft.activityId" class="select select-bordered select-sm w-full">
                         <option value="">{{ tr("不关联活动", "No related activity") }}</option>
                         <option v-for="a in activities" :key="a.id" :value="a.id">{{ a.title }}</option>
                     </select>
@@ -130,10 +130,10 @@ async function cancel(plan: Plan) {
             </div>
             <p class="text-xs text-base-content/65">{{ tr("仅在本机服务运行时执行。", "Runs while the local service is on.") }}</p>
             <p v-if="error" class="text-error break-words">{{ error }} <button type="button" class="btn btn-sm btn-ghost" @click="load">{{ tr("重试", "Retry") }}</button></p>
-            <p v-else-if="loading && !plans.length" class="py-8 text-center text-base-content/55">{{ tr("加载中…", "Loading…") }}</p>
-            <p v-else-if="!plans.length" class="py-8 text-center text-base-content/55">{{ tr("暂无计划。创建计划后，陪伴精灵会按时间执行。", "No plans yet. Create one to wake Familiar at a chosen time.") }}</p>
+            <p v-else-if="loading && !plans.length" class="py-4 text-center text-base-content/55">{{ tr("加载中…", "Loading…") }}</p>
+            <p v-else-if="!plans.length" class="py-4 text-center text-base-content/55">{{ tr("暂无计划。创建计划后，陪伴精灵会按时间执行。", "No plans yet. Create one to wake Familiar at a chosen time.") }}</p>
             <article v-for="plan in plans" :key="plan.id" class="border-b border-base-300/70 pb-2">
-                <button type="button" class="flex min-h-14 w-full items-center gap-3 text-left py-2 hover:bg-base-200/70 rounded-lg" :aria-expanded="expandedId === plan.id" @click="expandedId = expandedId === plan.id ? '' : plan.id; resumeId = ''">
+                <button type="button" class="flex min-h-10 w-full items-center gap-3 text-left py-2 hover:bg-base-200/70 rounded-lg" :aria-expanded="expandedId === plan.id" @click="expandedId = expandedId === plan.id ? '' : plan.id; resumeId = ''">
                     <span class="min-w-0 flex-1">
                         <span class="block font-medium break-words">{{ plan.title }}</span>
                         <span class="block text-xs text-base-content/65 mt-1">{{ statusLabel(plan.status) }}<template v-if="plan.status === 'active'"> · {{ time(plan.nextRunAt) }}</template></span>
@@ -152,7 +152,7 @@ async function cancel(plan: Plan) {
                     </p>
                     <form v-if="resumeId === plan.id" class="flex flex-col gap-2" @submit.prevent="reschedule(plan.id)">
                         <label class="flex flex-col gap-1">{{ tr("新的执行时间", "New run time") }}
-                            <input v-model="resumeAt" type="datetime-local" class="input input-bordered w-full min-h-11" required />
+                            <input v-model="resumeAt" type="datetime-local" class="input input-bordered input-sm w-full" required />
                         </label>
                         <div class="flex justify-end gap-2">
                             <button type="button" class="btn btn-sm btn-ghost" :disabled="busy" @click="resumeId = ''">{{ tr("取消", "Cancel") }}</button>

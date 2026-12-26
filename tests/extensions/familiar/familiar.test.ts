@@ -767,4 +767,92 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         expect(getExistingFamiliarRoute({ ...settledState, sessionExists: false })).toBeUndefined();
     });
 
+    it("supports optional memoryModel config with backward compatibility, validation, clearing, and settings modelGroups", async () => {
+        const app = new Hono();
+        app.route("/api/extensions/familiar", createFamiliarRoutes());
+        const path = "/api/extensions/familiar";
+        await ensureFamiliarSession({ agentId: "main", name: "Dot" }, h.ctx);
+
+        // 向后兼容：旧 profile.json 无 memoryModel 字段 → 视为跟随会话模型 (undefined)
+        expect(readFamiliarConfig(h.ctx).memoryModel).toBeUndefined();
+
+        // 挂载授权 chat 模型目录，验证 GET /settings 返回按提供商排序的 modelGroups
+        (h.ctx as unknown as { models: Record<string, unknown> }).models = {
+            ensureBuilt: vi.fn(async () => {}),
+            listAuthorizedCatalog: vi.fn(async (opts?: { type?: string }) => {
+                expect(opts).toEqual({ type: "chat" });
+                return [
+                    { provider: "zeta", models: [{ id: "z-1", name: "Zeta One" }] },
+                    { provider: "alpha", models: [{ id: "a-mini", name: "Alpha Mini" }] },
+                ];
+            }),
+        };
+
+        const getRes = await app.request(path + "/settings");
+        expect(getRes.status).toBe(200);
+        const getPayload = (await getRes.json()).payload as {
+            config: { memoryModel?: { provider: string; modelId: string } };
+            modelGroups: Array<{ provider: string; models: Array<{ id: string; name: string }> }>;
+        };
+        expect(getPayload.config.memoryModel).toBeUndefined();
+        expect(getPayload.modelGroups).toEqual([
+            { provider: "alpha", models: [{ id: "a-mini", name: "Alpha Mini" }] },
+            { provider: "zeta", models: [{ id: "z-1", name: "Zeta One" }] },
+        ]);
+
+        // PUT /settings 保存固定模型，且 GET /state 返回的 config 带上该字段
+        const putRes = await app.request(path + "/settings", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ memoryModel: { provider: "alpha", modelId: "a-mini" } }),
+        });
+        expect(putRes.status).toBe(200);
+        const putPayload = (await putRes.json()).payload as {
+            config: { memoryModel?: { provider: string; modelId: string } };
+            modelGroups: unknown[];
+        };
+        expect(putPayload.config.memoryModel).toEqual({ provider: "alpha", modelId: "a-mini" });
+        expect(putPayload.modelGroups).toHaveLength(2);
+        expect(readFamiliarConfig(h.ctx).memoryModel).toEqual({ provider: "alpha", modelId: "a-mini" });
+
+        const stateRes = await app.request(path + "/state");
+        expect(stateRes.status).toBe(200);
+        expect((await stateRes.json()).payload.config.memoryModel).toEqual({ provider: "alpha", modelId: "a-mini" });
+
+        // 非法值被拒绝（控制字符 / 缺字段 / provider 含斜杠 / 超长）
+        for (const bad of [
+            { provider: "bad\nprov", modelId: "m1" },
+            { provider: "bad/prov", modelId: "m1" },
+            { provider: "alpha", modelId: "" },
+            { provider: "a".repeat(65), modelId: "m1" },
+            "no-slash",
+            123,
+        ]) {
+            const badRes = await app.request(path + "/settings", {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ memoryModel: bad }),
+            });
+            expect(badRes.status).toBe(400);
+        }
+        // 非法请求未破坏原有配置
+        expect(readFamiliarConfig(h.ctx).memoryModel).toEqual({ provider: "alpha", modelId: "a-mini" });
+
+        // 传 null / 空串清除固定模型 → 恢复跟随会话模型
+        const clearRes = await app.request(path + "/settings", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ memoryModel: null }),
+        });
+        expect(clearRes.status).toBe(200);
+        expect((await clearRes.json()).payload.config.memoryModel).toBeUndefined();
+        expect(readFamiliarConfig(h.ctx).memoryModel).toBeUndefined();
+
+        // 直接写配置亦支持设置与清除
+        writeFamiliarConfig({ memoryModel: { provider: "zeta", modelId: "z-1" } }, h.ctx);
+        expect(readFamiliarConfig(h.ctx).memoryModel).toEqual({ provider: "zeta", modelId: "z-1" });
+        writeFamiliarConfig({ memoryModel: undefined }, h.ctx);
+        expect(readFamiliarConfig(h.ctx).memoryModel).toBeUndefined();
+    });
+
 });
