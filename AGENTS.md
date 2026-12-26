@@ -43,21 +43,72 @@
 
 ## 本机 PC 开发热更新（Windows）
 
-- 本仓库 `D:\Workspace\seedagent-hub`；SeedAgent SDK 来自相邻 `D:\Workspace\seedagent\packages\sdk`。初次或 SDK 变更，运行 `npm run sync:sdk`（生成受 gitignore 的本地副本）、按需 `npm ci`、`npm run build:sdk`；SDK 不变可直接增量构建。指定扩展：`node scripts/build-official.mjs --only <扩展目录名>`（多个用逗号分隔）；输出 `dist/extensions/<扩展ID>/` 和 `dist/<扩展ID>.tgz`，全量构建才用 `npm run build`，免去每次编译所有官方扩展。
-- **已安装官方扩展的本机开发覆盖**：仅用户授权且确认服务/相关会话空闲、无其他构建时，复制本次构建的单个扩展包文件到 `D:\Applications\seedcode\data\extensions\<扩展ID>`。不要把源码目录复制过去，不覆盖整个 extensions、不删除或伪造 `.seedagent-install.json`，保留 extension-data/配置/启用状态。以下示例只覆盖 subagents，实际任务改为真实已安装扩展 ID：
+**先理解：热更新不是改源码、不是只跑 npm build，而是把本次构建产物更新到实际运行的本机 SeedCode，验证入口/服务和功能。** 此处仅指 zhepama-PC 上的 Windows 本机，不是远程 Linux，不是安卓发布，不是另起 dev 服务。三仓源码：`D:\Workspace\seedcode`、`D:\Workspace\seedagent`、`D:\Workspace\seedagent-hub`。正式本机实际从 `D:\Applications\seedcode\seedcode.exe` 启动，Node 内置服务及前端在 `D:\Applications\seedcode\resources\seedagent`，已安装扩展在 `D:\Applications\seedcode\data\extensions\<id>`；它们都不是源码仓的 dist。
 
-  ```powershell
-  $id = 'subagents'
-  $src = "D:\Workspace\seedagent-hub\dist\extensions\$id"
-  $dst = "D:\Applications\seedcode\data\extensions\$id"
-  $marker = Join-Path $dst '.seedagent-install.json'
-  if (!(Test-Path "$src\package.json") -or !(Test-Path $marker)) { throw '扩展构建或安装路径错误' }
-  $before = (Get-FileHash -LiteralPath $marker).Hash
-  robocopy $src $dst /E /XF .seedagent-install.json
-  if ($LASTEXITCODE -ge 8) { throw '扩展覆盖失败' }
-  if ((Get-FileHash -LiteralPath $marker).Hash -ne $before) { throw '安装元数据发生变化' }
-  ```
+### 第一步：按本次实际改动选择唯一正确路线
 
-  对比实际部署的 entry（常见 `index.cjs`）、package.json 和 UI 产物哈希与本次构建；然后若修改扩展后端/声明/工具或 UI manifest，使用 `& 'D:\Applications\seedcode\data\restart-desktop.ps1'` 重启当前本机实例（不构建宿主），检查 `data\logs\restart-desktop.log` 末行退出码、实际本机 `http://127.0.0.1:<实际端口>/api/health` 及扩展功能，再刷新客户端。不假定只刷新就会重新加载 Node 扩展；纯 UI 静态产物且未改 manifest/后端时，可先重新加载扩展页验证，必要时重启。此为本机开发覆盖，不是官方发行版安装，市场完整更新可能覆盖开发包。
-- 尚未安装或已属 local 来源的扩展，可经客户端扩展中心的本地 `.tgz` 上传，按真实 preview→install 风险确认流程执行，宿主原子更新会自动重载扩展；已有 official 来源不可拿 local 包强装（宿主会拒绝 source conflict），不要为热更新卸载官方扩展/修改来源或发布远程 Release。
-- 本机端口通常 18789（实际以客户端为准），统一回环 `127.0.0.1`。只改 Hub 扩展通常不需重构建 SeedAgent/SeedCode EXE 或 Android APK；公共 SDK/宿主协议或客户端原生/页面契约同时修改时，分别按相邻仓 AGENTS.md 进行相应构建。自动化测试使用独立数据和端口；不复制 `extension-data`、`.env`、凭据，不手动执行启动同步脚本/远程发布或将开发产物同步至远程 Linux。
+| 本次改动 | PC 实际热更新路线 | 是否重启 |
+|---|---|---|
+| 仅 SeedCode Vue/TS/CSS 前端，不涉及 host/协议 | SeedCode `npm run build` → dist 覆盖 `resources\seedagent\web`，先资源后 index（详见 SeedCode AGENTS.md） | 通常只刷新 WebView |
+| SeedAgent 宿主后端，或 SeedAgent + SeedCode 同时改/API协议变更 | **到 SeedCode 仓执行 `npm run host:update`**，不是 SeedAgent 仓单独 build 或拷贝 dist | **自动重启 SeedCode 与内置 Node**，不重编 Windows EXE |
+| Hub 已安装扩展，仅改 UI 静态产物且 manifest 未改 | Hub 指定扩展构建 → 仅覆盖该扩展的 `ui\` 产物 → 重新进入/刷新扩展页 | 通常不重启，必要时当前实例重启 |
+| Hub 已安装扩展的 Node 逻辑、工具声明、package/manifest 等 | Hub 指定扩展构建 → 仅覆盖该扩展安装目录 → `restart-desktop.ps1` | 重启，不重构建宿主或EXE |
+| Windows Rust/Tauri 原生代码或配置 | SeedCode 完整 `scripts/package-desktop.ps1`（先 `-SkipDeploy` 验证，授权后再部署） | 完整编译/重启 |
+| Android 原生 App 自身的内嵌 Vue 前端或原生能力改动 | PC更新结束后到 SeedCode 仓运行 `scripts/build_android.ps1`（默认 release） | 重新构建 APK；不自动安装手机 |
+
+只改服务端/由服务器提供的扩展视图，不需要重打 Android。浏览器/隧道 Web 由 PC 的 `resources\seedagent\web` 提供，更新该份 Web 不会自动更新安装在手机的 Android App 自带前端。改公共 SDK 按 SDK 使用方涉及范围分别同步、构建、测试；不要无关全量构建。**示例：本次历史消息内联附件编辑同时改SeedAgent与SeedCode新API，此时执行宿主热更新，然后需要新Android APK，不是仅刷新前端。**
+
+### 第二步：确认真实实例及可重启状态
+
+- 明确用户已经说“开始热更新/本机部署”即授权本次 Windows 本机操作，不需要再反复问同一授权；仅改源码或测试的请求不推断部署许可。远程发布、Git提交/推送、手机安装仍分别授权。
+- 先核查实际 `seedcode.exe` 和它启动的 bundled `node.exe`（路径必须在上述安装目录），查该 Node PID 的实际监听端口（`Get-NetTCPConnection -State Listen -OwningProcess <PID>`）；端口通常18789，可能18789–18798，默认不用LAN或远程服务。查实际 `http://127.0.0.1:<port>/api/health`，确认 `status=ok` 并**查看 `activeStreams` 是否为空**，必要时查看当前实际执行的子进程、相关后台任务及其他构建。不要把健康=ok当作空闲；也不要一看到某个node就kill。
+- 有真实进行中的会话（例如health显示 `tools:1`）、相关后台任务或构建，则等待该任务结束；未明确授权中止不主动杀它。当前必须准备构建而实际服务忙碌时，可以在无真实 debug/staging 占用的前提下进行下面明确的 `-StageOnly`，但绝不替换运行目录或重启。正在运行的 debug 实例也需要确认，因为脚本会停止 debug 路径内的残留进程。用户授权热更新不意味着授权丢掉正在执行的任务。
+- 本机数据目录、配置、凭据、会话、`extension-data`、安装状态与远程 Linux 不属于热更新覆盖目标；自动化测试另用隔离数据、工作区和端口。用户的 `data\sync-from-remote.ps1` 是正常启动同步钩子，不是热更新命令，**不要手动执行**，不改变同步/加密配置。正常重启可能触发它，尤其会同步 GYJClient skills 等；有本轮授权本地技能/文档修改时先对相关文件做精确快照与SHA、待启动钩子完成后验证；若被覆盖，仅恢复本轮已授权且明确的文件，不恢复或覆盖其他数据。
+
+### Hub 官方扩展本机开发覆盖（仅真实修改的扩展）
+
+在 `D:\Workspace\seedagent-hub`，SDK来自相邻 `D:\Workspace\seedagent\packages\sdk`；初次或实际SDK变更才 `npm run sync:sdk`（生成gitignore本地副本），按需 `npm ci`、`npm run build:sdk`。SDK未变直接指定增量构建，**不每次 build 全部官方扩展，不默认重启宿主**。
+
+```powershell
+Set-Location 'D:\Workspace\seedagent-hub'
+$id = 'spaces'  # 示例；必须换成本轮真实已安装扩展目录/ID
+node scripts/build-official.mjs --only $id
+if ($LASTEXITCODE -ne 0) { throw 'Extension build failed' }
+$src = "D:\Workspace\seedagent-hub\dist\extensions\$id"
+$dst = "D:\Applications\seedcode\data\extensions\$id"
+$marker = Join-Path $dst '.seedagent-install.json'
+if (!(Test-Path -LiteralPath "$src\package.json") -or !(Test-Path -LiteralPath $marker)) { throw 'Wrong build or installed extension' }
+$before = (Get-FileHash -LiteralPath $marker).Hash
+```
+
+构建输出 `dist/extensions/<id>/` 及 `dist/<id>.tgz`；多个目录 `--only id1,id2`。确认产物package id、实际安装marker与源一致。按实际变更二选一，**不要两个都做**：
+
+**A. 纯 UI**（bundle的 `ui/*.mjs` 等，manifest/入口契约、Node后端均无改动）：只覆盖这个扩展的 ui 子目录，不动 package.json / index.cjs / marker / 其他资源，不复制源码。
+
+```powershell
+if (!(Test-Path -LiteralPath "$src\ui") -or !(Test-Path -LiteralPath "$dst\ui")) { throw 'UI paths missing' }
+$pkgHash = (Get-FileHash -LiteralPath "$dst\package.json").Hash
+robocopy "$src\ui" "$dst\ui" /E
+if ($LASTEXITCODE -ge 8) { throw 'Extension UI copy failed' }
+if ((Get-FileHash -LiteralPath "$dst\package.json").Hash -ne $pkgHash -or (Get-FileHash -LiteralPath $marker).Hash -ne $before) { throw 'Manifest/install metadata changed' }
+```
+
+核对真实构建的 ui entry（如 `ui/sidebar.mjs` / `ui/app-page.mjs`）和依赖资源SHA与已安装产物一致；退出并重新进入扩展页/刷新WebView实测。若页面缓存导致仍用旧bundle，首先重新加载页面和确认实际请求版本；确需重启时先确认空闲，使用安装的restart脚本，不重新打宿主。若实际manifest的UI入口变更，走B。
+
+**B. Node后端、工具/声明/manifest、package变更**：覆盖这一已安装扩展的完整构建包，保留安装marker、原extension-data和配置；不覆盖整个extensions目录、不使用 /MIR 清掉用户扩展数据、不伪造安装来源。
+
+```powershell
+robocopy $src $dst /E /XF .seedagent-install.json
+if ($LASTEXITCODE -ge 8) { throw 'Extension copy failed' }
+if ((Get-FileHash -LiteralPath $marker).Hash -ne $before) { throw 'Install metadata changed' }
+& 'D:\Applications\seedcode\data\restart-desktop.ps1'
+```
+
+核对本次构建与已安装实际 `index.cjs`、package.json、UI SHA，本次 `data\logs\restart-desktop.log` exit=0、新PID/实际health、扩展加载及真实功能。单纯刷新页面不能保证Node扩展重载。仅覆盖Hive/Hub扩展不需用host:update；若公共宿主或SeedCode API/前端也变，按对应实际改动一起走宿主热更新/客户端构建。
+
+尚未安装或已属local来源的扩展，通过客户端市场真实本地.tgz preview→install审批流程；宿主原子安装可自动重载。已有official来源不能强拿local包安装（source conflict），不要为本机热更新卸载官方扩展、改marker或远程Release。用户extension-data、启用状态和凭据不迁移。官方市场完整更新可能覆盖本地开发包；这不是官方发布。
+
+### 宿主热更新及其他构建
+只有SeedAgent宿主或SeedCode/SeedAgent协议同时变更才进入 `D:\Workspace\seedcode` 执行 `npm run host:update`；若AI本身在SeedCode会话里则 `& 'D:\Applications\seedcode\data\run-package-desktop.ps1' -PackageArgs @('-HostUpdateServer')`；完成后检查本次日志/实际PID/health和staging与部署SHA。完整步骤、忙时StageOnly和安卓另打规则见SeedCode的AGENTS.md，**不要因Hub变更直接跑宿主整包**。只有客户端Vue独立变化才按SeedCode dist→web静态覆盖。宿主热更新不会自动更新Hub已安装扩展，须执行上面的A或B。Android自身嵌入前端变更才重新打APK，单Hub服务端/扩展UI不需要。
+
+**本机实证（2026-12-26）**：真实健康接口发现用户 `activeStreams` 仍在执行 AGY 工具，没有强杀；无debug/staging占用，`-StageOnly` 先编译两仓并装配，待实际空闲后检查同一最新stage SHA和源指纹，`-HostUpdateServer -SkipStage` 成功仅替换内置资源、重启新实例。实际服务健康且部署 server/web SHA与stage完全相同、EXE SHA未变；正常启动同步完成后本轮12份技能Markdown SHA全部不变。这是上述命令的真实验证，不意味着可以不查当前实例/端口/忙碌状态；不要重复构建或拿旧日志/旧产物冒充新更新。
