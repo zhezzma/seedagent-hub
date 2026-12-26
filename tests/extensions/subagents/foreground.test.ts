@@ -26,10 +26,12 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider, fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
 import {
+    CompactionEntry,
     createRegistry,
     Harness,
     MemoryStorage,
     type ConversationId,
+    type HarnessSettings,
 } from "@earendil-works/pi-durable";
 
 const state = vi.hoisted(() => ({ dataRoot: "" }));
@@ -113,7 +115,7 @@ interface Fixture {
     close: () => Promise<void>;
 }
 
-async function openHarness(responses: FauxResponseStep[]): Promise<Fixture> {
+async function openHarness(responses: FauxResponseStep[], settings?: HarnessSettings): Promise<Fixture> {
     const models = createModels();
     const faux = fauxProvider();
     models.setProvider(faux.provider);
@@ -123,7 +125,7 @@ async function openHarness(responses: FauxResponseStep[]): Promise<Fixture> {
     const registry = createRegistry();
     registry.install(extension);
 
-    const harness = await Harness.open(new MemoryStorage(), { models, registry }, CTX);
+    const harness = await Harness.open(new MemoryStorage(), { models, registry, settings }, CTX);
     const root = await harness.root(CTX, { agent: { model: { provider: "faux", modelId: "faux-1" } } });
     // session 级身份文档（工具经 api.snapshot(SeedAgentIdentity) 延迟读取）
     await root.commit(async (tx) => {
@@ -265,6 +267,83 @@ describe("subagents 前台模式（真实 Harness，example 22 对位）", () =>
             expect(childTexts.join("\n")).toContain("2, 3, and 5.");
             expect(existsSync(join(state.dataRoot, "subagents"))).toBe(false);
         } finally {
+            await fixture.close();
+        }
+    }, 30_000);
+
+    it("续跑触发原生溢出压缩重试（退避超看门狗阈值）后完成，且回答后压缩不误标 interrupted", async () => {
+        const prevTimeout = process.env.SUBAGENT_STALL_TIMEOUT_MS;
+        const prevPoll = process.env.SUBAGENT_STALL_POLL_MS;
+        process.env.SUBAGENT_STALL_TIMEOUT_MS = "150";
+        process.env.SUBAGENT_STALL_POLL_MS = "25";
+
+        let resumedConversationId = "";
+        const fixture = await openHarness([
+            fauxAssistantMessage([fauxToolCall("subagent", { agent: "researcher", message: "First task" })], { stopReason: "toolUse" }),
+            fauxAssistantMessage("First answer"),
+            fauxAssistantMessage("First handoff"),
+            () => fauxAssistantMessage([fauxToolCall("subagent", { action: "resume", session: resumedConversationId, message: "Follow-up" })], { stopReason: "toolUse" }),
+            fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+            // 首次压缩摘要 503 触发 250ms 重试退避（大于 150ms 看门狗预算）
+            fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 Service Unavailable" }),
+            fauxAssistantMessage("Summary of the first task"),
+            fauxAssistantMessage("Answer after compaction"),
+            fauxAssistantMessage("Second handoff"),
+            // 回答后由原生 compact() 落盘尾部压缩摘要，再验证 action:"resume" 清单不误判为 interrupted
+            fauxAssistantMessage("Summary after completion"),
+            fauxAssistantMessage([fauxToolCall("subagent", { action: "resume" })], { stopReason: "toolUse" }),
+            fauxAssistantMessage("Listed"),
+        ], {
+            compaction: { enabled: true, keepRecentTokens: 1 },
+            retry: { enabled: true, maxRetries: 2, baseDelayMs: 250 },
+        });
+        try {
+            const { harness, rootId } = fixture;
+            const root = (await harness.conversation(rootId, CTX))!;
+            expect(await (await root.submit({ type: "input", content: "Delegate" }, CTX)).wait(CTX)).toMatchObject({ status: "done" });
+            resumedConversationId = String(await findChildConversation(harness, rootId));
+
+            expect(await (await root.submit({ type: "input", content: "Ask the same delegate again" }, CTX)).wait(CTX)).toMatchObject({ status: "done" });
+            const results = await collectSubagentEndResults(harness, rootId);
+            await (results as unknown as { __refresh: () => Promise<void> }).__refresh();
+            expect(results).toHaveLength(2);
+            const resumed = results.find(result => result.subagentSessionId !== resumedConversationId);
+            expect(resumed).toMatchObject({ status: "completed" });
+            const childId = Number(resumed!.subagentSessionId) as ConversationId;
+            const child = (await harness.conversation(childId, CTX))!;
+            const { items } = await child.entries({}, 20, undefined, CTX);
+            expect(items.some(CompactionEntry.is)).toBe(true);
+            expect(items[0]?.model?.[0]).toMatchObject({ role: "assistant", content: [fauxText("Answer after compaction")] });
+
+            // 父会话工具结果包含压缩后实际回答
+            const rootEntriesAfterResume = await root.entries({}, 20, undefined, CTX);
+            const toolResultTexts = rootEntriesAfterResume.items.flatMap((e) => (e.model ?? []).flatMap((m: any) =>
+                m.role === "toolResult" && m.toolName === "subagent"
+                    ? m.content.filter((c: any) => c.type === "text").map((c: any) => c.text as string)
+                    : []));
+            expect(toolResultTexts.some((t) => t.includes("Answer after compaction"))).toBe(true);
+
+            // 回答后再落盘一条原生 CompactionEntry（模拟后台压缩在回答后完成）
+            const compactTaskId = await child.compact(undefined, CTX);
+            await harness.waitForTask(compactTaskId, CTX);
+            const afterPostCompact = await child.entries({}, 5, undefined, CTX);
+            expect(CompactionEntry.is(afterPostCompact.items[0])).toBe(true);
+
+            // resume 清单应将该子会话判为 completed 而非 interrupted
+            expect(await (await root.submit({ type: "input", content: "List subagents" }, CTX)).wait(CTX)).toMatchObject({ status: "done" });
+            const rootEntriesAfterList = await root.entries({}, 10, undefined, CTX);
+            const listText = rootEntriesAfterList.items.flatMap((e) => (e.model ?? []).flatMap((m: any) =>
+                m.role === "toolResult" && m.toolName === "subagent"
+                    ? m.content.filter((c: any) => c.type === "text").map((c: any) => c.text as string)
+                    : []))[0] ?? "";
+            const childLine = listText.split("\n").find((line) => line.includes(`session=${String(childId)}`)) ?? "";
+            expect(childLine).toContain("状态=completed");
+            expect(childLine).not.toContain("状态=interrupted");
+        } finally {
+            if (prevTimeout === undefined) delete process.env.SUBAGENT_STALL_TIMEOUT_MS;
+            else process.env.SUBAGENT_STALL_TIMEOUT_MS = prevTimeout;
+            if (prevPoll === undefined) delete process.env.SUBAGENT_STALL_POLL_MS;
+            else process.env.SUBAGENT_STALL_POLL_MS = prevPoll;
             await fixture.close();
         }
     }, 30_000);

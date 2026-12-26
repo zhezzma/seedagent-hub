@@ -1,15 +1,15 @@
 /**
  * executor 无进展看门狗测试（durable 前台模式，Task 11c 复活）。
  *
- * 看门狗机制换轨：迁移前 tap 嵌套会话 harness 事件流判进展；durable 前台模式下
- * 子会话是 durable conversation，流式事件面不可得，改为按「子会话条目数推进」
- * 轮询探测（childEntryCount），超阈值 abort 子会话并归为 error。卡死场景 =
- * submission 永不 settle 且条目数不增长（fake-execution-api 的 pending settlement）。
+ * durable 前台模式下，轮询子会话最新条目与 LiveDoc 的阻塞压缩进度，
+ * 超过无进展阈值才 abort 子会话并归为 error。测试用 pending settlement
+ * 模拟 submission 尚未结束，区分真实卡住与正常的压缩重试等待。
  * abort 级联的引擎级断言见 foreground.test.ts（真实 Harness + faux provider）。
  */
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ExtensionContext } from "@seedagent/sdk";
+import type { CompactionStatus } from "@earendil-works/pi-durable";
 import { setSubagentContext } from "@/extensions/subagents/ctx.js";
 
 const { getAgentMock, loggerMock } = vi.hoisted(() => ({
@@ -82,6 +82,90 @@ describe("runSingleAgent 无进展看门狗（durable 前台模式）", () => {
         const child = stalled.children[0];
         expect(child.aborted).toBe(true);
     }, 10_000);
+
+    it.each(["retry", "stuck", "stuck-after-backoff", "non-blocking"] as const)("压缩看门狗：%s", async (scenario) => {
+        vi.useFakeTimers();
+        try {
+            const fixture = makeFakeApi({
+                children: [{ id: "child-blocking-compact", settlement: { pending: true } }],
+                scanFindsExisting: true,
+            });
+            const child = fixture.children[0];
+            const result = runSingleAgent(
+                "coder", undefined, [subagent], "reviewer", "审一下", undefined,
+                undefined, undefined, undefined,
+                { api: fixture.api, context: fixture.context, slot: "single" },
+            );
+            await vi.advanceTimersByTimeAsync(175);
+            expect(child.submissions).toHaveLength(1);
+            const compaction: CompactionStatus = {
+                taskId: 5 as CompactionStatus["taskId"],
+                trigger: scenario === "non-blocking" ? "threshold" : "overflow",
+                blocking: scenario !== "non-blocking", attempt: 1,
+            };
+            child.live = { compactions: [compaction] };
+            await vi.advanceTimersByTimeAsync(125);
+            if (scenario === "non-blocking") {
+                expect(child.aborted).toBe(true);
+                expect(await result).toMatchObject({ status: "error" });
+                return;
+            }
+            expect(child.aborted).toBe(false);
+
+            if (scenario === "stuck") {
+                await vi.advanceTimersByTimeAsync(150);
+                expect(child.aborted).toBe(true);
+                expect(await result).toMatchObject({ status: "error", stopReason: "error" });
+                return;
+            }
+
+            compaction.retry = { from: Date.now(), at: Date.now() + 400, error: "503" };
+            await vi.advanceTimersByTimeAsync(450);
+            expect(child.aborted).toBe(false);
+            if (scenario === "stuck-after-backoff") {
+                await vi.advanceTimersByTimeAsync(200);
+                expect(child.aborted).toBe(true);
+                expect(await result).toMatchObject({ status: "error" });
+                return;
+            }
+            compaction.attempt++;
+            delete compaction.retry;
+            await vi.advanceTimersByTimeAsync(100);
+            child.live = {};
+            // 超过距上次 attempt 刷新（200ms）的阈值，确保 compaction_finished 刷新成为必要条件
+            await vi.advanceTimersByTimeAsync(200);
+            expect(child.aborted).toBe(false);
+            child.settle({ status: "done" });
+            expect(await result).toMatchObject({ status: "completed" });
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("阻塞压缩失败（无前置错误 assistant 条目）时透传 settled.detail", async () => {
+        const failed = makeFakeApi({
+            agentId: "coder",
+            children: [{
+                id: "child-compact-failed",
+                settlement: {
+                    status: "unanswered",
+                    reason: "model_error",
+                    detail: "Compaction failed: Summarization produced no text",
+                },
+            }],
+            scanFindsExisting: true,
+        });
+        const result = await runSingleAgent(
+            "coder", undefined, [subagent], "reviewer", "审一下", undefined,
+            undefined, undefined, undefined,
+            { api: failed.api, context: failed.context, slot: "single" },
+        );
+
+        expect(result.status).toBe("error");
+        expect(result.exitCode).toBe(1);
+        expect(result.errorMessage).toContain("unanswered: model_error");
+        expect(result.errorMessage).toContain("Compaction failed: Summarization produced no text");
+    });
 
     it("子会话持续有条目推进时不误杀：正常 settle 后返回 completed", async () => {
         // 创建路径：新 child pending，但每 80ms 追加一条条目（条目数推进重置计时）

@@ -34,7 +34,7 @@
 import type { ModelSelectionResult } from "../../shared/model-selection.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { AgentState, AgentChange, ConversationHandle, ConversationId, EntryId, EntryRecord, RunFailure, TaskId, ToolExecutionApi, Tx } from "@earendil-works/pi-durable";
-import { AgentDoc, configure, InboxDoc, LiveDoc, type InboxState, type LiveState } from "@earendil-works/pi-durable";
+import { AgentDoc, CompactionEntry, configure, InboxDoc, LiveDoc, type CompactionStatus, type InboxState, type LiveState } from "@earendil-works/pi-durable";
 import type { AssistantMessage, Message, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { isAbsolute } from "node:path";
 import { encodeSessionId, type AgentTraceEntryRecord, type AgentTracePushPayload } from "@seedagent/sdk";
@@ -155,7 +155,7 @@ const MAX_SUBAGENT_MESSAGES = 50;
  * env SUBAGENT_STALL_TIMEOUT_MS（测试缝）> 默认 10 分钟；env >0 采用，
  * <=0 禁用。迁移前动机（provider 流卡死拖死整批，生产 24min 事故）在 durable
  * 下同样成立：子会话生成若因 provider 流挂死而永不 settle，submit.wait 永不
- * 返回——看门狗按子会话条目推进探测，命中即主动 abort 子会话。
+ * 返回——看门狗按子会话条目和阻塞压缩的进度探测，命中即主动 abort 子会话。
  */
 export function getStallTimeoutMs(): number {
     // 设置表单显式配置（分钟）最高优先；undefined = 未配置，交由 env/默认兑底。
@@ -501,14 +501,23 @@ export interface ChildRunApi {
     output?(chunk: string | Uint8Array): void;
 }
 
-/** 子会话最新一条 entry 的 id（O(1) 看门狗进度探测；pi-durable scanEntries 默认
- *  descending 倒序，limit=1 直接命中最新条目。空会话返回 null，读失败返回 undefined 视为无进展）。 */
-async function childLatestEntryId(api: ChildRunApi, ctx: Context, childId: ConversationId): Promise<string | null | undefined> {
+type BlockingCompactionProgress = Pick<CompactionStatus, "taskId" | "attempt"> & { retryAt?: number };
+
+/** Probe one entry and, for watchdog ticks, the native task that blocks generation without appending entries. */
+async function probeChildProgress(
+    api: ChildRunApi, ctx: Context, childId: ConversationId, watchCompaction: boolean,
+): Promise<{ latestEntryId: string | null; compaction?: BlockingCompactionProgress } | undefined> {
     try {
         return await api.commit(async (tx) => {
             const page = await tx.scanEntries({ conversationId: childId }, 1);
             const latest = page.items[0];
-            return latest !== undefined ? String(latest.id) : null;
+            const blocking = watchCompaction
+                ? (await tx.doc(LiveDoc, childId)).compactions?.find(task => task.blocking)
+                : undefined;
+            return {
+                latestEntryId: latest !== undefined ? String(latest.id) : null,
+                compaction: blocking && { taskId: blocking.taskId, attempt: blocking.attempt, retryAt: blocking.retry?.at },
+            };
         }, ctx);
     } catch {
         return undefined;
@@ -653,6 +662,8 @@ export function summarizeChildEntries(records: readonly EntryRecord[]): {
     let lastAssistant: AssistantMessage | undefined;
     let lastActivityAt: number | undefined;
     for (const record of records) {
+        // Pi sends the summary as a user message; it isn't a new submission owed an answer.
+        if (record.kind === CompactionEntry.kind) continue;
         for (const message of record.model ?? []) {
             const msg = message as Message;
             if (typeof msg.timestamp === "number") lastActivityAt = msg.timestamp;
@@ -800,12 +811,13 @@ export async function driveChildToSettle(p: ChildRunCoreParams): Promise<void> {
     const { api, ctx, childId, currentResult } = p;
     const emitUpdate = () => pushStatusLine(currentResult, p.onUpdate, p.detailsMode, p.detailsAction, api);
 
-    // ── 无进展看门狗状态（按子会话条目推进探测；见 getStallTimeoutMs 注释）──
+    // ── 无进展看门狗状态（见 getStallTimeoutMs 注释）──
     // settle 后仍在飞的轮询迭代标志：防其 applyLiveProgress/心跳把终态覆盖回
     // thinking/tool_running（clearInterval 只拦未来 tick，拦不住已在途的 async 迭代）
     let settledDone = false;
     let lastActivityAt = Date.now();
     let lastActivityKind = "init";
+    let blockingCompaction: BlockingCompactionProgress | undefined;
     let stalledOut = false;
     let stallTimer: ReturnType<typeof setInterval> | null = null;
     // 轨迹增量推送游标：声明于 try 外，finally 中的终态推送（done:true）同样可读
@@ -896,7 +908,7 @@ export async function driveChildToSettle(p: ChildRunCoreParams): Promise<void> {
                 accumulatedAnchorId = undefined;
             }
         } else {
-            baselineLatestEntryId = await childLatestEntryId(api, ctx, childId);
+            baselineLatestEntryId = (await probeChildProgress(api, ctx, childId, false))?.latestEntryId;
             // 空会话已知基线为空，后续首次推进即自动建立缓存锚点；非空已有会话在首次进展时全量建基线
             accumulatedAnchorId = baselineLatestEntryId === null ? null : undefined;
         }
@@ -972,7 +984,17 @@ export async function driveChildToSettle(p: ChildRunCoreParams): Promise<void> {
                 polling = true;
                 void (async () => {
                     try {
-                        const latestEntryId = await childLatestEntryId(api, ctx, childId);
+                        const progress = await probeChildProgress(api, ctx, childId, p.stallTimeoutMs > 0);
+                        if (settledDone) return;
+                        if (progress) {
+                            const next = progress.compaction;
+                            if (next?.taskId !== blockingCompaction?.taskId || next?.attempt !== blockingCompaction?.attempt
+                                || next?.retryAt !== blockingCompaction?.retryAt) {
+                                markActivity(next ? "compaction_progress" : "compaction_finished");
+                            }
+                            blockingCompaction = next;
+                        }
+                        const latestEntryId = progress?.latestEntryId;
                         if (latestEntryId !== undefined && latestEntryId !== null && latestEntryId !== baselineLatestEntryId) {
                             baselineLatestEntryId = latestEntryId;
                             markActivity("entries_progress");
@@ -1009,7 +1031,9 @@ export async function driveChildToSettle(p: ChildRunCoreParams): Promise<void> {
                         // settle 已完结（含在途 tick 迟到恢复）：run 终态以 settle 路径为准，
                         // 迟到 tick 不得用恢复前读取的旧 idle 时钟误判 stall
                         if (settledDone) return;
-                        const idleMs = Date.now() - lastActivityAt;
+                        // Don't count scheduled compaction backoff as silence. Each attempt still has
+                        // the normal stall budget, so a hung summarizer cannot disable the watchdog.
+                        const idleMs = Date.now() - Math.max(lastActivityAt, blockingCompaction?.retryAt ?? 0);
                         if (idleMs <= p.stallTimeoutMs) return;
                         stalledOut = true;
                         if (stallTimer) { clearInterval(stallTimer); stallTimer = null; }
@@ -1132,7 +1156,9 @@ export async function driveChildToSettle(p: ChildRunCoreParams): Promise<void> {
             currentResult.exitCode = 1;
             currentResult.stopReason = "error";
             currentResult.status = "error";
-            currentResult.errorMessage = currentResult.errorMessage || `子代理任务未完成（${settled.status}${(settled as { reason?: string }).reason ? `: ${(settled as { reason?: string }).reason}` : ""}）`;
+            const detail = typeof settled.detail === "string" ? settled.detail.trim() : "";
+            const fallback = `子代理任务未完成（${settled.status}${settled.reason ? `: ${settled.reason}` : ""}）`;
+            currentResult.errorMessage = currentResult.errorMessage || (detail ? `${fallback}：${detail}` : fallback);
             emitUpdate();
             return;
         }

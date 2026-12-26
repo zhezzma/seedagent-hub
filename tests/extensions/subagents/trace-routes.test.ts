@@ -5,7 +5,7 @@
  */
 import { Hono } from "hono";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { defineDoc, InboxDoc, LiveDoc, type ConversationId, type EntryRecord, type RunFailure } from "@earendil-works/pi-durable";
+import { CompactionEntry, defineDoc, InboxDoc, LiveDoc, type ConversationId, type EntryRecord, type RunFailure } from "@earendil-works/pi-durable";
 import type { ExtensionContext } from "@seedagent/sdk";
 import { setSubagentContext } from "@/extensions/subagents/ctx.js";
 import { SubagentProfile, type SubagentProfileState } from "@/extensions/subagents/subagent-docs.js";
@@ -188,7 +188,7 @@ describe("GET /sessions/:sessionId/subagents/:subId", () => {
             profile: makeProfile(PARENT),
             entries: [
                 makeEntry(1, userMsg),
-                { id: 2 as never, conversationId: SUB_ID as never, kind: "pi.compaction", model: [] },
+                { id: 2 as never, conversationId: SUB_ID as never, kind: "seed.display", model: [] },
                 makeEntry(3, assistantMsg),
             ],
         });
@@ -213,6 +213,26 @@ describe("GET /sessions/:sessionId/subagents/:subId", () => {
         const body2 = await res2.json();
         expect(body2.payload.total).toBe(2);
         expect(body2.payload.entries).toEqual([{ kind: "entry", type: "message", message: assistantMsg }]);
+    });
+
+    it.each([false, true])("压缩摘要不是用户输入（存在真实未回复输入：%s）", async (pending) => {
+        const input = makeEntry(1, { role: "user", content: "task", timestamp: 1000 });
+        const answer = makeEntry(2, { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "endTurn", timestamp: 2000 });
+        const summary = {
+            ...makeEntry(4, { role: "user", content: "context summary", timestamp: 4000 }),
+            kind: CompactionEntry.kind,
+            head: answer.id,
+            data: { reason: "threshold" },
+        };
+        state.conversations.set(SUB_ID, {
+            id: SUB_ID,
+            profile: makeProfile(PARENT),
+            entries: [input, answer, ...(pending ? [makeEntry(3, { role: "user", content: "follow-up", timestamp: 3000 })] : []), summary],
+        });
+        const res = await request(createSubagentTraceRoutes(), `/sessions/${PARENT}/subagents/${SUB}`);
+        expect((await res.json()).payload).toMatchObject({
+            status: pending ? "interrupted" : "completed", done: true, turns: 1, total: pending ? 4 : 3,
+        });
     });
 
     it("状态派生：实时内存态优先，缺失时从 LiveDoc 与 durable 条目兜底（running / completed / error / aborted / interrupted）", async () => {

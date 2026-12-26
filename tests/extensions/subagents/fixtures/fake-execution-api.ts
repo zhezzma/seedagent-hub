@@ -15,16 +15,17 @@
  */
 import { vi } from "vitest";
 import type { Context } from "@earendil-works/chord/context";
-import type { ToolExecutionApi } from "@earendil-works/pi-durable";
+import { LiveDoc, type LiveState, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { SubagentProfile, type SubagentProfileState } from "@/extensions/subagents/subagent-docs.js";
 import type { Message } from "@earendil-works/pi-ai";
 
-export type FakeSettlement = { status: "done" } | { status: "unanswered"; reason: string } | { pending: true };
+export type FakeSettlement = { status: "done" } | { status: "unanswered"; reason: string; detail?: string } | { pending: true };
 
 export interface FakeChild {
     id: string;
     /** 子会话条目（record.model 数组按 EntryRecord 语义）；测试可动态 push 模拟推进。 */
     entries: Array<{ id: string; model?: Message[] }>;
+    live?: LiveState;
     /** submit(...).wait() 的 settle 结果；pending=true 时 wait 永不自行 settle。 */
     settlement: FakeSettlement;
     aborted: boolean;
@@ -131,6 +132,9 @@ export function makeFakeApi(options: FakeApiOptions = {}): FakeApi {
                 }
                 return profile;
             }
+            if (token.definition.kind === LiveDoc.definition.kind) {
+                return children.find(child => child.id === id)?.live ?? {};
+            }
             // AgentDoc（configure 被 mock，不会真正走到）；其余文档给可变空对象
             return {};
         }),
@@ -186,7 +190,12 @@ export function makeFakeApi(options: FakeApiOptions = {}): FakeApi {
                                 if (s.status === "done") {
                                     resolve({ status: "done", type: "input", entry: "e1", answer: "e1" });
                                 } else {
-                                    resolve({ status: "unanswered", type: "input", reason: s.reason });
+                                    resolve({
+                                        status: "unanswered",
+                                        type: "input",
+                                        reason: s.reason,
+                                        ...(s.detail !== undefined ? { detail: s.detail } : {}),
+                                    });
                                 }
                             };
                             if (child.settlement.pending) {
