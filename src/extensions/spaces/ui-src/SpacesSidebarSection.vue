@@ -374,7 +374,7 @@ onBeforeUnmount(() => {
         <!-- 桌面展开态 & 移动端抽屉 -->
         <div :class="collapsed ? 'lg:hidden' : ''" class="flex flex-col gap-1.5">
             <!-- 分组头 -->
-            <div class="group/space-section flex items-center gap-1 px-2.5 py-0.5">
+            <div class="group/space-section flex items-center gap-1 pl-2.5 py-0.5">
                 <button
                     type="button"
                     class="group/space-toggle flex items-center gap-1 flex-1 min-w-0 text-left text-sm font-semibold text-base-content/50 hover:text-base-content transition-colors cursor-pointer py-0.5"
@@ -387,7 +387,7 @@ onBeforeUnmount(() => {
                 </button>
                 <button
                     type="button"
-                    class="btn btn-ghost btn-circle btn-xs text-base-content/55 hover:text-base-content opacity-100 lg:opacity-0 lg:group-hover/space-section:opacity-100 lg:focus-visible:opacity-100 transition-opacity"
+                    class="btn btn-ghost btn-circle btn-xs w-8 shrink-0 text-base-content/55 hover:text-base-content opacity-100 lg:opacity-0 lg:group-hover/space-section:opacity-100 lg:focus-visible:opacity-100 transition-opacity"
                     :class="{ 'text-primary': isHomeActive }"
                     :title="t('全部空间', 'All Spaces')"
                     :aria-label="t('全部空间', 'All Spaces')"
@@ -411,7 +411,7 @@ onBeforeUnmount(() => {
                     <div
                         v-for="app in visibleApps"
                         :key="app.id"
-                        class="group flex items-center gap-2 px-2.5 py-1 rounded-xl cursor-pointer transition-colors"
+                        class="group flex items-center gap-2 pl-2.5 py-1 rounded-xl cursor-pointer transition-colors"
                         :class="
                             activeAppId === app.id
                                 ? 'bg-base-300 text-primary font-semibold'
@@ -439,7 +439,7 @@ onBeforeUnmount(() => {
                             <span v-if="app.pinned" class="text-[10px] opacity-60 shrink-0" aria-hidden="true">📌</span>
                             <button
                                 type="button"
-                                class="btn btn-ghost btn-xs min-h-0 h-5 px-1 rounded-full opacity-100 lg:opacity-0 lg:group-hover:opacity-100 transition-opacity"
+                                class="btn btn-ghost btn-xs min-h-0 h-5 w-8 shrink-0 px-1 rounded-full opacity-100 lg:opacity-0 lg:group-hover:opacity-100 transition-opacity"
                                 :title="t('更多', 'More')"
                                 :aria-label="t('更多', 'More')"
                                 :aria-expanded="menuApp?.id === app.id"
@@ -453,11 +453,11 @@ onBeforeUnmount(() => {
                     <button
                         v-if="hasMore"
                         type="button"
-                        class="flex items-center justify-between px-2.5 py-1 rounded-xl text-xs text-base-content/55 hover:text-base-content hover:bg-base-300/70 transition-colors cursor-pointer"
+                        class="flex items-center justify-between pl-2.5 py-1 rounded-xl text-xs text-base-content/55 hover:text-base-content hover:bg-base-300/70 transition-colors cursor-pointer"
                         @click="openHome"
                     >
                         <span>{{ t("查看更多", "View more") }}</span>
-                        <ChevronRightIcon class="w-3.5 h-3.5" />
+                        <span class="w-8 shrink-0 grid place-items-center"><ChevronRightIcon class="w-3.5 h-3.5" /></span>
                     </button>
                 </template>
             </div>
