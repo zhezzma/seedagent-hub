@@ -534,24 +534,28 @@ describe("browser safety boundaries",()=>{
  it("cleanupOrphan without workerPid recovers starting task by launchKey/profilePath and blocks mismatched exe",async()=>{
   const dir=mkdtempSync(join(tmpdir(),"seed-browser-orphan-"));roots.push(dir);
   const task:Task={...scope,id:"s",branchId:1,generation:"g",revision:1,state:"starting",control:"human",tabs:[],viewport:{width:100,height:100,epoch:0},rssMb:null,lastActivity:Date.now(),createdAt:Date.now(),profilePath:dir,launchKey:"launch-uuid-1"};
+  const worker=join(dir,"runtime","seed-browser-worker.cjs");
+  const browser=join(dir,"chromium",process.platform==="win32"?"chrome.exe":"chrome");
+  const rogueWorker=join(dir,"other","evil.exe");
+  const rogueBrowserExe=join(dir,"other","unknown.exe");
   const killed:number[]=[];
   // No matching process -> confirmed clean
   expect(await cleanupOrphan(task,{listProcesses:async()=>[],killTree:async pid=>{killed.push(pid)}})).toBe(true);
   expect(killed).toEqual([]);
   // Matching worker + chromium with expected executables -> killed and confirmed clean
   let live=[
-   {pid:101,parent:1,created:100,rss:100,cmd:`"${process.execPath}" "C:\\runtime\\seed-browser-worker.cjs" launch-uuid-1`,exe:process.execPath},
-   {pid:102,parent:101,created:101,rss:100,cmd:`"C:\\chromium\\chrome.exe" "--user-data-dir=${dir}"`,exe:"C:\\chromium\\chrome.exe"}
+   {pid:101,parent:1,created:100,rss:100,cmd:`"${process.execPath}" "${worker}" launch-uuid-1`,exe:process.execPath},
+   {pid:102,parent:101,created:101,rss:100,cmd:`"${browser}" "--user-data-dir=${dir}"`,exe:browser}
   ];
   expect(await cleanupOrphan(task,{listProcesses:async()=>live,killTree:async pid=>{killed.push(pid);live=live.filter(x=>x.pid!==pid)}})).toBe(true);
   expect(killed).toEqual([101,102]);
   // Mismatched worker exe -> refuses to kill and remains uncertain
   killed.length=0;
-  const rogue=[{pid:201,parent:1,created:100,rss:100,cmd:`"C:\\other\\evil.exe" "seed-browser-worker.cjs" launch-uuid-1`,exe:"C:\\other\\evil.exe"}];
+  const rogue=[{pid:201,parent:1,created:100,rss:100,cmd:`"${rogueWorker}" "seed-browser-worker.cjs" launch-uuid-1`,exe:rogueWorker}];
   expect(await cleanupOrphan(task,{listProcesses:async()=>rogue,killTree:async pid=>{killed.push(pid)}})).toBe(false);
   expect(killed).toEqual([]);
   // Mismatched browser exe holding profile -> refuses to kill and remains uncertain
-  const rogueBrowser=[{pid:202,parent:1,created:100,rss:100,cmd:`"C:\\other\\unknown.exe" "--user-data-dir=${dir}"`,exe:"C:\\other\\unknown.exe"}];
+  const rogueBrowser=[{pid:202,parent:1,created:100,rss:100,cmd:`"${rogueBrowserExe}" "--user-data-dir=${dir}"`,exe:rogueBrowserExe}];
   expect(await cleanupOrphan(task,{listProcesses:async()=>rogueBrowser,killTree:async pid=>{killed.push(pid)}})).toBe(false);
   expect(killed).toEqual([]);
  });
