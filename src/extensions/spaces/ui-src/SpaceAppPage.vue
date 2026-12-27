@@ -87,7 +87,7 @@ function openSourceModal() {
 <template>
     <div class="flex-1 min-h-0 flex flex-col w-full h-full bg-base-100 overflow-hidden">
         <Teleport v-if="hasHeaderSlot && appId" :to="headerTarget ?? '#seed-ext-route-actions'">
-            <div data-seed-ext-scope="spaces" class="flex items-center gap-1">
+            <div data-seed-ext-scope="spaces" class="contents">
                 <button
                     type="button"
                     class="btn btn-ghost btn-circle btn-xs text-base-content"

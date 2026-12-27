@@ -236,8 +236,8 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
 .feed-surface{--feed-bg:var(--color-base-100);--feed-ink:var(--color-base-content);--feed-muted:color-mix(in srgb,var(--feed-ink) 62%,var(--feed-bg));--feed-pill:color-mix(in srgb,var(--feed-ink) 8%,var(--feed-bg));--feed-link:#075dbc;background:var(--feed-bg);color:var(--feed-ink);}
 .feed-dark{--feed-bg:#080808;--feed-ink:#f5f5f5;--feed-pill:#202020;--feed-link:#50a5ff;}
 .feed-column{--feed-gutter:24px;width:100%;max-width:740px;margin:0 auto;padding:12px var(--feed-gutter) 34px;overflow-wrap:anywhere;}
-.feed-tools{display:flex;align-items:center;justify-content:flex-end;gap:2px;}
-.tools-inline{padding:8px 16px 0;}
+.feed-tools{display:contents;}
+.tools-inline{display:flex;align-items:center;justify-content:flex-end;gap:2px;padding:8px 16px 0;}
 .post-action:disabled{opacity:.46;cursor:default;}
 .post-action:focus{outline:none;}
 .statusline{display:flex;align-items:center;gap:8px;min-height:18px;margin:8px 0 0;color:var(--feed-muted);font-size:12px;line-height:1.35;}
