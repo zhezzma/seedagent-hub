@@ -68,6 +68,17 @@
         }
       },
       {
+        "id": "mobile-header",
+        "slot": "chat-mobile-top",
+        "hideHeaderBorder": true,
+        "overlayHeader": true,
+        "mode": "bundle",
+        "order": 10,
+        "entry": "./ui/mobile-header.mjs",
+        "src": "./ui-src/mobile-header.ts",
+        "match": { "sessionCategory": "familiar" }
+      },
+      {
         "id": "dock",
         "slot": "chat-dock",
         "mode": "bundle",

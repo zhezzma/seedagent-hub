@@ -687,7 +687,7 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
             pi: {
                 id: string;
                 sessionOrigins: Record<string, { hiddenFromListings?: boolean; bindOwner?: boolean }>;
-                views: Array<{ slot: string; id: string }>;
+                views: Array<{ slot: string; id: string; hideHeaderBorder?: boolean; overlayHeader?: boolean }>;
             };
         };
 
@@ -702,6 +702,9 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         expect(slots).toContain("extension-settings");
         expect(slots).not.toContain("workspace-tab");
         expect(slots).toContain("chat-header-center");
+        expect(slots).toContain("chat-mobile-top");
+        expect(pkg.pi.views.filter(v => v.hideHeaderBorder === true).map(v => v.slot)).toEqual(["chat-mobile-top"]);
+        expect(pkg.pi.views.filter(v => v.overlayHeader === true).map(v => v.slot)).toEqual(["chat-mobile-top"]);
         expect(slots).not.toContain("chat-header-action");
 
         const settingsSrc = readFileSync(

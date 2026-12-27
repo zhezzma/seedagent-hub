@@ -33,6 +33,8 @@ const sizeClass = computed(() => {
 });
 
 const preset = computed(() => getAvatarPreset(props.avatarId));
+const avatarId = "familiar-" + Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16)).join("-");
+const svg = computed(() => preset.value.svg.replaceAll("avatar-gradient-", `${avatarId}-gradient-`));
 const isCustom = computed(() => props.avatarId === "custom" && Boolean(props.customAvatar));
 </script>
 
@@ -49,8 +51,32 @@ const isCustom = computed(() => props.avatarId === "custom" && Boolean(props.cus
         />
         <span
             v-else
-            class="w-full h-full flex items-center justify-center [&>svg]:w-full [&>svg]:h-full"
-            v-html="preset.svg"
+            class="familiar-preset w-full h-full flex items-center justify-center [&>svg]:w-full [&>svg]:h-full"
+            v-html="svg"
         />
     </div>
 </template>
+
+<style scoped>
+.familiar-preset :deep(.familiar-figure) {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: familiar-breathe 4.8s ease-in-out infinite;
+}
+.familiar-preset :deep(.familiar-eyes) {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: familiar-blink 5.4s ease-in-out infinite;
+}
+@keyframes familiar-breathe {
+    0%, 100% { transform: translateY(0) scale(1); }
+    50% { transform: translateY(-2.5%) scale(1.012); }
+}
+@keyframes familiar-blink {
+    0%, 42%, 48%, 90%, 96%, 100% { transform: scaleY(1); }
+    45%, 93% { transform: scaleY(.12); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .familiar-preset :deep(.familiar-figure), .familiar-preset :deep(.familiar-eyes) { animation: none; }
+}
+</style>

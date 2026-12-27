@@ -5,6 +5,7 @@ import FamiliarAvatar from "./FamiliarAvatar.vue";
 import FamiliarPanel from "./FamiliarPanel.vue";
 import { useFamiliarStore } from "./familiar-store.js";
 
+defineProps<{ mobile?: boolean }>();
 const ctx = useHostContext();
 const tr = (zh: string, en: string) => pickLocaleText(ctx.locale, { zh, en });
 const store = useFamiliarStore(ctx);
@@ -52,10 +53,12 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+    <div v-if="isFamiliarSession" :class="mobile ? 'familiar-mobile-top' : 'contents'">
+    <div :class="mobile ? 'familiar-mobile-heading flex flex-col items-center' : 'contents'">
     <button
-        v-if="isFamiliarSession"
         type="button"
-        class="btn btn-ghost btn-sm btn-circle relative"
+        class="btn btn-ghost btn-circle relative"
+        :class="mobile ? 'size-18 shrink-0 p-0' : 'btn-sm'"
         :title="tr('打开陪伴精灵面板', 'Open Familiar panel')"
         :aria-label="tr('打开陪伴精灵面板', 'Open Familiar panel') + ' · ' + (config?.name || 'Dot')"
         @click="openFamiliarDrawer"
@@ -64,6 +67,7 @@ onBeforeUnmount(() => {
             :avatar-id="config?.avatarId"
             :custom-avatar="config?.customAvatar"
             size="sm"
+            :style="mobile ? { width: '72px', height: '72px' } : undefined"
         />
         <span
             v-if="counts.needsAttention > 0"
@@ -78,4 +82,25 @@ onBeforeUnmount(() => {
             {{ badgeCount }}
         </span>
     </button>
+        <span v-if="mobile" class="max-w-full truncate rounded-full px-2 py-0.5 text-sm font-semibold">{{ config?.name || 'Dot' }}</span>
+    </div>
+    </div>
 </template>
+
+<style scoped>
+.familiar-mobile-top { position: relative; height: 0; pointer-events: none; }
+.familiar-mobile-top::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: -48px 0 auto;
+    height: 136px;
+    background: linear-gradient(to bottom, color-mix(in srgb, var(--color-base-100) 90%, transparent), transparent);
+}
+.familiar-mobile-heading { position: absolute; inset-inline: 0; top: -40px; z-index: 10; pointer-events: none; }
+.familiar-mobile-heading > button { pointer-events: auto; }
+.familiar-mobile-heading > span { margin-top: -4px; background: color-mix(in srgb, var(--color-base-300) 84%, transparent); }
+@media (max-width: 383px) {
+    .familiar-mobile-heading { top: -8px; }
+}
+</style>
