@@ -135,7 +135,7 @@ export function createMockExtensionContext(opts: MockContextOptions = {}): Exten
         host: {
             runMaintenanceWork: async (job: () => unknown) => job(),
             credentials: {
-                assertReady: () => {},
+                assertReady: () => true,
                 readJson: (path: string) => structuredClone(mockCredentials.get(path)),
                 writeJson: (path: string, value: unknown) => { mockCredentials.set(path, structuredClone(value)); },
                 sealValue: (_scope: string, raw: string) => raw,

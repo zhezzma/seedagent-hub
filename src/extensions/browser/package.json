@@ -1,0 +1,20 @@
+{
+  "name": "browser",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "服务器专用浏览器：受控 Playwright Chromium、真实网页接管和独立登录授权。",
+  "engines": { "seedagent": "^1.0.0" },
+  "pi": {
+    "credentialProtectionVersion": 2,
+    "maintenanceBusy": true,
+    "id": "browser",
+    "name": "浏览器",
+    "category": "productivity",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.7'><circle cx='12' cy='12' r='9'/><path d='M3.5 12h17M12 3c3 3 4 6 4 9s-1 6-4 9c-3-3-4-6-4-9s1-6 4-9Z'/></svg>",
+    "extensions": ["./index.ts"],
+    "views": [
+      {"id":"settings","slot":"extension-settings","mode":"bundle","modalSize":"xl","src":"./ui-src/settings.ts","entry":"./ui/settings.mjs"},
+      {"id":"browser-task","slot":"message-block","match":{"customTypes":["browser:task"]},"src":"./ui-src/task-card.ts","entry":"./ui/task-card.mjs"},
+      {"id":"browser-login","slot":"message-block","match":{"customTypes":["browser:login"]},"src":"./ui-src/login-card.ts","entry":"./ui/login-card.mjs"}]
+  }
+}
