@@ -1,0 +1,1 @@
+{"compilerOptions":{"target":"ES2023","module":"ESNext","moduleResolution":"Bundler","lib":["ES2023","DOM","DOM.Iterable"],"strict":true,"skipLibCheck":true,"noEmit":true,"types":["node"],"baseUrl":"../../../../","paths":{"@seedagent/sdk/ui":["packages/sdk/dist/ui/index.d.ts"]}},"include":["./**/*.ts","./**/*.vue"]}

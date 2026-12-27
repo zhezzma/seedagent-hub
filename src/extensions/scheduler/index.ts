@@ -49,6 +49,7 @@ export const activate = definePlugin((ctx: ExtensionContext): ExtensionActivatio
 
     return {
         extension,
+        contributions: { scheduledTarget: { kind: "ordinary", originKey: ctx.id } },
         hooks: {
             "agent.delete": ({ agentId }) => {
                 scheduler.removeTasksForAgent(agentId);

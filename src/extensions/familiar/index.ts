@@ -25,6 +25,7 @@ import {
     UserEntry,
 } from "@earendil-works/pi-durable";
 import {
+    decodeSessionId,
     definePlugin,
     type ExtensionActivation,
     type ExtensionContext,
@@ -51,7 +52,7 @@ import { refreshActivityTaskObservations } from "./activity-integration.js";
 import { FAMILIAR_EVENT_INBOX_CHANGED, pauseEventSourcesForAgent, recordFamiliarHostEvent } from "./event-inbox.js";
 import { readActivitiesStateSync } from "./activity-store.js";
 import { buildFamiliarActivityTool, buildFamiliarMemoryTool } from "./tools.js";
-import { FAMILIAR_EXTENSION_ID, FAMILIAR_STATE_EVENT, hasFamiliarOrigin } from "./types.js";
+import { FAMILIAR_EXTENSION_ID, FAMILIAR_ORIGIN_KEY, FAMILIAR_STATE_EVENT, hasFamiliarOrigin } from "./types.js";
 
 /** Read only the answered run's committed interval, never the mutable active branch tail. */
 export async function captureFamiliarRunEnd(end: RunEnd, api: RunEndApi, context: Context): Promise<void> {
@@ -259,6 +260,15 @@ export const activate = definePlugin((ctx: ExtensionContext): ExtensionActivatio
             },
         },
         contributions: {
+            scheduledTarget: {
+                kind: "bound",
+                originKey: FAMILIAR_ORIGIN_KEY,
+                isBound(sessionId, marker) {
+                    const { sessionId: boundSession, boundAgentId } = readFamiliarConfig(ctx);
+                    return boundSession === sessionId && decodeSessionId(sessionId)?.agentId === boundAgentId
+                        && marker.agentId === boundAgentId && marker.mode === "companion";
+                },
+            },
             noSubsession: true,
             eventNames: [FAMILIAR_STATE_EVENT, FAMILIAR_EVENT_INBOX_CHANGED],
             eventSources: [createFamiliarEventSource(ctx)],

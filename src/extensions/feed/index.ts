@@ -1,0 +1,51 @@
+import { join } from "node:path";
+import { defineExtension, defineTool, hook, ToolTask, GenerationTask, type ToolExecutionResult } from "@earendil-works/pi-durable";
+import { definePlugin, type ExtensionContext } from "@seedagent/sdk";
+import { Type } from "typebox";
+import { FeedStore } from "./store.js";
+import { FeedService, FEED_CHANGED } from "./service.js";
+import { createWakeTask,installReconciliation } from "./wake.js";
+import { createFeedRoutes } from "./feed-routes.js";
+
+export const activate = definePlugin((ctx:ExtensionContext)=>{
+    const store=new FeedStore(join(ctx.paths.dataDir,"feed.sqlite"));
+    const service=new FeedService(ctx,store),task=createWakeTask(service);
+    installReconciliation(service,task);
+    const candidate=Type.Object({
+        title:Type.String(),summary:Type.String(),reason:Type.String(),source:Type.String(),url:Type.String(),
+        publishedAt:Type.Optional(Type.Union([Type.String(),Type.Null()])),dateQuote:Type.Optional(Type.String()),
+        eventKey:Type.String(),eventRevision:Type.Optional(Type.String()),kind:Type.Union([Type.Literal("news"),Type.Literal("reference")]),
+        proof:Type.Array(Type.Object({quote:Type.String()}),{minItems:1,maxItems:3}),
+        imageUrls:Type.Optional(Type.Array(Type.String(),{maxItems:8})),
+    });
+    const feedRead=defineTool({
+        name:"feed_read",deferred:true,description:"Read a public HTTPS original for this Feed run. Returns bounded visible text and image URL candidates. No access to local networks, user browser sessions or credentials.",
+        parameters:Type.Object({url:Type.String({maxLength:4096})}),
+        async execute(args,api,context):Promise<ToolExecutionResult>{
+            const result=await service.readArticle(args.url,api,context.abortSignal);
+            return {output:[{type:"text",text:JSON.stringify(result)}]};
+        },
+    });
+    const feedSubmit=defineTool({
+        name:"feed_submit",deferred:true,description:"Submit one batch of Feed candidates. Each candidate quotes the original public page verbatim and may include imageUrls: an ordered array of URLs of relevant pictures you chose from that original page (og:image, twitter:image, or main img). Submit as many as illustrate the post; the feed re-reads the page for the quotes and downloads every imageUrls entry in order. Call once per research run.",
+        parameters:Type.Object({coverage:Type.Union([Type.Literal("complete"),Type.Literal("partial"),Type.Literal("failed")]),message:Type.Optional(Type.String()),candidates:Type.Array(candidate,{maxItems:16})}),
+        async execute(args,api,context):Promise<ToolExecutionResult>{
+            const result=await service.submit(args,api,context.abortSignal);
+            return {output:[{type:"text",text:JSON.stringify(result)}],details:result};
+        },
+    });
+    ctx.onDispose(()=>{service.dispose();});
+    return {
+        extension:defineExtension({name:"feed",tools:[feedRead,feedSubmit],tasks:[task],hooks:[hook(ToolTask,{beforeTool:(call,api,context)=>service.gateTool(call,api,context)}),hook(GenerationTask,{beforeRequest:(request,api,context)=>service.gateGeneration(api,context,request.messages)})]}),
+        contributions:{noSubsession:true,eventNames:[FEED_CHANGED],toolCapabilities:{"feed-research-local":[feedRead.name,feedSubmit.name]}},
+        hooks:{
+            "agent.delete":async({agentId})=>{const s=store.state();if(s.agentId===agentId){await service.updateSettings({enabled:false,agentId:null});}},
+        },
+        server:{
+            onStart:async()=>{try{await service.start();}catch(err){ctx.log.warn("[feed] restore failed: "+(err instanceof Error?err.message:"unknown"));}},
+            onStop:async()=>{service.stop();},
+            maxJsonBytes:24*1024,
+            mountRoutes:(app,basePath)=>{app.route(basePath,createFeedRoutes(service));},
+        },
+    };
+});

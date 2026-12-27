@@ -1,0 +1,71 @@
+{
+  "name": "feed",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Daily interest-based research feed",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "feed",
+    "name": "动态",
+    "category": "productivity",
+    "tags": [
+      "no-subsession"
+    ],
+    "extensions": [
+      "./index.ts"
+    ],
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8'><path d='M4 5h16v14H4zM7 9h10M7 13h10M7 16h6'/></svg>",
+    "sessionOrigins": {
+      "feedClock": {
+        "requiredField": "mode",
+        "machineCreated": true,
+        "hiddenFromListings": true,
+        "bindOwner": true,
+        "capabilities": {"branching":false,"steer":false,"modelConfig":false,"compaction":false,"builtinCommands":false,"workspace":false,"imageAttachments":false,"schedulable":false,"rename":false,"sessionInfo":false}
+      },
+      "feed": {
+        "requiredField": "mode",
+        "category": "feed",
+        "groupLabel": "动态",
+        "machineCreated": true,
+        "hiddenFromListings": true,
+        "capabilities": {
+          "branching": false,
+          "steer": false,
+          "modelConfig": false,
+          "compaction": false,
+          "builtinCommands": false,
+          "workspace": false,
+          "imageAttachments": false,
+          "schedulable": true,
+          "rename": false,
+          "sessionInfo": false
+        },
+        "bindOwner": true
+      }
+    },
+    "views": [
+      {
+        "id": "feed",
+        "slot": "sidebar-page",
+        "mode": "bundle",
+        "label": {
+          "zh-CN": "动态",
+          "en-US": "Feed"
+        },
+        "entry": "./ui/page.mjs",
+        "src": "./ui-src/page.ts",
+        "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8'><path d='M4 5h16v14H4zM7 9h10M7 13h10M7 16h6'/></svg>"
+      },
+      {
+        "id": "feed-settings",
+        "slot": "extension-settings",
+        "mode": "bundle",
+        "entry": "./ui/settings.mjs",
+        "src": "./ui-src/settings.ts"
+      }
+    ]
+  }
+}

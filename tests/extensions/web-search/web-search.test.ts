@@ -41,6 +41,7 @@ describe("web-search extension (real local provider HTTP fixture)", () => {
         const activation = activate(ctx);
         expect(activation.extension?.name).toBe("web-search");
         expect(activation.extension?.tools?.map(tool => tool.name)).toEqual(["web_search"]);
+        expect(activation.contributions?.toolCapabilities?.["public-web-search"]).toEqual(["web_search"]);
         app = new Hono();
         activation.server!.mountRoutes!(app, "/api/extensions/web-search");
         hits = [];

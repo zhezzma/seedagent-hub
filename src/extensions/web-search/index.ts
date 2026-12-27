@@ -40,7 +40,11 @@ export function createWebSearchTool(credentials: Credentials, timeoutMs = DEFAUL
     });
 }
 
-export const activate = definePlugin((ctx: ExtensionContext) => ({
-    extension: defineExtension({ name: "web-search", tools: [createWebSearchTool(ctx.host.credentials)] }),
-    server: { mountRoutes: (app, basePath) => { app.route(basePath, createSettingsRoutes(ctx.host)); } },
-}));
+export const activate = definePlugin((ctx: ExtensionContext) => {
+    const search = createWebSearchTool(ctx.host.credentials);
+    return {
+        extension: defineExtension({ name: "web-search", tools: [search] }),
+        contributions: { toolCapabilities: { "public-web-search": [search.name] } },
+        server: { mountRoutes: (app, basePath) => { app.route(basePath, createSettingsRoutes(ctx.host)); } },
+    };
+});
