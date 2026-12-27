@@ -8,7 +8,8 @@ import type { FeedClaim, FeedPost, FeedReadImage, FeedRun, FeedSettings, FeedSta
 
 type SqlRow = Record<string, string | number | bigint | null | Uint8Array>;
 type InternalState = FeedState & { bindingId: string | null; clockSessionId: string | null; clockBindingId: string | null };
-const defaults: FeedSettings = { interests: "", enabled: false, times: ["08:00"], timeZone: "Asia/Shanghai", maxPosts: 8, agentId: null, model: null };
+export const DEFAULT_RESEARCH_PROMPT = "Write every search query in English only: translate Chinese interests into precise English technical terms before searching, never use Chinese search keywords. For software, game development, tools and open-source topics, actively search GitHub (use site:github.com where supported); prioritize the actual repository, Releases, changelog, README and official documentation or original research over reposts. For other topics, prefer their relevant primary sources; do not force an unrelated GitHub result. Use distinct high-signal queries for different projects, features, versions, releases or recent changes; avoid repeated or near-identical searches and low-value marketing, SEO aggregators and unverified reposts. Within the existing budget, cross-check dates, versions and practical relevance to the interests against the original source and an authoritative corroborating source where useful. Prefer a small set of verifiable, useful findings over filling the quota.";
+const defaults: FeedSettings = { interests: "", researchPrompt: DEFAULT_RESEARCH_PROMPT, enabled: false, times: ["08:00"], timeZone: "Asia/Shanghai", maxPosts: 8, agentId: null, model: null };
 const json = (v: unknown) => JSON.stringify(v);
 function parse<T>(v: unknown): T { if (typeof v !== "string") throw new Error("Invalid Feed storage row"); return JSON.parse(v) as T; }
 
@@ -46,6 +47,7 @@ export class FeedStore {
     state(): InternalState {
         const state = parse<InternalState>(this.db.prepare("SELECT state FROM settings WHERE id=1").get()?.state);
         if(!state||!Array.isArray(state.times)||"time" in state)throw new Error("Unsupported Feed settings format");
+        state.researchPrompt ??= DEFAULT_RESEARCH_PROMPT;
         return state;
     }
     private saveState(s: InternalState): void { this.db.prepare("UPDATE settings SET state=? WHERE id=1").run(json(s)); }
@@ -56,7 +58,7 @@ export class FeedStore {
             const interestChanged = old.interests !== patch.interests;
             const times = normalizeTimes(patch.times);
             const model = patch.model ?? null;
-            const changed = bindingChanged || interestChanged || old.enabled !== patch.enabled || old.maxPosts !== patch.maxPosts ||
+            const changed = bindingChanged || interestChanged || old.researchPrompt !== patch.researchPrompt || old.enabled !== patch.enabled || old.maxPosts !== patch.maxPosts ||
                 old.timeZone !== patch.timeZone || old.model !== model || !sameTimes(old.times, times);
             if (!changed) return { state: old, cancelled: null };
             const active = this.active();

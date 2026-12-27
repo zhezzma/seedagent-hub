@@ -7,8 +7,8 @@ import SessionModelOverrideField from "../../../shared/ui/SessionModelOverrideFi
 import type { HostModelGroup } from "@seedagent/sdk/ui";
 import { plannedTimes } from "./schedule";
 const ctx=useHostContext(),gateway=ctx.api.getBaseUrl();
-interface Draft { interests:string; enabled:boolean; count:number; timeZone:string; maxPosts:number; agentId:string|null; model:string }
-const tab=ref<"daily"|"history">("daily"),status=ref<FeedStatus>(),draft=ref<Draft>(),runs=ref<FeedRun[]>([]);
+interface Draft { interests:string; researchPrompt:string; enabled:boolean; count:number; timeZone:string; maxPosts:number; agentId:string|null; model:string }
+const tab=ref<"daily"|"research"|"history">("daily"),status=ref<FeedStatus>(),draft=ref<Draft>(),runs=ref<FeedRun[]>([]);
 const loading=ref(true),loadingRuns=ref(false),runsLoaded=ref(false),runsError=ref(""),error=ref(""),note=ref(""),noteKind=ref<"info"|"success"|"error"|"warning">("info"),busy=ref(false),cleanupResult=ref<CleanupResult>();
 const dirtyFields=ref(new Set<keyof Draft>());const dirty=computed(()=>dirtyFields.value.size>0);let disposed=false,sequence=0,historySeq=0,off:(()=>void)|undefined;
 const modelGroups=ref<HostModelGroup[]>([]),storedTimes=ref<string[]>([]);
@@ -26,7 +26,7 @@ function apply(value:FeedStatus){
     status.value=value;
     const stored=value.settings.times;
     storedTimes.value=[...stored];
-    const latest:Draft={interests:value.settings.interests,enabled:value.settings.enabled,count:Math.min(24,Math.max(1,stored.length)),timeZone:value.settings.timeZone,maxPosts:value.settings.maxPosts,agentId:value.settings.agentId,model:value.settings.model??""};
+    const latest:Draft={interests:value.settings.interests,researchPrompt:value.settings.researchPrompt,enabled:value.settings.enabled,count:Math.min(24,Math.max(1,stored.length)),timeZone:value.settings.timeZone,maxPosts:value.settings.maxPosts,agentId:value.settings.agentId,model:value.settings.model??""};
     const previous=draft.value;
     if(previous){
         // Untouched fields follow live settings from other devices.
@@ -65,6 +65,7 @@ async function save(){
     const next:Partial<FeedSettings>={};
     const fields=dirtyFields.value;
     if(fields.has("interests")&&d.interests.trim()!==s.settings.interests)next.interests=d.interests.trim();
+    if(fields.has("researchPrompt")&&d.researchPrompt.trim()!==s.settings.researchPrompt)next.researchPrompt=d.researchPrompt.trim();
     if(fields.has("enabled")&&d.enabled!==s.settings.enabled)next.enabled=d.enabled;
     if(fields.has("count")&&d.count!==storedTimes.value.length)next.times=computedTimes.value;
     if(fields.has("timeZone")&&d.timeZone!==s.settings.timeZone)next.timeZone=d.timeZone;
@@ -77,19 +78,19 @@ async function save(){
     try{
         if(resulting.enabled&&(!s.settings.enabled||resulting.agentId!==s.settings.agentId)&&!await researchConfirm(ctx,s,resulting.agentId,true,resulting.model))return;
         if(!current())return;
-        const value=await put<FeedStatus>(ctx,"/settings",next);if(current()){dirtyFields.value.clear();apply(value);noteKind.value="success";note.value=!value.settings.interests.trim()?"设置已保存；未填写兴趣时不会执行研究。":value.settings.enabled?"每日计划已保存；到点才联网研究。":"每日自动更新已暂停，仍可手动更新。";}}
+        const value=await put<FeedStatus>(ctx,"/settings",next);if(current()){++sequence;dirtyFields.value.clear();apply(value);void refresh();noteKind.value="success";note.value=!value.settings.interests.trim()?"设置已保存；未填写兴趣时不会执行研究。":value.settings.enabled?"每日计划已保存；到点才联网研究。":"每日自动更新已暂停，仍可手动更新。";}}
     catch{if(current()){noteKind.value="error";note.value="保存未确认，请重试。";}}
     finally{busy.value=false;}
 }
 async function runNow(){
     const s=status.value;
-    if(!s||!canManage.value||busy.value||s.activeRun)return;
-    if(!s.settings.interests.trim()||!s.settings.agentId){noteKind.value="error";note.value="请先填写兴趣并选择执行 Agent。";return;}
+    if(!s||!canManage.value||busy.value||s.activeRun||!Number.isSafeInteger(s.settingsVersion))return;
+    if(!s.settings.interests.trim()||!s.agents.some(a=>a.id===s.settings.agentId)){noteKind.value="error";note.value="请先填写兴趣并选择执行 Agent。";return;}
     if(!current())return;busy.value=true;note.value="";noteKind.value="info";
     try{
         if(!await researchConfirm(ctx,s,s.settings.agentId,false,s.settings.model)||!current())return;
-        const result=await post<{run:FeedRun;status:FeedStatus}>(ctx,"/refresh");if(!current())return;apply(result.status);noteKind.value="success";note.value="已开始更新动态。";}
-    catch{if(current()){noteKind.value="error";note.value="更新未确认，请查看运行状态后重试。";}}
+        const result=await post<{run:FeedRun;status:FeedStatus}>(ctx,"/refresh",{version:s.settingsVersion});if(!current())return;++sequence;apply(result.status);noteKind.value="success";note.value="已开始更新动态。";}
+    catch(error){if(current()){noteKind.value="error";note.value=error instanceof Error&&error.message.includes("Feed settings changed")?"设置已变化，请重新确认。":"更新未确认，请查看运行状态后重试。";await refresh();}}
     finally{busy.value=false;}
 }
 async function cleanup(){
@@ -117,25 +118,30 @@ async function cancel(){
 }
 onMounted(()=>{
     void refresh();
-    off=ctx.events.on(EVENT,()=>{if(current()&&tab.value==="daily")void refresh();},{replay:false});
+    off=ctx.events.on(EVENT,()=>{if(current()&&tab.value!=="history")void refresh();},{replay:false});
 });
 onBeforeUnmount(()=>{disposed=true;off?.();});
 </script>
 <template>
     <div class="flex min-w-0 flex-col gap-4 text-sm" data-testid="feed-settings">
         <div role="tablist" class="flex flex-wrap gap-1">
-            <button type="button" role="tab" class="btn btn-ghost btn-sm" :class="tab==='daily'?'bg-base-300':'text-base-content/70'" :aria-selected="tab==='daily'" @click="tab='daily'">每日设置</button>
+            <button type="button" role="tab" class="btn btn-ghost btn-sm" :class="tab==='daily'?'bg-base-300':'text-base-content/70'" :aria-selected="tab==='daily'" @click="tab='daily'">运行设置</button>
+            <button v-if="canManage" type="button" role="tab" class="btn btn-ghost btn-sm" :class="tab==='research'?'bg-base-300':'text-base-content/70'" :aria-selected="tab==='research'" @click="tab='research'">研究设置</button>
             <button v-if="canManage" type="button" role="tab" class="btn btn-ghost btn-sm" :class="tab==='history'?'bg-base-300':'text-base-content/70'" :aria-selected="tab==='history'" @click="tab='history'">运行记录</button>
         </div>
-        <div v-if="tab==='daily'" class="flex flex-col gap-5">
+        <div v-if="tab!=='history'" class="flex flex-col gap-5">
             <p v-if="error" role="alert" class="text-error">{{error}} <button type="button" class="link" @click="refresh">重试</button></p>
             <p v-if="note" :role="noteKind==='error'?'alert':'status'" :class="noteKind==='error'?'text-error':'text-base-content/70'">{{note}}</p>
             <div v-if="loading" class="py-10 text-center"><span class="loading loading-spinner loading-sm"/></div>
             <template v-else-if="status&&draft">
                 <p v-if="!canManage" class="alert text-sm">只有所有者可以修改计划、运行任务或清理会话。</p>
-                <section class="flex flex-col gap-3" data-testid="feed-plan">
+                <p v-if="!draft.interests.trim()" class="text-xs text-warning">{{status.blockedReason==='Choose interests before the plan can run.'?'待填写兴趣，暂未安排更新':'未填写兴趣时不会执行研究，设置仍可保存。'}}</p>
+                <section v-if="tab==='research'" class="flex flex-col gap-3" data-testid="feed-research">
                     <label class="flex flex-col gap-1.5"><span class="font-medium">我的兴趣</span><textarea v-model="draft.interests" maxlength="8000" class="textarea textarea-bordered w-full min-h-28 resize-y leading-relaxed" placeholder="例如：关注 Unity 渲染性能，有复现步骤的教程；排除营销和转载。" aria-label="我的兴趣" :disabled="!canManage||busy" @input="changed('interests')"/></label>
-                    <p v-if="!draft.interests.trim()" class="text-xs text-warning">{{status.blockedReason==='Choose interests before the plan can run.'?'待填写兴趣，暂未安排更新':'未填写兴趣时不会执行研究，设置仍可保存。'}}</p>
+                    <label class="flex flex-col gap-1.5"><span class="font-medium">研究搜索提示词</span><textarea v-model="draft.researchPrompt" maxlength="6000" class="textarea textarea-bordered w-full min-h-48 resize-y leading-relaxed" aria-label="研究搜索提示词" :disabled="!canManage||busy" @input="changed('researchPrompt')"/></label>
+                    <div class="flex flex-wrap items-center justify-between gap-2"><p class="text-xs text-base-content/60">自定义搜索方向和筛选策略；清空后使用默认提示词。</p><button v-if="status.defaultResearchPrompt!==undefined" type="button" class="btn btn-ghost btn-sm" :disabled="busy||draft.researchPrompt===status.defaultResearchPrompt" @click="draft.researchPrompt=status.defaultResearchPrompt;changed('researchPrompt')">恢复默认</button></div>
+                </section>
+                <section v-else class="flex flex-col gap-3" data-testid="feed-plan">
                     <label class="flex flex-col gap-1.5">执行 Agent<select v-model="draft.agentId" class="select select-sm select-bordered w-full" :disabled="!canManage||busy" @change="changed('agentId')"><option :value="null">选择已有 Agent</option><option v-for="a in status.agents" :key="a.id" :value="a.id">{{a.name}}</option></select></label>
                     <SessionModelOverrideField v-model="draft.model" :models="modelGroups" :allow-empty="true" empty-label="跟随 Agent 默认模型" label="会话模型" hint="不选则使用 Agent 默认模型。" :disabled="!canManage||busy" @update:model-value="changed('model')"/>
                     <label class="flex items-center justify-between gap-3"><span class="font-semibold">每日更新</span><input v-model="draft.enabled" type="checkbox" role="switch" class="toggle toggle-sm shrink-0" aria-label="每日更新" :disabled="!canManage||busy" @change="changed('enabled')"/></label>
@@ -149,19 +155,19 @@ onBeforeUnmount(()=>{disposed=true;off?.();});
                     <p class="text-xs leading-relaxed text-base-content/60">研究沿用所选 Agent 的授权工具，会消耗模型和搜索额度。</p>
                     <p v-if="status.nextRunAt" class="text-xs text-base-content/60">下一次执行：{{datetime(status.nextRunAt,status.settings.timeZone)}}</p>
                     <p v-if="status.blockedReason&&status.blockedReason!=='Choose interests before the plan can run.'" class="text-xs text-warning">{{status.blockedReason}}</p>
-                    <div v-if="canManage" class="flex justify-end"><button type="button" class="btn btn-primary btn-sm" :disabled="!canSave" @click="save">保存设置</button></div>
                 </section>
-                <section class="flex flex-col gap-2" data-testid="feed-run-state">
+                <div v-if="canManage" class="flex justify-end"><button type="button" class="btn btn-primary btn-sm" :disabled="!canSave" @click="save">保存设置</button></div>
+                <section v-if="tab==='daily'" class="flex flex-col gap-2" data-testid="feed-run-state">
                     <h3 class="font-semibold">运行状态</h3>
                     <p>{{status.activeRun?"正在更新动态…":runSummary(status.lastRun)}}</p>
                     <p v-if="status.lastRun?.message" class="text-xs text-base-content/70 break-words">{{status.lastRun.message}}</p>
                     <p v-if="status.lastSuccessAt" class="text-xs text-base-content/60">上次成功：{{datetime(status.lastSuccessAt,status.settings.timeZone)}}</p>
                     <div v-if="canManage" class="flex flex-wrap gap-2">
-                        <button type="button" class="btn btn-sm btn-primary" :disabled="busy||!!status.activeRun||!status.settings.interests.trim()||!status.settings.agentId" @click="runNow">更新动态</button>
+                        <button type="button" class="btn btn-sm btn-primary" :disabled="busy||!!status.activeRun||!Number.isSafeInteger(status.settingsVersion)||!status.settings.interests.trim()||!status.agents.some(a=>a.id===status.settings.agentId)" @click="runNow">更新动态</button>
                         <button v-if="status.activeRun" type="button" class="btn btn-sm btn-ghost" :disabled="busy" @click="cancel">取消本次更新</button>
                     </div>
                 </section>
-                <section class="flex flex-col gap-3" data-testid="feed-cleanup">
+                <section v-if="tab==='daily'" class="flex flex-col gap-3" data-testid="feed-cleanup">
                     <h3 class="flex items-center gap-2 font-semibold"><TrashIcon class="w-4 h-4"/>会话管理</h3>
                     <p class="text-xs leading-relaxed text-base-content/70">清理动态自己创建的旧会话，移入回收站，不会清空已发布动态、收藏、兴趣和每日计划。不会清理普通聊天或其他扩展会话。</p>
                     <p v-if="status.activeRun" class="text-xs text-warning">正在更新，请等本轮结束后再清理。</p>

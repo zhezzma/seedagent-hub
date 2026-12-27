@@ -6,11 +6,11 @@ import { useHostContext } from "@seedagent/sdk/ui";
 import FeedImage from "./FeedImage.vue";
 import { presentPosts } from "./presentation";
 import { appendPosts, reloadPostRange, partitionRefresh } from "./paging";
-import { EVENT, get, put, post, del, publicationDate, relativeTime, safeHttps, runSummary, type FeedChanged, type FeedStatus, type FeedPost, type PostPage } from "./api";
+import { EVENT, get, put, post, del, publicationDate, relativeTime, safeHttps, researchConfirm, type FeedChanged, type FeedStatus, type FeedPost, type PostPage } from "./api";
 const props=defineProps<{routeActive?:boolean;headerTarget?:string}>();
 const ctx=useHostContext(),gateway=ctx.api.getBaseUrl();
 const status=ref<FeedStatus>(),posts=ref<FeedPost[]>([]),nextCursor=ref<string|null>(null),onlySaved=ref(false);
-const loadingPosts=ref(true),loadingMore=ref(false),refreshing=ref(false),busy=ref(false),fail=ref(""),postsFail=ref(""),pendingNew=ref<FeedPost[]>([]);
+const loadingPosts=ref(true),loadingMore=ref(false),busy=ref(false),fail=ref(""),postsFail=ref(""),pendingNew=ref<FeedPost[]>([]);
 const favoriteBusy=ref(new Set<string>());
 let restored=false;
 const scroller=ref<HTMLElement>(),readingDialog=ref<HTMLDialogElement>();
@@ -18,6 +18,7 @@ const now=ref(Date.now());
 const active=computed(()=>props.routeActive!==false);
 const canManage=computed(()=>status.value?.canManage===true);
 const currentRun=computed(()=>status.value?.activeRun??null);
+const canUpdate=computed(()=>canManage.value&&!busy.value&&!currentRun.value&&Number.isSafeInteger(status.value?.settingsVersion)&&!!status.value?.settings.interests.trim()&&!!status.value?.agents.some(a=>a.id===status.value?.settings.agentId));
 const headerReady=computed(()=>Boolean(props.headerTarget&&ctx.ui.hasHeaderSlot()));
 const theme=ref(ctx.env.get().theme);
 const expanded=ref(new Set<string>()),infoOpen=ref(new Set<string>()),menuFor=ref<string|null>(null);
@@ -49,7 +50,7 @@ function saveReading(){reading.value={...readingDraft.value};try{localStorage.se
 async function refreshStatus(){
     const ticket=++seq;
     try{const result=await get<FeedStatus>(ctx,"/status");if(!current()||ticket!==seq)return;status.value=result;fail.value="";return result;}
-    catch{if(current()&&ticket===seq)fail.value="无法读取动态状态，请刷新重试。";}
+    catch{if(current()&&ticket===seq)fail.value="无法读取动态状态，请重试。";}
 }
 function query(after?:string|null){const q=new URLSearchParams({limit:"20"});if(onlySaved.value)q.set("favorite","true");if(after)q.set("before",after);return "/posts?"+q.toString();}
 async function loadPosts(mode:"replace"|"refresh"|"more"="replace"){
@@ -118,16 +119,14 @@ async function invalidate(postsChanged=false){
 }
 function startTimer(){if(interval)return;interval=setInterval(()=>{now.value=Date.now();if(currentRun.value&&current())void invalidate();},2500);}
 function stopTimer(){clearInterval(interval);interval=undefined;}
-async function refreshPage(){
-    if(refreshing.value)return;
-    refreshing.value=true;
-    try{await Promise.all([refreshStatus(),loadPosts("refresh")]);}
-    finally{refreshing.value=false;}
-}
-async function cancelRun(){
-    if(!currentRun.value||busy.value||!canManage.value)return;busy.value=true;
-    try{const result=await post<FeedStatus>(ctx,"/cancel");if(current())status.value=result;}
-    catch{if(current()){ctx.ui.toast.error("取消未确认，请刷新查看状态。");await refreshStatus();}}
+async function runNow(){
+    const s=status.value;
+    if(!s||!canUpdate.value||!current())return;
+    busy.value=true;
+    try{
+        if(!await researchConfirm(ctx,s,s.settings.agentId,false,s.settings.model)||!current())return;
+        const result=await post<{status:FeedStatus}>(ctx,"/refresh",{version:s.settingsVersion});if(current()){++seq;status.value=result.status;}
+    }catch(error){if(current()){ctx.ui.toast.error(error instanceof Error&&error.message.includes("Feed settings changed")?"设置已变化，请重新确认。":"更新未确认，请查看运行状态后重试。");await refreshStatus();}}
     finally{busy.value=false;}
 }
 async function favorite(item:FeedPost){
@@ -167,27 +166,19 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
         <Teleport v-if="active" :to="headerReady?headerTarget!:'body'" :disabled="!headerReady">
             <div class="feed-tools" :class="{'tools-inline':!headerReady}" data-testid="feed-tools">
                 <button type="button" class="btn btn-ghost btn-circle btn-xs text-base-content" :aria-pressed="onlySaved" aria-label="收藏" :title="onlySaved?'返回全部动态':'收藏'" @click="toggleSaved"><HeartSolidIcon v-if="onlySaved" class="w-5 h-5 is-selected"/><HeartIcon v-else class="w-5 h-5"/></button>
-                <button type="button" class="btn btn-ghost btn-circle btn-xs text-base-content" aria-label="刷新" title="刷新" :disabled="refreshing" @click="refreshPage"><ArrowPathIcon class="w-5 h-5" :class="{'animate-spin':refreshing}"/></button>
+                <button type="button" class="btn btn-ghost btn-circle btn-xs text-base-content" aria-label="更新动态" :title="status?.blockedReason??(currentRun?'正在更新动态':'更新动态')" :disabled="!canUpdate" :aria-busy="busy||!!currentRun" @click="runNow"><ArrowPathIcon class="w-5 h-5" :class="{'animate-spin':busy||!!currentRun}"/></button>
                 <button type="button" class="btn btn-ghost btn-circle btn-xs text-base-content" aria-label="阅读设置" title="阅读设置" @click="openReading"><AdjustmentsHorizontalIcon class="w-5 h-5"/></button>
             </div>
         </Teleport>
         <div class="feed-column" :class="['font-'+reading.fontSize,{'tight':reading.spacing==='tight'}]">
             <p v-if="fail" role="alert" class="text-sm text-error mt-3">{{fail}} <button class="link" @click="refreshStatus">重试</button></p>
-            <div v-if="!onlySaved&&(currentRun||status?.lastRun)" class="statusline" :class="{'is-running':!!currentRun}" data-testid="feed-status-summary" aria-live="polite">
-                <template v-if="currentRun">
-                    <span class="loading loading-spinner loading-xs"/>
-                    <span>正在更新动态…</span>
-                    <button v-if="canManage" type="button" class="status-cancel" :disabled="busy" aria-label="取消更新" title="取消更新" @click="cancelRun"><XMarkIcon class="w-4 h-4"/></button>
-                </template>
-                <span v-else>{{runSummary(status?.lastRun)}}</span>
-            </div>
-            <button v-if="pendingNew.length" class="btn btn-sm btn-outline my-3 w-full" @click="showNew">有新动态 · 点击查看</button>
+            <button v-if="pendingNew.length" class="btn btn-sm btn-outline my-3 w-full" @click="showNew">新动态</button>
             <div v-if="loadingPosts" class="text-center py-14"><span class="loading loading-spinner"/></div>
             <p v-else-if="postsFail" role="alert" class="py-8 text-center text-base-content/70">{{postsFail}} <button class="link" @click="loadPosts('refresh')">重试</button></p>
             <div v-else-if="!posts.length" class="empty">
                 <p class="font-medium">{{onlySaved?"暂无收藏":"暂无动态"}}</p>
-                <p class="text-sm mt-2 opacity-70">{{onlySaved?"收藏后可在这里查看。":status?.settings.interests?"点刷新可查看最新动态；更新动态请在扩展设置页操作。":canManage?"请在 Feed 扩展设置中填写兴趣。":"等待所有者配置兴趣。"}}</p>
-                <button v-if="!onlySaved&&canManage&&status?.settings.interests" class="btn btn-sm mt-4" @click="refreshPage">刷新</button>
+                <p class="text-sm mt-2 opacity-70">{{onlySaved?"收藏后可在这里查看。":status?.settings.interests?"点击更新动态获取最新内容。":canManage?"请在 Feed 扩展设置中填写兴趣。":"等待所有者配置兴趣。"}}</p>
+                <button v-if="!onlySaved&&canManage&&status?.settings.interests" class="btn btn-sm mt-4" :disabled="!canUpdate" @click="runNow">更新动态</button>
             </div>
             <div v-if="posts.length" data-testid="feed-post-list">
                 <article v-for="{item,url,icon,color,shortened,copy} in entries" :key="item.id" class="feed-post" :data-post-id="item.id">
@@ -240,21 +231,16 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
 .tools-inline{display:flex;align-items:center;justify-content:flex-end;gap:2px;padding:8px 16px 0;}
 .post-action:disabled{opacity:.46;cursor:default;}
 .post-action:focus{outline:none;}
-.statusline{display:flex;align-items:center;gap:8px;min-height:18px;margin:8px 0 0;color:var(--feed-muted);font-size:12px;line-height:1.35;}
-.statusline.is-running{justify-content:center;}
-.status-cancel{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:999px;color:inherit;opacity:.75;}
-.status-cancel:hover{opacity:1;background:color-mix(in srgb,var(--feed-ink) 10%,transparent);}
-.status-cancel:disabled{opacity:.4;}
 .feed-post{display:grid;grid-template-columns:42px minmax(0,1fr);gap:14px;padding:20px 0 12px;border-bottom:1px solid color-mix(in srgb,var(--feed-ink) 13%,transparent);}
 .source-mark{display:grid;place-items:center;width:38px;height:38px;margin-top:2px;border-radius:12px;color:#f5f5f5;}
-.post-title{margin:0 0 4px;font-size:19px;font-weight:720;line-height:1.27;}
-.post-copy{font-size:17px;line-height:1.42;white-space:pre-wrap;}
+.post-title{margin:0 0 4px;font-size:17px;font-weight:720;line-height:1.27;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;overflow:hidden;}
+.post-copy{font-size:15px;line-height:1.42;white-space:pre-wrap;}
 .expand-link{margin-inline-start:.4em;white-space:nowrap;color:var(--feed-link);text-decoration:underline;text-underline-offset:2px;}
 .post-reason{margin-top:10px;padding-top:10px;border-top:1px solid color-mix(in srgb,var(--feed-ink) 13%,transparent);display:flex;flex-direction:column;gap:6px;}
 .reason-head{display:flex;align-items:center;justify-content:space-between;gap:8px;}
-.reason-title{margin:0;font-size:15px;font-weight:700;line-height:1.35;}
-.reason-text{margin:0;font-size:15px;line-height:1.55;color:var(--feed-muted);}
-.reason-date{margin:0;font-size:13px;color:var(--feed-muted);opacity:.85;}
+.reason-title{margin:0;font-size:14px;font-weight:700;line-height:1.35;}
+.reason-text{margin:0;font-size:14px;line-height:1.55;color:var(--feed-muted);}
+.reason-date{margin:0;font-size:12px;color:var(--feed-muted);opacity:.85;}
 .more-menu{position:relative;flex:none;}
 .more-button{display:grid;place-items:center;width:32px;height:32px;border-radius:999px;cursor:pointer;color:var(--feed-muted);}
 .more-button:focus{outline:none;}
@@ -268,12 +254,12 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
 .post-action{display:flex;flex:none;align-items:center;justify-content:center;gap:6px;min-width:34px;min-height:40px;border-radius:10px;}
 .post-action:first-child{justify-content:flex-start;}
 .post-action:last-child{justify-content:flex-end;}
-.discuss-action{padding-inline:5px;font-size:14px;font-weight:650;white-space:nowrap;}
+.discuss-action{padding-inline:5px;font-size:13px;font-weight:650;white-space:nowrap;}
 .post-time{margin-inline-start:auto;font-size:12px;line-height:1.2;text-align:end;color:var(--feed-muted);}
 .is-selected{color:#e5484d !important;}
 .empty{text-align:center;padding:64px 4px;color:var(--feed-muted);}
-.font-small .post-copy{font-size:15px}.font-small .post-title{font-size:17px}
-.font-large .post-copy{font-size:19px}.font-large .post-title{font-size:22px}
+.font-small .post-copy{font-size:13px}.font-small .post-title{font-size:15px}
+.font-large .post-copy{font-size:17px}.font-large .post-title{font-size:20px}
 .tight .feed-post{padding-block:14px 7px}.tight .post-copy{line-height:1.34}
 .feed-dialog{box-sizing:border-box;width:min(460px,calc(100vw - 32px));max-height:90dvh;overflow:auto;border-radius:18px;padding:20px;margin:auto;border:1px solid var(--color-base-300);}
 .feed-dialog::backdrop{background:#0009;}
@@ -281,7 +267,6 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
 @media(max-width:600px){
     .feed-column{--feed-gutter:16px;padding-top:10px;}
     .feed-post{grid-template-columns:40px minmax(0,1fr);gap:14px;margin-inline:calc(-1 * var(--feed-gutter));padding-inline:var(--feed-gutter);}
-    .post-title{font-size:18px;}
     .feed-dialog{padding:16px;}
 }
 </style>

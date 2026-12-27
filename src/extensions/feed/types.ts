@@ -2,6 +2,7 @@ export type FeedReadImage = { sourceUrl: string; contentType: string; base64: st
 
 export interface FeedSettings {
     interests: string;
+    researchPrompt: string;
     enabled: boolean;
     times: string[];
     timeZone: string;

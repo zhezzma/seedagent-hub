@@ -11,7 +11,8 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { Type } from "typebox";
 import { decodeSessionId, encodeSessionId, type ExtensionContext, type ScheduledInput, type ScheduledInputIdentity, type ScheduledInputQuery } from "@seedagent/sdk";
 import { FeedService } from "../../../src/extensions/feed/service.js";
-import { FeedStore } from "../../../src/extensions/feed/store.js";
+import { createFeedRoutes } from "../../../src/extensions/feed/feed-routes.js";
+import { DEFAULT_RESEARCH_PROMPT, FeedStore } from "../../../src/extensions/feed/store.js";
 import { createWakeTask, installReconciliation } from "../../../src/extensions/feed/wake.js";
 
 const day = 86_400_000;
@@ -32,7 +33,7 @@ const quote="Two real examples prove a measured performance gain.";
 const busy=new Set<string>();
 const ctx={
     id:"feed", agents:{list:()=>["main","other"],load:()=>({name:"Example"}),isExtensionDisabled:(id:string)=>id===disabled,getDisplayName:(id:string)=>id},
-    host:{isShuttingDown:()=>false,contracts:{
+    host:{isShuttingDown:()=>false,authPrincipal:(req:Request)=>req.headers.get("x-fixture")==="owner"?{kind:"owner" as const}:undefined,contracts:{
         resolveToolsForCapability:async(cap:string,agentId:string)=>cap==="public-web-search"&&!(disabled==="fixture-search-provider"&&agentId==="main")?["fixture_search","alternate_search"]:[],
         toolsForCapability:(capability:string,opts?:{agentId?:string;availableToolNames?:ReadonlySet<string>;selectedExtensions?:readonly {name:string;tools:{name:string}[]}[]})=>{
             const names=capability==="public-web-search"&&opts?.agentId&&!(disabled==="fixture-search-provider"&&opts.agentId==="main")
@@ -139,13 +140,14 @@ afterEach(async()=>{
 });
 
 it("saves an enabled empty-interest plan without a clock or model run, survives restart, then schedules only after interests are set",async()=>{
-    await service.updateSettings({agentId:"main",enabled:true,times:["08:00","12:00"],model:"faux/faux-2"});
-    expect(store.state()).toMatchObject({enabled:true,interests:"",agentId:"main",model:"faux/faux-2",times:["08:00","12:00"],nextRunAt:null,clockSessionId:null,sessionId:null});
+    const custom = "Search English primary source release notes for a fixture topic.";
+    await service.updateSettings({agentId:"main",enabled:true,times:["08:00","12:00"],model:"faux/faux-2",researchPrompt:custom});
+    expect(store.state()).toMatchObject({enabled:true,interests:"",agentId:"main",model:"faux/faux-2",times:["08:00","12:00"],nextRunAt:null,clockSessionId:null,sessionId:null,researchPrompt:custom});
     expect((await service.status(true)).blockedReason).toBe("Choose interests before the plan can run.");
-    await expect(service.refresh()).rejects.toThrow("Choose interests before updating.");
+    await expect(service.refresh(store.state().version)).rejects.toThrow("Choose interests before updating.");
     expect(await tasks()).toEqual([]);
     await close();now=deadline+1000;await open();
-    expect(store.state()).toMatchObject({enabled:true,nextRunAt:null,clockSessionId:null});
+    expect(store.state()).toMatchObject({enabled:true,nextRunAt:null,clockSessionId:null,researchPrompt:custom});
     expect(await tasks()).toEqual([]);expect(admissions).toEqual([]);expect(modelCalls).toEqual([]);
     await service.updateSettings({interests:"fixture topic"});
     expect((await service.status(true)).blockedReason).toBeUndefined();
@@ -155,6 +157,11 @@ it("saves an enabled empty-interest plan without a clock or model run, survives 
     await wait(()=>store.latest()?.status==="success");
     expect(admissions).toHaveLength(1);
     expect(modelCalls).toEqual(["faux-2","faux-2"]);
+    expect(scheduledInputs[0]!.content).toContain(custom);
+    expect(scheduledInputs[0]!.content).not.toContain(DEFAULT_RESEARCH_PROMPT);
+    expect(scheduledInputs[0]!.content).toContain("Fixed requirements: Open promising originals with feed_read");
+    expect(scheduledInputs[0]!.content).toContain("Submit exactly one batch with feed_submit");
+    expect(scheduledInputs[0]!.content).toContain("short exact quotes copied verbatim");
 });
 
 it("clearing interests pauses an existing enabled wake without changing the saved preference",async()=>{
@@ -187,6 +194,18 @@ it("restores one sleeping native wake and publishes once, then sleeps at the nex
     expect(admissions).toHaveLength(1);
     expect(scheduledInputs).toEqual([expect.objectContaining({requestId:admissions[0],model:{provider:"faux",modelId:"faux-1"},
         source:{kind:"schedule",id:admissions[0],title:"动态"}})]);
+    const researchPrompt = scheduledInputs[0]!.content;
+    expect(researchPrompt).toContain("every search query in English only");
+    expect(researchPrompt).toContain("never use Chinese search keywords");
+    expect(researchPrompt).toContain("actively search GitHub");
+    expect(researchPrompt).toContain("Releases, changelog, README and official documentation");
+    expect(researchPrompt).toContain("do not force an unrelated GitHub result");
+    expect(researchPrompt).toContain("avoid repeated or near-identical searches");
+    expect(researchPrompt).toContain("cross-check dates, versions and practical relevance");
+    expect(researchPrompt).toContain("Open promising originals with feed_read");
+    expect(researchPrompt).toContain("search snippets never count as proof");
+    expect(researchPrompt).toContain("short Chinese title, summary and reason to read");
+    expect(researchPrompt).toContain("short exact quotes copied verbatim");
     expect(store.latest()?.status,JSON.stringify(store.latest())).toBe("success");
     expect(store.posts(5).posts).toHaveLength(1);
     await service.updateSettings({enabled:false});
@@ -210,11 +229,24 @@ it("keeps an unstamped pre-upgrade root for manual cleanup when the next schedul
     }finally{deleted.mockRestore();}
 });
 
+it("rejects a stale manual confirmation before a native run, using the already existing settings version",async()=>{
+    await service.updateSettings({agentId:"main",interests:"fixture topic",enabled:false});
+    const confirmed=store.state().version;
+    await service.updateSettings({researchPrompt:"Use a different fixture strategy."});
+    expect(store.state().version).not.toBe(confirmed);
+    const app=createFeedRoutes(service);
+    const request=(version:number)=>app.request("/refresh",{method:"POST",headers:{"x-fixture":"owner","content-type":"application/json"},body:JSON.stringify({version})});
+    const stale=await request(confirmed);expect(stale.status).toBe(400);expect(await stale.text()).toContain("Feed settings changed; confirm again.");
+    expect(store.runs()).toEqual([]);expect(admissions).toEqual([]);expect(modelCalls).toEqual([]);
+    const accepted=await request(store.state().version);expect(accepted.status).toBe(200);const run=(await accepted.json()).payload.run;
+    await wait(()=>store.run(run.id)?.status==="success");
+    expect(admissions).toEqual([run.id]);
+});
 it("shares a manual refresh that is still in flight at the deadline and advances that slot",async()=>{
     await enable();await wait(()=>sleeping(deadline));
     holdReceipt=Promise.withResolvers<void>();
-    const run=await service.refresh();
-    expect((await service.refresh()).id).toBe(run.id);
+    const run=await service.refresh(store.state().version);
+    expect((await service.refresh(store.state().version)).id).toBe(run.id);
     await wait(()=>store.staged(run.id)!==null);
     now=deadline;
     await wait(()=>store.state().nextRunAt===deadline+day);
@@ -225,10 +257,10 @@ it("shares a manual refresh that is still in flight at the deadline and advances
 });
 
 it("a manual refresh can claim an already-due slot before the native wake gets CPU",async()=>{
-    const s=store.saveSettings({agentId:"main",interests:"a topic",enabled:true,times:["08:00"],timeZone:"Asia/Shanghai",maxPosts:8},deadline).state;
+    const s=store.saveSettings({agentId:"main",interests:"a topic",enabled:true,researchPrompt:DEFAULT_RESEARCH_PROMPT,times:["08:00"],timeZone:"Asia/Shanghai",maxPosts:8},deadline).state;
     expect(s.sessionId).toBeNull();
     now=deadline;
-    const run=await service.refresh();
+    const run=await service.refresh(store.state().version);
     await wait(()=>store.latest()?.status==="success");
     expect(store.state().nextRunAt).toBe(deadline+day);
     expect(admissions).toEqual([run.id]);
@@ -248,14 +280,14 @@ it("permissions lost before the deadline pause the plan, and the owner can save 
 
 it("restores the inherited host default after a manual override on the same native research root",async()=>{
     await service.updateSettings({agentId:"main",interests:"topic",enabled:false,model:"faux/faux-2"});
-    const first=await service.refresh();
+    const first=await service.refresh(store.state().version);
     await wait(()=>store.run(first.id)?.status==="success");
     expect(scheduledInputs[0]).toMatchObject({source:{kind:"manual"},model:{provider:"faux",modelId:"faux-2"}});
     expect(modelCalls).toEqual(["faux-2","faux-2"]);
     const root=store.state().sessionId;
     modelCalls=[];
     await service.updateSettings({model:null});
-    const second=await service.refresh();
+    const second=await service.refresh(store.state().version);
     await wait(()=>["success","no-results"].includes(store.run(second.id)?.status??""));
     expect(store.state().sessionId).toBe(root);
     expect(scheduledInputs[1]).toMatchObject({source:{kind:"manual"},model:{provider:"faux",modelId:"faux-1"}});
@@ -282,10 +314,10 @@ it("restores the inherited host default after a scheduled override on the same n
 it("settles a cancelled old run before refreshing new interests",async()=>{
     await enable();
     holdReceipt=Promise.withResolvers<void>();
-    const old=await service.refresh();
+    const old=await service.refresh(store.state().version);
     await wait(()=>store.staged(old.id)!==null);
     await service.updateSettings({interests:"a different topic"});
-    const next=await service.refresh();
+    const next=await service.refresh(store.state().version);
     await wait(()=>store.run(next.id)?.status==="success");
     expect(next.id).not.toBe(old.id);
     expect(store.run(old.id)?.status).toBe("cancelled");
@@ -372,7 +404,7 @@ it("coalesces slots crossed while a run is in flight and resumes at the followin
     await wait(() => sleeping(deadline));
     now = deadline - 1000;
     holdReceipt = Promise.withResolvers<void>();
-    const run = await service.refresh();
+    const run = await service.refresh(store.state().version);
     await wait(() => store.staged(run.id) !== null);
     now = deadline;
     await wait(() => store.state().nextRunAt === deadline + 4 * hour);
@@ -393,7 +425,7 @@ it("shares a manual refresh across the first of several slots and advances to th
     await enableAt(["08:00", "12:00"]);
     await wait(() => sleeping(deadline));
     holdReceipt = Promise.withResolvers<void>();
-    const run = await service.refresh();
+    const run = await service.refresh(store.state().version);
     await wait(() => store.staged(run.id) !== null);
     now = deadline;
     await wait(() => store.state().nextRunAt === deadline + 4 * hour);
@@ -459,7 +491,7 @@ it("cleanup clears the research reference and retains only the same schedule wak
     await enable();await wait(()=>sleeping(deadline));
     const anchor=store.state().clockSessionId,taskId=(await tasks())[0]!.id;
     expect(store.state().sessionId).toBeNull();
-    const manual=await service.refresh();await wait(()=>store.run(manual.id)?.status==="success");
+    const manual=await service.refresh(store.state().version);await wait(()=>store.run(manual.id)?.status==="success");
     const old=store.state().sessionId;
     const preview=await service.cleanupPreview();expect(preview.eligible).toEqual([{id:old,agentId:"main"}]);
     expect(await service.cleanup(preview.confirmation)).toMatchObject({removed:1,failed:0});
@@ -486,7 +518,7 @@ it("rejects a submit from any unrelated conversation and refuses staged-only rec
 it("clears retired clock and confirmed research ledger rows when the host says they are already missing",async()=>{
     await enable();await wait(()=>sleeping(deadline));
     const oldClock=store.state().clockSessionId!;
-    const run=await service.refresh();await wait(()=>store.run(run.id)?.status==="success");
+    const run=await service.refresh(store.state().version);await wait(()=>store.run(run.id)?.status==="success");
     const oldRoot=store.state().sessionId!;
     store.detach([oldRoot]);
     origins.delete(oldClock);origins.delete(oldRoot);
@@ -506,7 +538,7 @@ it("emits state-only events before research and a posts-changed event only after
         await service.updateSettings({agentId:"main",interests:"fixture topic"});
         expect(events.mock.calls.every(([event]:any)=>event.data.postsChanged===false)).toBe(true);
         holdReceipt=Promise.withResolvers<void>();
-        const run=await service.refresh();
+        const run=await service.refresh(store.state().version);
         await wait(()=>store.staged(run.id)!==null);
         expect(events.mock.calls.every(([event]:any)=>event.data.postsChanged===false)).toBe(true);
         holdReceipt.resolve();
@@ -519,7 +551,7 @@ it("emits state-only events before research and a posts-changed event only after
 it("retiring a clock by rebinding Agent never removes the normal or prior research root",async()=>{
     await enable();await wait(()=>sleeping(deadline));
     const mainClock=store.state().clockSessionId!;
-    const run=await service.refresh();await wait(()=>store.run(run.id)?.status==="success");
+    const run=await service.refresh(store.state().version);await wait(()=>store.run(run.id)?.status==="success");
     const previousResearch=store.state().sessionId!;
     await service.updateSettings({agentId:"other"});
     await wait(()=>sleeping(deadline));

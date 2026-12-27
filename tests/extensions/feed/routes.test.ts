@@ -60,6 +60,13 @@ describe("Feed REST boundary",()=>{
         const get=(path:string,fixture="owner",method="GET",body?:unknown)=>app.request(path,{method,headers:{"x-fixture":fixture,...(body?{"content-type":"application/json"}:{})},...(body?{body:JSON.stringify(body)}:{})});
         try{
             const initial=await (await get("/status")).json();expect(initial.payload.settings.interests).toBe("");expect(initial.payload.canManage).toBe(true);
+            expect(initial.payload.settings.researchPrompt).toBe(initial.payload.defaultResearchPrompt);expect(initial.payload.settingsVersion).toBe(db.state().version);expect((await get("/refresh","owner","POST",{})).status).toBe(400);
+            const custom = "Prefer original fixture release notes.";
+            expect((await (await get("/settings","owner","PUT",{researchPrompt:custom})).json()).payload.settings.researchPrompt).toBe(custom);
+            expect(db.state().interests).toBe("");
+            expect(db.runs()).toEqual([]);
+            expect((await get("/settings","owner","PUT",{researchPrompt:7})).status).toBe(400);
+            expect((await get("/settings","owner","PUT",{researchPrompt:"x".repeat(6001)})).status).toBe(400);
             expect((await get("/status","none")).status).toBe(401);
             const waiting=await get("/settings","owner","PUT",{enabled:true,agentId:"main",times:["08:00","12:00"],model:"fixture/model"});
             expect(waiting.status).toBe(200);
@@ -71,7 +78,10 @@ describe("Feed REST boundary",()=>{
             const save=await get("/settings","owner","PUT",{interests:"A private topic",agentId:"main",enabled:false});
             expect(save.status).toBe(200);expect((await save.json()).payload.settings.interests).toBe("A private topic");
             expect(notify).toHaveBeenCalled();
-            const device=await (await get("/status","device")).json();expect(device.payload.settings.interests).toBe("");expect(device.payload.canManage).toBe(false);
+            const device=await (await get("/status","device")).json();expect(device.payload.settings.interests).toBe("");expect(device.payload.settings.researchPrompt).toBe("");expect(device.payload).not.toHaveProperty("defaultResearchPrompt");expect(device.payload).not.toHaveProperty("settingsVersion");expect(device.payload.canManage).toBe(false);
+            const reset=(await (await get("/settings","owner","PUT",{researchPrompt:"  "})).json()).payload;
+            expect(reset.settings.researchPrompt).toBe(reset.defaultResearchPrompt);
+            expect(db.runs()).toEqual([]);
             for(const [path,method] of [["/settings","PUT"],["/refresh","POST"],["/cancel","POST"],["/cleanup","POST"],["/posts/abc/favorite","PUT"]])expect((await get(path!,"device",method!,{})).status).toBe(403);
             expect((await get("/cleanup/preview","device")).status).toBe(403);
             expect((await get("/posts","device")).status).toBe(200);

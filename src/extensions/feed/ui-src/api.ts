@@ -1,10 +1,10 @@
 import type { ExtensionHostContext } from "@seedagent/sdk/ui";
 export type RunState="claimed"|"running"|"success"|"no-results"|"partial"|"failed"|"cancelled";
-export interface FeedSettings { interests:string; enabled:boolean; times:string[]; timeZone:string; maxPosts:number; agentId:string|null; model:string|null; }
+export interface FeedSettings { interests:string; researchPrompt:string; enabled:boolean; times:string[]; timeZone:string; maxPosts:number; agentId:string|null; model:string|null; }
 export interface ModelGroup { provider:string; models:{id:string;name:string}[]; }
 export interface FeedRun { id:string; status:RunState; trigger:"manual"|"scheduled"; startedAt:number; finishedAt:number|null; publishedCount:number; message?:string; }
 export interface FeedAgent { id:string; name:string; }
-export interface FeedStatus { settings:FeedSettings; activeRun:FeedRun|null; lastRun:FeedRun|null; nextRunAt:number|null; lastSuccessAt:number|null; agents:FeedAgent[]; blockedReason?:string; canManage:boolean; }
+export interface FeedStatus { settings:FeedSettings; defaultResearchPrompt?:string; settingsVersion?:number; activeRun:FeedRun|null; lastRun:FeedRun|null; nextRunAt:number|null; lastSuccessAt:number|null; agents:FeedAgent[]; blockedReason?:string; canManage:boolean; }
 export interface FeedPost { id:string; title:string; summary:string; reason:string; url:string; source:string; publishedAt:number|null; dateOnly:boolean; collectedAt:number; favorite:boolean; images?:{credit?:string}[]; }
 export interface PostPage { posts:FeedPost[]; nextCursor:string|null; }
 export interface CleanupPreview { count:number; agents:{id:string;name:string;count:number}[]; skipped:{sessionId:string;reason:string}[]; confirmation:string; }

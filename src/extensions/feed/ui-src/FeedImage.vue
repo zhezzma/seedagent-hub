@@ -52,7 +52,7 @@ onBeforeUnmount(()=>{observer?.disconnect();controller.abort();release();});
 .feed-image:has(img){margin-top:11px;}
 .image-row{display:flex;gap:10px;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch;padding-bottom:2px;}
 .image-row::-webkit-scrollbar{display:none;}
-.image-item{flex:0 0 auto;width:clamp(150px,47vw,240px);aspect-ratio:1/1;overflow:hidden;border-radius:12px;background:var(--color-base-200);}
+.image-item{flex:0 0 auto;width:clamp(120px,37vw,190px);aspect-ratio:1/1;overflow:hidden;border-radius:12px;background:var(--color-base-200);}
 .image-item img{display:block;width:100%;height:100%;object-fit:cover;}
 .image-item:focus-visible{outline:2px solid currentColor;outline-offset:2px;}
 .image-credit{margin:4px 1px 0;font-size:11px;line-height:1.3;opacity:.7;}

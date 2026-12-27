@@ -25,7 +25,9 @@ export function createFeedRoutes(service:FeedService):Hono{
     });
     app.post("/refresh",async c=>{
         if(!canManage(c))return fail(c,"Owner required",403);
-        const run=await service.refresh();return reply(c,{run,status:await service.status(true)});
+        const b=body(await c.req.json());
+        if(typeof b.version!=="number"||!Number.isSafeInteger(b.version))return fail(c,"Invalid settings version",400);
+        const run=await service.refresh(b.version);return reply(c,{run,status:await service.status(true)});
     });
     app.post("/cancel",async c=>{
         if(!canManage(c))return fail(c,"Owner required",403);
