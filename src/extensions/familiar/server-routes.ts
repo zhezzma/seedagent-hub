@@ -196,17 +196,8 @@ export function createFamiliarRoutes(): Hono {
                 return fail(c, "清空陪伴精灵聊天记录需要显式确认。", 400);
             }
             const result = await clearFamiliarSessionHistory();
-            const state = await buildFamiliarStatePayload({
-                includeMemory: true,
-                includeCapabilities: true,
-                rebound: true,
-            });
-            return reply(c, {
-                sessionId: result.sessionId,
-                oldSessionId: result.oldSessionId,
-                config: result.config,
-                state,
-            });
+            const state = await buildFamiliarStatePayload({ includeMemory: true, includeCapabilities: true });
+            return reply(c, { sessionId: result.sessionId, config: result.config, state });
         } catch (err) {
             return fail(c, err instanceof Error ? err.message : String(err), 400);
         }

@@ -72,23 +72,22 @@ export function pickDefaultAgentId(agents: readonly FamiliarAgentOption[]): stri
     return agents[0]?.id ?? "";
 }
 
+type FamiliarSessionInfo = { name?: string; titleSet?: boolean; deleted?: boolean; origin?: unknown };
+
+async function readFamiliarSessionInfo(sessionId: string, expectedAgentId: string, ctx: ExtensionContext): Promise<FamiliarSessionInfo | undefined> {
+    if (!sessionId || !expectedAgentId || decodeSessionId(sessionId)?.agentId !== expectedAgentId) return;
+    try {
+        const info = await ctx.sessions.info(sessionId) as FamiliarSessionInfo | undefined;
+        if (info && !info.deleted && hasFamiliarOrigin(info.origin, expectedAgentId)) return info;
+    } catch { /* Unavailable sessions are not owned live sessions. */ }
+}
+
 export async function isFamiliarSessionAlive(
     sessionId: string,
     expectedAgentId: string,
     ctx: ExtensionContext = getFamiliarContext(),
 ): Promise<boolean> {
-    if (!sessionId || !expectedAgentId) return false;
-    const decoded = decodeSessionId(sessionId);
-    if (!decoded || decoded.agentId !== expectedAgentId) return false;
-    try {
-        const exists = await ctx.sessions.exists(sessionId);
-        if (!exists) return false;
-        const info = (await ctx.sessions.info(sessionId)) as { deleted?: boolean } | undefined;
-        if (!info || info.deleted) return false;
-        return hasFamiliarOrigin(await ctx.sessions.getOrigin(sessionId), expectedAgentId);
-    } catch {
-        return false;
-    }
+    return Boolean(await readFamiliarSessionInfo(sessionId, expectedAgentId, ctx));
 }
 
 /** 销毁旧陪伴精灵隐藏会话（先尝试中止在飞回合，再软删清空旧聊天记录）。 */
@@ -178,16 +177,23 @@ async function finishCommittedRetirement(ctx: ExtensionContext): Promise<boolean
     }
 }
 /** Identity is authoritative; serialize title projection with ensure/rebind/clear. */
-export async function refreshFamiliarIdentity(ctx: ExtensionContext = getFamiliarContext()): Promise<void> {
+async function syncFamiliarTitle(config: FamiliarConfig, info: FamiliarSessionInfo, ctx: ExtensionContext): Promise<void> {
+    if (info.name !== config.name || info.titleSet !== true) {
+        await ctx.sessions.updateMeta(config.sessionId, { title: config.name, titleSet: true });
+    }
+}
+
+export async function refreshFamiliarIdentity(ctx: ExtensionContext = getFamiliarContext(), projectionOnly = false): Promise<void> {
     return serializeSessionOp(async () => {
-        const cfg = writeFamiliarConfig({},ctx);
-        if (cfg.sessionId && cfg.boundAgentId && await isFamiliarSessionAlive(cfg.sessionId,cfg.boundAgentId,ctx)) {
+        const cfg = projectionOnly ? readFamiliarConfig(ctx) : writeFamiliarConfig({}, ctx);
+        const info = await readFamiliarSessionInfo(cfg.sessionId, cfg.boundAgentId, ctx);
+        if (info) {
             const latest = readFamiliarConfig(ctx);
             if (latest.sessionId === cfg.sessionId && latest.boundAgentId === cfg.boundAgentId) {
-                await ctx.sessions.updateMeta(cfg.sessionId,{title:latest.name,titleSet:true});
+                await syncFamiliarTitle(latest, info, ctx);
             }
         }
-        await broadcastFamiliarState(ctx);
+        if (!projectionOnly) await broadcastFamiliarState(ctx);
     });
 }
 export async function ensureFamiliarSession(
@@ -229,14 +235,10 @@ export async function ensureFamiliarSession(
             cfg = writeFamiliarConfig(patch, ctx);
         }
 
-        const alive = await isFamiliarSessionAlive(cfg.sessionId, targetAgentId, ctx);
-        if (alive) {
+        const info = await readFamiliarSessionInfo(cfg.sessionId, targetAgentId, ctx);
+        if (info) {
             try {
-
-                await ctx.sessions.updateMeta(cfg.sessionId, {
-                    title: cfg.name,
-                    titleSet: true,
-                });
+                await syncFamiliarTitle(cfg, info, ctx);
             } catch {
                 // ignore best-effort metadata sync
             }
@@ -298,35 +300,16 @@ export async function rebindFamiliarAgent(
  */
 export async function clearFamiliarSessionHistory(
     ctx: ExtensionContext = getFamiliarContext(),
-): Promise<{ sessionId: string; config: FamiliarConfig; oldSessionId: string }> {
+): Promise<{ sessionId: string; config: FamiliarConfig }> {
     return serializeSessionOp(async () => {
         if (await finishCommittedRetirement(ctx)) await reconcileFamiliarWakes(ctx);
-        const prevCfg = readFamiliarConfig(ctx);
-        if (!prevCfg.boundAgentId) {
-            throw new Error("陪伴精灵尚未绑定智能体。");
+        const config = readFamiliarConfig(ctx);
+        if (!await isFamiliarSessionAlive(config.sessionId, config.boundAgentId, ctx)) {
+            throw new Error("Familiar chat is unavailable");
         }
-        const agents = listUserFacingAgents(ctx);
-        if (!agents.some((a) => a.id === prevCfg.boundAgentId)) {
-            throw new Error(`当前绑定的智能体不存在：${prevCfg.boundAgentId}`);
-        }
-
-        const oldSessionId = prevCfg.sessionId;
-        const oldOwned = await isFamiliarSessionAlive(oldSessionId, prevCfg.boundAgentId, ctx);
-        const nextSessionId = await createBoundHiddenSession(prevCfg.boundAgentId, prevCfg.name, ctx);
-        try {
-            writeFamiliarConfig({
-                sessionId: nextSessionId,
-                pendingRetirement: oldOwned ? { agentId: prevCfg.boundAgentId, sessionId: oldSessionId } : undefined,
-            }, ctx);
-        } catch (err) {
-            await teardownSession(nextSessionId, prevCfg.boundAgentId, ctx).catch(() => {});
-            throw err;
-        }
-        await finishCommittedRetirement(ctx);
-        const nextCfg = readFamiliarConfig(ctx);
-        await reconcileFamiliarWakes(ctx);
-        await broadcastFamiliarState(ctx, { rebound: true, extraSessionIds: oldOwned ? [oldSessionId] : [] });
-        return { sessionId: nextSessionId, config: nextCfg, oldSessionId };
+        await ctx.sessions.reset(config.sessionId);
+        await broadcastFamiliarState(ctx, { refreshMessages: "always" });
+        return { sessionId: config.sessionId, config };
     });
 }
 
@@ -403,7 +386,7 @@ export async function buildFamiliarStatePayload(
 
 export async function broadcastFamiliarState(
     ctx: ExtensionContext = getFamiliarContext(),
-    opts?: { rebound?: boolean; extraSessionIds?: string[]; includeMemory?: boolean },
+    opts?: { rebound?: boolean; extraSessionIds?: string[]; includeMemory?: boolean; refreshMessages?: "always" },
 ): Promise<FamiliarStatePayload> {
     const payload = await buildFamiliarStatePayload({ rebound: opts?.rebound, includeMemory: opts?.includeMemory }, ctx);
     const targetSessionIds = new Set<string>();
@@ -422,6 +405,7 @@ export async function broadcastFamiliarState(
         ctx.events.broadcast({
             event: FAMILIAR_STATE_EVENT,
             data: payload,
+            ...(opts?.refreshMessages ? { refreshMessages: opts.refreshMessages } : {}),
             ...(payload.config.sessionId ? { sessionId: payload.config.sessionId } : {}),
             ...(payload.config.boundAgentId ? { agentId: payload.config.boundAgentId } : {}),
         });

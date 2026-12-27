@@ -45,6 +45,7 @@ import {
     injectFamiliarContextIntoMessages,
     resolveCurrentSessionId,
     recoverFamiliarRetirement,
+    refreshFamiliarIdentity,
 } from "./session-manager.js";
 import { buildFamiliarWakeTool } from "./wake-tool.js";
 import { FamiliarWakeTask, pauseFamiliarWakesForAgent, readFamiliarWakePlans, startFamiliarWakes, stopFamiliarWakes } from "./wake.js";
@@ -277,6 +278,8 @@ export const activate = definePlugin((ctx: ExtensionContext): ExtensionActivatio
             onStart: async () => {
                 try { await recoverFamiliarRetirement(ctx); }
                 catch (err) { ctx.log.warn(`[familiar] retirement recovery failed: ${String(err)}`); }
+                try { await refreshFamiliarIdentity(ctx, true); }
+                catch (err) { ctx.log.warn(`[familiar] identity projection failed: ${String(err)}`); }
                 try {
                     await startFamiliarWakes(ctx, async () => {
                         await refreshActivityTaskObservations(ctx, true);

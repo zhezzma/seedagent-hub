@@ -22,12 +22,14 @@
       "familiar": {
         "requiredField": "mode",
         "category": "familiar",
+        "identitySource": "session",
         "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><path d='M5 9.5C5 5.9 8.1 3.5 12 3.5s7 2.4 7 6v4.3c0 3.7-3.1 6.7-7 6.7s-7-3-7-6.7V9.5Z' fill='currentColor' fill-opacity='0.18'/><circle cx='9.3' cy='10.8' r='1.6'/><circle cx='14.7' cy='10.8' r='1.6'/><path d='m10.8 13.8 1.2 1.2 1.2-1.2'/></svg>",
         "groupLabel": "陪伴精灵",
         "machineCreated": true,
         "hiddenFromListings": true,
         "capabilities": {
           "branching": false,
+          "messageRewrite": true,
           "steer": true,
           "modelConfig": true,
           "compaction": true,

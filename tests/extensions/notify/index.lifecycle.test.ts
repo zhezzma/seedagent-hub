@@ -16,6 +16,7 @@ function setup() {
     const emit = vi.fn();
     const postCustomMessage = vi.fn(async () => {});
     const sessionInfo = vi.fn(async (_sid: string) => ({ agentId: "coder", name: "修复登录 bug" }) as unknown);
+    const sessionDetail = vi.fn(async (_sid: string):Promise<Record<string,unknown>|undefined> => ({ agentId: "coder", name: "修复登录 bug" }));
     const getDisplayName = vi.fn(() => "墨渊");
 
     const ctx = createMockExtensionContext({
@@ -36,6 +37,7 @@ function setup() {
             },
             sessions: {
                 info: sessionInfo,
+                getSessionDetail: sessionDetail,
                 postCustomMessage,
                 isInteractiveHang: (entries: Array<{ kind?: string }>) =>
                     entries.some((e) => e.kind === "question-render" || e.kind === "questionnaire-render"),
@@ -63,6 +65,7 @@ function setup() {
         emit,
         postCustomMessage,
         sessionInfo,
+        sessionDetail,
         getDisplayName,
         setConfig: (next: Record<string, unknown> | undefined) => { cfg = next; },
         getConfig: () => cfg,
@@ -125,6 +128,28 @@ describe("notify 扩展（v16 activate 契约）", () => {
         expect(buildNotifyRuntimeContext()).toContain("notify.sh");
     });
 
+    it.each([["你好呀🙂", "你好呀🙂"], ["中🙂".repeat(40), "中🙂".repeat(40)], ["中🙂".repeat(40) + "尾", "中🙂".repeat(40) + "…"]])("session identity previews visible reply once: %s", async (reply, preview) => {
+        const s = setup();
+        s.sessionDetail.mockResolvedValue({ name: "小宋", identitySource: "session" });
+        const h = makeObserverHarness(s.activation);
+        h.branch.push(...settledRun({ role: "assistant", content: [{ type: "thinking", thinking: "synthetic-reasoning" }, { type: "toolCall", name: "fixture", arguments: { text: "synthetic-tool-argument" } }, { type: "text", text: reply }], stopReason: "stop" }));
+        h.emitEvent({ type: "run_end" });
+        await vi.waitFor(() => expect(s.broadcastNotification).toHaveBeenCalledTimes(1));
+        expect(s.broadcastNotification).toHaveBeenCalledWith({ title: "小宋 回复完成", message: preview, sessionId: "session-1", type: "info" });
+        expect(s.getDisplayName).not.toHaveBeenCalled();
+        expect(s.sessionDetail).toHaveBeenCalledOnce();
+    });
+
+    it.each(["feed", "channel-wechat"])("hidden %s sessions without an identity source keep the ordinary format", async (sessionCategory) => {
+        const s = setup();
+        s.sessionDetail.mockResolvedValue({ name: "修复登录 bug", sessionCategory, hiddenFromListings: true, titleSet: true });
+        const h = makeObserverHarness(s.activation);
+        h.branch.push(...settledRun({ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" }));
+        h.emitEvent({ type: "run_end" });
+        await vi.waitFor(() => expect(s.broadcastNotification).toHaveBeenCalledTimes(1));
+        expect(s.broadcastNotification).toHaveBeenCalledWith({ title: "墨渊 回复完成", message: "任务: 修复登录 bug", sessionId: "session-1", type: "info" });
+    });
+
     it("run_end：assistant 尾文本 → 回复完成通知", async () => {
         const { activation, broadcastNotification, getDisplayName } = setup();
         const h = makeObserverHarness(activation);
@@ -140,7 +165,8 @@ describe("notify 扩展（v16 activate 契约）", () => {
     });
 
     it("run_end：交互挂起尾 → 等待你的回答", async () => {
-        const { activation, broadcastNotification } = setup();
+        const { activation, broadcastNotification, sessionDetail } = setup();
+        sessionDetail.mockResolvedValue({ name: "小宋", identitySource: "session" });
         const h = makeObserverHarness(activation);
         h.branch.push(
             messageEntry({ role: "user", content: "继续画" }),

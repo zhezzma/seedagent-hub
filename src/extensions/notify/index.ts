@@ -124,14 +124,18 @@ async function notifyOnRunEnd(
     const messages = messagesOfEntries(entries);
     const lastMessage = messages.at(-1);
     if (lastMessage?.role === "assistant" && lastMessage.stopReason === "aborted") return;
-    if (!getLastAssistantText(messages)) return;
+    const reply = getLastAssistantText(messages);
+    if (!reply) return;
 
     try {
-        const session = (await ctx.sessions.info(sessionId)) as { name?: string } | undefined;
-        const agentName = ctx.agents.getDisplayName(agentId);
-        const label = session?.name?.trim();
+        const session = await ctx.sessions.getSessionDetail(sessionId);
+        const label = typeof session?.name === "string" ? session.name.trim() : undefined;
         const sessionLabel = label ? (label.length > 12 ? `${label.slice(0, 12)}…` : label) : undefined;
-        const payload = buildAutoNotifyPayload(agentName, sessionLabel, sessionId);
+        const sessionIdentity = session?.identitySource === "session" && label;
+        const chars = sessionIdentity ? Array.from(reply) : [];
+        const payload = sessionIdentity
+            ? { title: `${label} 回复完成`, message: chars.length > 80 ? chars.slice(0, 80).join("") + "…" : reply, sessionId, type: "info" as const }
+            : buildAutoNotifyPayload(ctx.agents.getDisplayName(agentId), sessionLabel, sessionId);
         await sendAutoNotify(payload);
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

@@ -153,9 +153,10 @@ function createTestHarness(): HarnessState {
                 return sid;
             },
             exists: async (sid: string) => sessions.has(sid),
+            reset: vi.fn(async (_sid: string) => undefined),
             info: async (sid: string) => {
                 const s = sessions.get(sid);
-                return s ? { id: sid, agentId: s.agentId, deleted: Boolean(s.deleted), ...s.meta } : undefined;
+                return s ? { id: sid, agentId: s.agentId, deleted: Boolean(s.deleted), origin: s.origin, name: s.meta.title, ...s.meta } : undefined;
             },
             getOrigin: async (sid: string) => sessions.get(sid)?.origin,
             setOrigin: async (sid: string, key: string, val: unknown) => {
@@ -206,6 +207,43 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
     afterEach(() => {
         setFamiliarContext(undefined);
     });
+    it("repairs only the existing bound identity on startup without rewriting its profile", async () => {
+        const first = await ensureFamiliarSession({ agentId: "main", name: "XiaoSong" }, h.ctx);
+        const bound = h.sessions.get(first.sessionId)!;
+        bound.meta.title = "Previous chat title";
+        bound.meta.titleSet = false;
+        const ordinary = await h.ctx.sessions.new("main");
+        const ordinaryMeta = h.sessions.get(ordinary)!.meta;
+        ordinaryMeta.title = "Ordinary chat";
+        const before = readFileSync(familiarProfilePath(h.ctx), "utf8");
+        const update = vi.spyOn(h.ctx.sessions, "updateMeta");
+        const server = activate(h.ctx).server!;
+        try {
+            await server.onStart?.();
+            expect(update).toHaveBeenCalledExactlyOnceWith(first.sessionId, { title: "XiaoSong", titleSet: true });
+            expect(bound.meta).toMatchObject({ title: "XiaoSong", titleSet: true });
+            expect(ordinaryMeta.title).toBe("Ordinary chat");
+            expect(readFileSync(familiarProfilePath(h.ctx), "utf8")).toBe(before);
+            await server.onStop?.();
+            await server.onStart?.();
+            expect(update).toHaveBeenCalledTimes(1);
+            expect(readFileSync(familiarProfilePath(h.ctx), "utf8")).toBe(before);
+        } finally { await server.onStop?.(); update.mockRestore(); }
+    });
+
+    it("clears the bound chat through the native reset without replacing the hidden root", async () => {
+        const first = await ensureFamiliarSession({ agentId: "main", name: "Dot" }, h.ctx);
+        const broadcast = vi.spyOn(h.ctx.events, "broadcast");
+        const result = await familiarSessionModule.clearFamiliarSessionHistory(h.ctx);
+        expect(result.sessionId).toBe(first.sessionId);
+        expect(readFamiliarConfig(h.ctx).sessionId).toBe(first.sessionId);
+        expect(h.ctx.sessions.reset).toHaveBeenCalledExactlyOnceWith(first.sessionId);
+        expect(h.sessions.size).toBe(1);
+        expect(h.deleted).not.toContain(first.sessionId);
+        expect(h.aborted).not.toContain(first.sessionId);
+        expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({ sessionId: first.sessionId, refreshMessages: "always" }));
+    });
+
     it("only resolves registered file references for the current familiar session, without altering activities", async () => {
         const { sessionId } = await ensureFamiliarSession({ agentId: "main", name: "Dot" }, h.ctx);
         const workspace = h.ctx.paths.resolveWorkspaceDir(h.ctx.agents.load("main"));

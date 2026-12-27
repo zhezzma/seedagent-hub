@@ -515,23 +515,20 @@ async function clearConversationRecords() {
     const ok = await ctx.ui.confirm({
         title: tr("清空聊天记录", "Clear Chat History"),
         message: tr(
-            "清空后会重置当前陪伴精灵的聊天记录并开启新对话；陪伴精灵独立存储的长期记忆、活动时间线、文件账本与人设会完整保留。确定继续吗？",
-            "This clears the current Familiar chat transcript and starts a fresh thread. Independent memory, activities, files, and persona are preserved. Continue?",
+            "清空当前陪伴精灵的聊天记录，保留原有会话、独立记忆、活动、文件、唤醒计划和人格设定。确定继续吗？",
+            "This resets the current Familiar chat in place, preserving its session, memory, activities, files, wake plans, and persona. Continue?",
         ),
         confirmText: tr("确认清空聊天记录", "Clear Chat"),
         danger: true,
     });
     if (!ok) return;
-        const res = await ctx.api.ext<{ sessionId: string }>("/clear", {
+        await ctx.api.ext<{ sessionId: string }>("/clear", {
             method: "POST",
             body: { confirmClear: true },
         });
         await store.refreshState(ctx, { silent: true });
         ctx.ui.toast.success(tr("已清空陪伴精灵聊天记录", "Familiar chat history cleared"));
-        if (res?.sessionId) {
-            ctx.ui.navigate(`/chat/${encodeURIComponent(res.sessionId)}`);
-            ctx.ui.closeSelf?.();
-        }
+        ctx.ui.closeSelf?.();
     } catch (err) {
         ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
     } finally {
