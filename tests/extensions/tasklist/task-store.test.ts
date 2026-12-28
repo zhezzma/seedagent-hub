@@ -194,11 +194,11 @@ describe("taskBarStore rev & clearEpoch semantics (R-05)", () => {
         expect(taskBarStore.tasks.value).toHaveLength(0);
     });
 
-    it("legacy localStorage memory without clearEpoch keeps dismissed on normal branch switch (clearEpoch=0)", () => {
+    it("current localStorage memory keeps dismissed on normal branch switch (clearEpoch=0)", () => {
         const storage = createMemoryStorage();
         vi.stubGlobal("localStorage", storage);
-        const key = "legacy-branch-switch";
-        storage.setItem(`taskbar-panel:${key}`, JSON.stringify({ seen: [1], dismissed: true }));
+        const key = "branch-switch";
+        storage.setItem("taskbar-panel:v2", JSON.stringify({ [key]: { seen: [1], dismissed: true, clearEpoch: 0 } }));
 
         taskBarStore.reset();
         taskBarStore.setSessionKey(key);
@@ -212,14 +212,13 @@ describe("taskBarStore rev & clearEpoch semantics (R-05)", () => {
             authoritative: true,
         });
         taskBarStore.applySnapshot({
-            tasks: [{ id: 1, subject: "Legacy A", status: "completed" }],
+            tasks: [{ id: 1, subject: "Task A", status: "completed" }],
             rev: 2,
             nextId: 2,
             clearEpoch: 0,
             authoritative: true,
         });
         expect(taskBarStore.visibleBar.value).toBe(false);
-        expect(storage.getItem(`taskbar-panel:${key}`)).toBeNull();
         expect(JSON.parse(storage.getItem("taskbar-panel:v2")!)[key]).toEqual({
             seen: [1],
             dismissed: true,
@@ -227,13 +226,13 @@ describe("taskBarStore rev & clearEpoch semantics (R-05)", () => {
         });
     });
 
-    it("legacy localStorage memory without clearEpoch detects offline clear (clearEpoch>=1) and offline clear+create without poisoning", () => {
+    it("current localStorage memory detects offline clear and clear+create", () => {
         const storage = createMemoryStorage();
         vi.stubGlobal("localStorage", storage);
 
         // Case 1: Offline clear (empty tasks, clearEpoch=1) resets seen/dismissed instead of poisoning clearEpoch=1 with dismissed=true
-        const keyClearOnly = "legacy-offline-clear";
-        storage.setItem(`taskbar-panel:${keyClearOnly}`, JSON.stringify({ seen: [1], dismissed: true }));
+        const keyClearOnly = "offline-clear";
+        storage.setItem("taskbar-panel:v2", JSON.stringify({ ...JSON.parse(storage.getItem("taskbar-panel:v2") ?? "{}"), [keyClearOnly]: { seen: [1], dismissed: true, clearEpoch: 0 } }));
         taskBarStore.reset();
         taskBarStore.setSessionKey(keyClearOnly);
 
@@ -244,7 +243,6 @@ describe("taskBarStore rev & clearEpoch semantics (R-05)", () => {
             clearEpoch: 1,
             authoritative: true,
         });
-        expect(storage.getItem(`taskbar-panel:${keyClearOnly}`)).toBeNull();
         expect(JSON.parse(storage.getItem("taskbar-panel:v2")!)[keyClearOnly]).toEqual({
             seen: [],
             dismissed: false,
@@ -261,8 +259,8 @@ describe("taskBarStore rev & clearEpoch semantics (R-05)", () => {
         expect(taskBarStore.visibleBar.value).toBe(true);
 
         // Case 2: Offline clear + create (reused id=1 directly in authoritative attach snapshot, clearEpoch=1)
-        const keyClearCreate = "legacy-offline-clear-create";
-        storage.setItem(`taskbar-panel:${keyClearCreate}`, JSON.stringify({ seen: [1], dismissed: true }));
+        const keyClearCreate = "offline-clear-create";
+        storage.setItem("taskbar-panel:v2", JSON.stringify({ ...JSON.parse(storage.getItem("taskbar-panel:v2") ?? "{}"), [keyClearCreate]: { seen: [1], dismissed: true, clearEpoch: 0 } }));
         taskBarStore.reset();
         taskBarStore.setSessionKey(keyClearCreate);
 
@@ -274,12 +272,33 @@ describe("taskBarStore rev & clearEpoch semantics (R-05)", () => {
             authoritative: true,
         });
         expect(taskBarStore.visibleBar.value).toBe(true);
-        expect(storage.getItem(`taskbar-panel:${keyClearCreate}`)).toBeNull();
         expect(JSON.parse(storage.getItem("taskbar-panel:v2")!)[keyClearCreate]).toEqual({
             seen: [1],
             dismissed: false,
             clearEpoch: 1,
         });
+    });
+
+    it("ignores old per-session keys without deleting them", () => {
+        const storage = createMemoryStorage();
+        vi.stubGlobal("localStorage", storage);
+        const key = "old-panel";
+        const old = JSON.stringify({ seen: [1], dismissed: true });
+        storage.setItem(`taskbar-panel:${key}`, old);
+        taskBarStore.reset();
+        taskBarStore.setSessionKey(key);
+        taskBarStore.applySnapshot({
+            tasks: [{ id: 1, subject: "Task", status: "pending" }],
+            rev: 1,
+            clearEpoch: 0,
+        });
+        expect(taskBarStore.visibleBar.value).toBe(true);
+        expect(storage.getItem(`taskbar-panel:${key}`)).toBe(old);
+        expect(JSON.parse(storage.getItem("taskbar-panel:v2")!)[key]).toEqual({
+            seen: [1], dismissed: false, clearEpoch: 0,
+        });
+        taskBarStore.dismiss();
+        expect(storage.getItem(`taskbar-panel:${key}`)).toBe(old);
     });
 
     it("caps persisted localStorage dictionary to 64 LRU entries under taskbar-panel:v2", () => {
@@ -299,12 +318,12 @@ describe("taskBarStore rev & clearEpoch semantics (R-05)", () => {
         expect(dict["lru-s-70"]).toBeDefined();
     });
 
-    it("guards key='v2' from deleting PANEL_STORAGE_KEY, keeps legacy key on setItem failure, and avoids prototype collisions", () => {
+    it("current dictionary handles v2 and prototype keys and failed writes", () => {
         const storage = createMemoryStorage();
         vi.stubGlobal("localStorage", storage);
         taskBarStore.reset();
 
-        // 1. key === "v2" must not delete taskbar-panel:v2
+        // A session named v2 remains a normal dictionary entry.
         taskBarStore.setSessionKey("s-keep");
         taskBarStore.applySnapshot({ tasks: [{ id: 1, subject: "Keep", status: "pending" }], rev: 1 });
         taskBarStore.dismiss();
@@ -323,7 +342,7 @@ describe("taskBarStore rev & clearEpoch semantics (R-05)", () => {
         taskBarStore.applySnapshot({ tasks: [{ id: 1, subject: "Proto2", status: "pending" }], rev: 1 });
         expect(taskBarStore.visibleBar.value).toBe(true);
 
-        // 3. When setItem throws, legacy key must NOT be removed
+        // Failed writes leave stored values untouched.
         storage.setItem("taskbar-panel:legacy-quota", JSON.stringify({ seen: [1], dismissed: true }));
         vi.stubGlobal("localStorage", {
             getItem: (k: string) => storage.getItem(k),

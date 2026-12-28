@@ -153,16 +153,16 @@ describe("goalBarStore", () => {
         expect(goalBarStore.state.value?.startedAt).toBe(1000);
     });
 
-    it("localStorage 单 key 64 条 LRU 字典：兼容迁移旧 per-session key 并删除旧 key", async () => {
+    it("ignores old panel keys and keeps the current LRU dictionary bounded", async () => {
         const { goalBarStore } = await import("../../../src/extensions/goal/ui-src/goal-store");
         storage.set("goal-panel:legacy-s1", JSON.stringify({ seenStartedAt: 1000, dismissed: true }));
         goalBarStore.setSessionKey("legacy-s1");
         goalBarStore.applyState(goalState(1000), "legacy-s1");
-        expect(goalBarStore.visibleBar.value).toBe(false);
-        expect(storage.has("goal-panel:legacy-s1")).toBe(false);
+        expect(goalBarStore.visibleBar.value).toBe(true);
+        expect(storage.get("goal-panel:legacy-s1")).toBe(JSON.stringify({ seenStartedAt: 1000, dismissed: true }));
         expect(JSON.parse(storage.get("goal-panel:v2") ?? "{}")["legacy-s1"]).toEqual({
             seenStartedAt: 1000,
-            dismissed: true,
+            dismissed: false,
         });
 
         // 超过 64 条时淘汰最久未用的条目
@@ -175,10 +175,10 @@ describe("goalBarStore", () => {
         expect(dict["lru-70"]).toBeDefined();
     });
 
-    it("存储安全守卫：key='v2' 不删除聚合主 key、写入失败不删 legacy key、原型链键不碰撞", async () => {
+    it("current dictionary handles v2 and prototype keys and failed writes", async () => {
         const { goalBarStore } = await import("../../../src/extensions/goal/ui-src/goal-store");
 
-        // 1. sessionKey === "v2" 时 legacyKey === "goal-panel:v2" === PANEL_STORAGE_KEY，绝不能删掉主字典
+        // A session named v2 remains a normal dictionary entry.
         goalBarStore.setSessionKey("s-keep");
         goalBarStore.applyState(goalState(1000), "s-keep");
         goalBarStore.dismiss();
@@ -198,7 +198,7 @@ describe("goalBarStore", () => {
         goalBarStore.applyState(goalState(4000), "constructor");
         expect(goalBarStore.visibleBar.value).toBe(true);
 
-        // 3. localStorage.setItem 抛错（如配额满）时绝不删除 legacy key
+        // Failed writes must leave stored values untouched.
         storage.set("goal-panel:legacy-fail", JSON.stringify({ seenStartedAt: 5000, dismissed: true }));
         Object.defineProperty(globalThis, "localStorage", {
             configurable: true,

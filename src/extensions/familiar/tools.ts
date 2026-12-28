@@ -1,7 +1,7 @@
 /**
  * tools.ts — 陪伴精灵暴露给模型的两个独立存储工具（均仅对陪伴精灵隐藏会话生效，严格隔离普通会话）：
  * 1. familiar_activity：读写 <DATA_DIR>/extension-data/familiar/activities.json 与 files.json；
- * 2. familiar_memory：读写与检索 <DATA_DIR>/extension-data/familiar/memory/（persona.md / scene_blocks/*.md / episodes.jsonl）。
+ * 2. familiar_memory：读写与检索 <DATA_DIR>/extension-data/familiar/USER.md 与 memory/（scene_blocks/*.md / episodes.jsonl）。
  */
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";

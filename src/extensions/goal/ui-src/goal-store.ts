@@ -20,7 +20,6 @@ interface GoalPanelMemory {
 
 const MAX_CACHED_SESSIONS = 64;
 const PANEL_STORAGE_KEY = "goal-panel:v2";
-const LEGACY_PANEL_PREFIX = "goal-panel:";
 
 function parseGoalPanelMemory(raw: unknown): GoalPanelMemory | null {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -69,12 +68,11 @@ function warnCorruptMemOnce(): void {
 	console.warn(`[goal-panel] persisted memory blob "${PANEL_STORAGE_KEY}" is corrupt; keeping it untouched and skipping writes`);
 }
 
-function writeMemDict(dict: Record<string, GoalPanelMemory>): boolean {
+function writeMemDict(dict: Record<string, GoalPanelMemory>): void {
 	try {
 		localStorage.setItem(PANEL_STORAGE_KEY, JSON.stringify(dict));
-		return true;
 	} catch {
-		return false;
+		// ignore
 	}
 }
 
@@ -90,7 +88,7 @@ function loadMem(key: string): GoalPanelMemory {
 	if (!key) return { seenStartedAt: null, dismissed: false };
 	try {
 		const dict = readMemDict();
-		// 损坏 blob：只读不写（不覆写、不迁移 legacy key），按无记忆处理
+		// 损坏 blob：只读不写（不覆写），按无记忆处理
 		if (dict === undefined) return { seenStartedAt: null, dismissed: false };
 		if (Object.hasOwn(dict, key)) {
 			const hit = dict[key]!;
@@ -98,22 +96,6 @@ function loadMem(key: string): GoalPanelMemory {
 			dict[key] = hit;
 			writeMemDict(dict);
 			return { ...hit };
-		}
-		const legacyKey = LEGACY_PANEL_PREFIX + key;
-		if (legacyKey !== PANEL_STORAGE_KEY) {
-			const legacyRaw = localStorage.getItem(legacyKey);
-			if (legacyRaw) {
-				const migrated = parseGoalPanelMemory(JSON.parse(legacyRaw));
-				if (migrated) {
-					delete dict[key];
-					dict[key] = migrated;
-					trimMemDict(dict);
-					if (writeMemDict(dict)) {
-						localStorage.removeItem(legacyKey);
-					}
-					return { ...migrated };
-				}
-			}
 		}
 	} catch {
 		// ignore
@@ -133,10 +115,7 @@ function saveMem(key: string, mem: GoalPanelMemory): void {
 		delete dict[key];
 		dict[key] = { ...mem };
 		trimMemDict(dict);
-		const legacyKey = LEGACY_PANEL_PREFIX + key;
-		if (writeMemDict(dict) && legacyKey !== PANEL_STORAGE_KEY) {
-			localStorage.removeItem(legacyKey);
-		}
+		writeMemDict(dict);
 	} catch {
 		// ignore
 	}

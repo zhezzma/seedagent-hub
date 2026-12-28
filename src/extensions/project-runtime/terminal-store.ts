@@ -165,12 +165,17 @@ export class TerminalStore {
             .finally(() => { this.reconciling = false; });
     }
     private async cleanupScope() {
-        if (!this.engine.status().available) return;
+        if (!this.engine.status().available) {
+            if(this.cleanupFailed||[...this.records.values()].some(record=>needsClose(record.row)))
+                throw new TerminalError("Native scope cleanup not confirmed",503);
+            return;
+        }
         const holders=await this.engine.list(this.scope);
-        await Promise.all(holders.map(async holder=>{
+        const results=await Promise.allSettled(holders.map(async holder=>{
             try {await this.engine.close(this.scope,holder.id);}
             catch(error){if(!isMissing(error))throw error;}
         }));
+        if(results.some(result=>result.status==="rejected"))throw new TerminalError("Native scope cleanup not confirmed",503);
         for(const record of this.records.values()) if(record.row.needsCleanup) {
             delete record.row.needsCleanup; this.persist(record); this.changed(record.row.agentId);
         }
@@ -529,10 +534,16 @@ export class TerminalStore {
                 try { await this.closeRecord(record,"interrupted"); }
                 catch { /* closeRecord retains the unconfirmed close state */ }
             }));
-            try {await this.cleanupScope();} catch {this.ctx.log.warn("[project-runtime] Native scope cleanup not confirmed at shutdown");}
-            if(this.timer){clearTimeout(this.timer);this.timer=undefined;}
-            this.flush();
-            await this.engine.disconnect();
+            try {
+                await this.cleanupScope();
+                this.cleanupFailed=false;
+            } catch {
+                this.cleanupFailed=true;
+                throw new TerminalError("Native scope cleanup not confirmed at shutdown",503);
+            } finally {
+                if(this.timer){clearTimeout(this.timer);this.timer=undefined;}
+                try { this.flush(); } finally { await this.engine.disconnect(); }
+            }
         });
     }
 }

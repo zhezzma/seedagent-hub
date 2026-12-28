@@ -17,33 +17,50 @@ function context(): ExtensionContext {
 afterEach(()=>{for(const root of roots.splice(0))rmSync(root,{recursive:true,force:true});});
 const edit=(id: "identity"|"soul"|"user"|"memory",content:string,ctx:ExtensionContext)=>writeFamiliarDocument(id,content,readFamiliarDocument(id,ctx).revision,ctx);
 describe("Familiar curated documents",()=>{
-    it("migrates profile and old persona once, leaves old scenes and records unchanged",async()=>{
+    it("rejects an old profile without changing any old files or creating documents",()=>{
         const ctx=context();
         const root=ctx.paths.dataDir;
         mkdirSync(join(root,"memory","scene_blocks"),{recursive:true});
-        writeFileSync(join(root,"profile.json"),JSON.stringify({name:"Companion",instructions:"Legacy SOUL phrase",avatarId:"owl",boundAgentId:"a",sessionId:"s",memorySyncEnabled:true,updatedAt:3}));
+        const legacyProfile=JSON.stringify({name:"Companion",instructions:"Legacy SOUL phrase",avatarId:"owl",boundAgentId:"a",sessionId:"s",memorySyncEnabled:true,updatedAt:3});
+        writeFileSync(join(root,"profile.json"),legacyProfile);
         writeFileSync(join(root,"memory","persona.md"),"Old user portrait");
         writeFileSync(join(root,"memory","scene_blocks","notes.md"),"# notes\n\n- [2026-12-24] original note\n");
-        const config=readFamiliarConfig(ctx);
-        expect(config.name).toBe("Companion");
-        expect(readFamiliarDocument("identity",ctx).content).toBe("Name: Companion\n");
-        expect(readFamiliarDocument("soul",ctx).content).toBe("Legacy SOUL phrase");
-        expect(readFamiliarDocument("user",ctx).content).toBe("Old user portrait");
-        expect(readFamiliarDocument("memory",ctx).content).toBe("");
+        expect(()=>readFamiliarConfig(ctx)).toThrow("Invalid familiar profile storage");
+        expect(()=>writeFamiliarConfig({name:"New"},ctx)).toThrow("Invalid familiar profile storage");
+        expect(readFileSync(join(root,"profile.json"),"utf8")).toBe(legacyProfile);
+        for(const file of ["IDENTITY.md","SOUL.md","USER.md","MEMORY.md"]) expect(existsSync(join(root,file))).toBe(false);
+        expect(readFileSync(join(root,"memory","persona.md"),"utf8")).toBe("Old user portrait");
+        expect(readFileSync(join(root,"memory","scene_blocks","notes.md"),"utf8")).toBe("# notes\n\n- [2026-12-24] original note\n");
+    });
+    it("initializes new documents without reading or deleting the legacy persona",async()=>{
+        const ctx=context();
+        const root=ctx.paths.dataDir;
+        mkdirSync(join(root,"memory","scene_blocks"),{recursive:true});
+        writeFileSync(join(root,"memory","persona.md"),"Old user portrait");
+        writeFileSync(join(root,"memory","scene_blocks","notes.md"),"# notes\n\n- [2026-12-24] original note\n");
+        expect(readFamiliarConfig(ctx).name).toBe("Dot");
+        expect(readFamiliarDocument("identity",ctx).content).toBe("Name: Dot\n");
+        for(const id of ["soul","user","memory"] as const) expect(readFamiliarDocument(id,ctx).content).toBe("");
+        expect(existsSync(join(root,"profile.json"))).toBe(false);
+        writeFamiliarConfig({name:"Companion",instructions:"New SOUL phrase"},ctx);
         const raw=JSON.parse(readFileSync(join(root,"profile.json"),"utf8"));
         expect(raw.documentsVersion).toBe(1); expect(raw).not.toHaveProperty("name"); expect(raw).not.toHaveProperty("instructions");
         edit("user","New user portrait",ctx);
+        const files=["profile.json","IDENTITY.md","SOUL.md","USER.md","MEMORY.md"];
+        const before=files.map(file=>readFileSync(join(root,file)));
         expect(readFamiliarConfig(ctx).name).toBe("Companion");
+        expect(files.map(file=>readFileSync(join(root,file)))).toEqual(before);
+        expect(readFamiliarDocument("soul",ctx).content).toBe("New SOUL phrase");
         expect(readFamiliarDocument("user",ctx).content).toBe("New user portrait");
         expect(readFileSync(join(root,"memory","persona.md"),"utf8")).toBe("Old user portrait");
         expect(readFileSync(join(root,"memory","scene_blocks","notes.md"),"utf8")).toBe("# notes\n\n- [2026-12-24] original note\n");
         expect(await searchFamiliarMemory("original note",8,ctx)).toEqual(expect.arrayContaining([expect.objectContaining({label:"scene_blocks/notes.md"})]));
         expect(await searchFamiliarMemory("old user portrait",8,ctx)).not.toEqual(expect.arrayContaining([expect.objectContaining({snippet:"Old user portrait"})]));
     });
-    it("retains partial migration documents, rejects stale CAS and malformed names",()=>{
+    it("preserves existing new-format documents, rejects stale CAS and malformed names",()=>{
         const ctx=context();
         writeFileSync(join(ctx.paths.dataDir,"IDENTITY.md"),"Name: Existing\nPreserved body");
-        initializeFamiliarDocuments({name:"Legacy",instructions:"style"},ctx);
+        initializeFamiliarDocuments(ctx);
         const original=readFamiliarDocument("identity",ctx);
         expect(original.content).toContain("Preserved body");
         const changed=edit("identity","Name: New\nDetails",ctx);
@@ -167,7 +184,7 @@ describe("Familiar curated documents",()=>{
         expect(()=>writeFamiliarDocument("memory","replacement","",ctx)).toThrow();
         expect(readFileSync(original,"utf8")).toBe("unrelated content");
     });
-    it("does not regenerate missing canonical documents after completed migration",()=>{
+    it("does not regenerate missing documents after a profile is saved",()=>{
         const ctx=context();
         writeFamiliarConfig({},ctx);
         rmSync(join(ctx.paths.dataDir,"IDENTITY.md"));

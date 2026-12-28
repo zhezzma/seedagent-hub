@@ -95,18 +95,11 @@ function snapshot(id: FamiliarDocumentId, content: string): FamiliarDocument {
     return { id, content, revision: createHash("sha256").update(content).digest("hex") };
 }
 
-/** Create missing files only. A partially interrupted migration resumes without overwriting any completed document. */
-export function initializeFamiliarDocuments(
-    seed: { name: string; instructions: string },
-    ctx: ExtensionContext = getFamiliarContext(),
-): void {
-    const oldName = seed.name;
-    const name = oldName.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, FAMILIAR_NAME_MAX_CHARS) || "Dot";
-    const identity = `Name: ${name}\n` + (name !== oldName ? `\nLegacy name: ${JSON.stringify(oldName)}\n` : "");
-    const legacyPersona = join(ctx.paths.dataDir, "memory", "persona.md");
+/** Initialize missing default documents without overwriting any existing document. */
+export function initializeFamiliarDocuments(ctx: ExtensionContext = getFamiliarContext()): void {
     const defaults: Record<FamiliarDocumentId, string> = {
-        identity,
-        soul: seed.instructions,
+        identity: DEFAULT_IDENTITY,
+        soul: "",
         user: "",
         memory: "",
     };
@@ -116,7 +109,6 @@ export function initializeFamiliarDocuments(
         if (existing === undefined) missing.push(id);
         else validateContent(id, existing);
     }
-    if (missing.includes("user")) defaults.user = readBounded(legacyPersona) ?? "";
     for (const id of missing) validateContent(id, defaults[id]);
     mkdirSync(ctx.paths.dataDir, { recursive: true });
     for (const id of missing) writeFileAtomicSync(documentPath(id, ctx), defaults[id], { windowsRetry: {} });

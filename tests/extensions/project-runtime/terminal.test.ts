@@ -290,6 +290,31 @@ describe("Project runtime terminals",()=>{
         expect(restart.list("coder")).toEqual([]);
         expect(existsSync(join(dir,"data","terminals",unrelated.id+".json"))).toBe(false);
     });
+    it("does not report shutdown success while native scope cleanup is unconfirmed",async()=>{
+        const fake=fakeEngine(),store=build(fake.engine);
+        const failed=await store.open("coder",{requestId:"shutdown-failed"});
+        const healthy=await store.open("other",{requestId:"shutdown-healthy"});
+        const failedHolder=[...fake.handles.values()].find(h=>(h.native.tag as {id?:string})?.id===failed.id)!.native.id;
+        const nativeClose=fake.engine.close;
+        const disconnected=vi.fn(async()=>{});
+        fake.engine.disconnect=disconnected;
+        fake.engine.close=async(scope,id)=>{if(id===failedHolder)throw Error("synthetic close uncertain");await nativeClose(scope,id);};
+        try {
+            await expect(store.shutdown()).rejects.toThrow("Native scope cleanup not confirmed at shutdown");
+            expect(disconnected).toHaveBeenCalledOnce();
+            expect(store.maintenanceBusy()).toBe(true);
+            expect(fake.handles.size).toBe(1);
+            expect(store.list("coder").find(r=>r.id===failed.id)).toMatchObject({needsCleanup:true});
+            expect(store.list("other").find(r=>r.id===healthy.id)).toMatchObject({status:"interrupted"});
+            expect(existsSync(join(dir,"data","terminals",failed.id+".json"))).toBe(true);
+        } finally {fake.engine.close=nativeClose;}
+        const restart=new TerminalStore(ctx,fake.engine);stores.push(restart);restart.start();
+        await until(async()=>restart.maintenanceBusy(),busy=>!busy);
+        expect(fake.handles.size).toBe(0);
+        expect(restart.list("coder").find(r=>r.id===failed.id)?.needsCleanup).toBeUndefined();
+        await store.shutdown();
+    });
+
     it("lost native open acknowledgement and failed close retain a retryable cleanup record",async()=>{
         const fake=fakeEngine(),store=build(fake.engine);
         const nativeOpen=fake.engine.open,nativeClose=fake.engine.close;

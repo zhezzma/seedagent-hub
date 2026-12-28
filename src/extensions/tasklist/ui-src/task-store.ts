@@ -65,7 +65,6 @@ function parseNonNegInt(val: unknown): number | undefined {
 
 const MAX_CACHED_SESSIONS = 64;
 const PANEL_STORAGE_KEY = "taskbar-panel:v2";
-const LEGACY_PANEL_PREFIX = "taskbar-panel:";
 
 function parseTaskBarPanelMemory(raw: unknown): TaskBarPanelMemory | null {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -116,12 +115,11 @@ function warnCorruptMemOnce(): void {
 	console.warn(`[taskbar-panel] persisted memory blob "${PANEL_STORAGE_KEY}" is corrupt; keeping it untouched and skipping writes`);
 }
 
-function writeMemDict(dict: Record<string, TaskBarPanelMemory>): boolean {
+function writeMemDict(dict: Record<string, TaskBarPanelMemory>): void {
 	try {
 		localStorage.setItem(PANEL_STORAGE_KEY, JSON.stringify(dict));
-		return true;
 	} catch {
-		return false;
+		// ignore
 	}
 }
 
@@ -137,7 +135,7 @@ function loadMem(key: string): TaskBarPanelMemory {
 	if (!key) return { seen: [], dismissed: false };
 	try {
 		const dict = readMemDict();
-		// 损坏 blob：只读不写（不覆写、不迁移 legacy key），按无记忆处理
+		// 损坏 blob：只读不写（不覆写），按无记忆处理
 		if (dict === undefined) return { seen: [], dismissed: false };
 		if (Object.hasOwn(dict, key)) {
 			const hit = dict[key]!;
@@ -145,22 +143,6 @@ function loadMem(key: string): TaskBarPanelMemory {
 			dict[key] = hit;
 			writeMemDict(dict);
 			return { ...hit, seen: [...hit.seen] };
-		}
-		const legacyKey = LEGACY_PANEL_PREFIX + key;
-		if (legacyKey !== PANEL_STORAGE_KEY) {
-			const legacyRaw = localStorage.getItem(legacyKey);
-			if (legacyRaw) {
-				const migrated = parseTaskBarPanelMemory(JSON.parse(legacyRaw));
-				if (migrated) {
-					delete dict[key];
-					dict[key] = migrated;
-					trimMemDict(dict);
-					if (writeMemDict(dict)) {
-						localStorage.removeItem(legacyKey);
-					}
-					return { ...migrated, seen: [...migrated.seen] };
-				}
-			}
 		}
 	} catch {
 		// ignore
@@ -180,10 +162,7 @@ function saveMem(key: string, mem: TaskBarPanelMemory): void {
 		delete dict[key];
 		dict[key] = { ...mem, seen: [...mem.seen] };
 		trimMemDict(dict);
-		const legacyKey = LEGACY_PANEL_PREFIX + key;
-		if (writeMemDict(dict) && legacyKey !== PANEL_STORAGE_KEY) {
-			localStorage.removeItem(legacyKey);
-		}
+		writeMemDict(dict);
 	} catch {
 		// ignore
 	}

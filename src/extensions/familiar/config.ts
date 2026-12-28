@@ -3,7 +3,6 @@
  *
  * 所有陪伴精灵身份信息（名称、头像预设/自定义头像文件、行为说明、绑定 Agent、活跃隐藏会话 ID、记忆开关）
  * 全部独立存储在扩展专属数据目录，不再写入宿主全局 application.json。
- * 若检测到旧版写入在 application.json（ctx.config）的配置，读取或激活时自动一次性迁移并清理。
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -41,15 +40,11 @@ interface StoredProfileFile {
     boundAgentId: string;
     sessionId: string;
     pendingRetirement?: FamiliarConfig["pendingRetirement"];
-    documentsVersion?: 1;
-    name?: string;
+    documentsVersion: 1;
     avatarId: FamiliarAvatarId;
     /** 若上传了自定义头像，实际图片文件存放在 extension-data/familiar/avatar.<ext> */
     customAvatarFile?: string;
     customAvatarMime?: string;
-    /** 兼容非 base64 dataURL 的兜底字段 */
-    customAvatar?: string;
-    instructions?: string;
     memorySyncEnabled: boolean;
     memoryModel?: FamiliarMemoryModelConfig;
     updatedAt: number;
@@ -344,7 +339,7 @@ function readCustomAvatarFromDisk(stored: Partial<StoredProfileFile>, ctx: Exten
             }
         }
     }
-    return sanitizeCustomAvatar(stored.customAvatar);
+    return undefined;
 }
 
 function writeProfileToDisk(cfg: FamiliarConfig, ctx: ExtensionContext): void {
@@ -380,66 +375,20 @@ function writeProfileToDisk(cfg: FamiliarConfig, ctx: ExtensionContext): void {
     removeCustomAvatarFiles(ctx, record.customAvatarFile);
 }
 
-function hasLegacyConfigData(raw: Record<string, unknown> | undefined): boolean {
-    if (!raw || typeof raw !== "object") return false;
-    return Boolean(
-        (typeof raw.boundAgentId === "string" && raw.boundAgentId.trim())
-        || (typeof raw.sessionId === "string" && raw.sessionId.trim())
-        || (typeof raw.name === "string" && raw.name.trim())
-        || (typeof raw.avatarId === "string" && raw.avatarId.trim())
-        || (typeof raw.customAvatar === "string" && raw.customAvatar.trim())
-        || (typeof raw.instructions === "string" && raw.instructions.trim()),
-    );
-}
-
-/**
- * 若 extension-data/familiar/profile.json 尚不存在，但旧版 application.json（ctx.config）存在陪伴精灵配置，
- * 自动迁移到扩展专属目录并清空旧键。
- */
-export function migrateLegacyFamiliarConfigIfNeeded(ctx: ExtensionContext = getFamiliarContext()): FamiliarConfig | undefined {
-    const p = familiarProfilePath(ctx);
-    if (existsSync(p)) return undefined;
-    let legacy: Record<string, unknown> | undefined;
-    try {
-        legacy = ctx.config.get<Record<string, unknown>>();
-    } catch {
-        return undefined;
-    }
-    if (!hasLegacyConfigData(legacy)) return undefined;
-    const normalized = normalizeFamiliarConfig(legacy);
-    initializeFamiliarDocuments(normalized, ctx);
-    writeProfileToDisk(normalized, ctx);
-    try {
-        ctx.config.update(() => ({}));
-    } catch {
-        // best effort cleanup
-    }
-    return normalized;
-}
-
 export function readFamiliarConfig(ctx: ExtensionContext = getFamiliarContext()): FamiliarConfig {
     const p = familiarProfilePath(ctx);
     if (!existsSync(p)) {
-        const migrated = migrateLegacyFamiliarConfigIfNeeded(ctx);
-        if (migrated) return readFamiliarConfig(ctx);
-        initializeFamiliarDocuments(DEFAULT_FAMILIAR_CONFIG, ctx);
+        initializeFamiliarDocuments(ctx);
         return { ...DEFAULT_FAMILIAR_CONFIG, name: identityName(readFamiliarDocument("identity",ctx).content), instructions: readFamiliarDocument("soul",ctx).content };
     }
     const raw = JSON.parse(readFileSync(p, "utf-8")) as Partial<StoredProfileFile>;
     if (!raw || typeof raw !== "object" || Array.isArray(raw) ||
         typeof raw.boundAgentId !== "string" || typeof raw.sessionId !== "string" ||
         typeof raw.avatarId !== "string" ||
-        (raw.documentsVersion !== undefined && raw.documentsVersion !== 1) ||
-        (raw.documentsVersion !== 1 && (typeof raw.name !== "string" || typeof raw.instructions !== "string")) ||
+        raw.documentsVersion !== 1 ||
         typeof raw.memorySyncEnabled !== "boolean" ||
         !Number.isFinite(raw.updatedAt)) {
         throw new Error("Invalid familiar profile storage; existing data was not overwritten");
-    }
-    if (raw.documentsVersion !== 1) {
-        initializeFamiliarDocuments({ name: raw.name!, instructions: raw.instructions! }, ctx);
-        // The four durable documents are complete before removing legacy fields. Keep all other profile fields intact.
-        const { name: _name, instructions: _instructions, ...rest } = raw;
-        writeFileAtomicSync(p, JSON.stringify({ ...rest, documentsVersion: 1 }, null, 2) + "\n", { windowsRetry: {} });
     }
     const customAvatar = readCustomAvatarFromDisk(raw, ctx);
     return normalizeFamiliarConfig({

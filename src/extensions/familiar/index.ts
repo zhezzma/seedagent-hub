@@ -32,7 +32,7 @@ import {
     type ExtensionEventSource,
     type SessionObserverHandle,
 } from "@seedagent/sdk";
-import { migrateLegacyFamiliarConfigIfNeeded, readFamiliarConfig, writeFamiliarConfig } from "./config.js";
+import { readFamiliarConfig, writeFamiliarConfig } from "./config.js";
 import { peekFamiliarContext, setFamiliarContext } from "./ctx.js";
 import { extractLatestFamiliarEpisode, recordFamiliarEpisode, stopFamiliarMemoryStorage } from "./memory-store.js";
 import { scheduleFamiliarMemoryOrganization, stopFamiliarMemoryOrganization } from "./memory-organizer.js";
@@ -217,11 +217,6 @@ export function createFamiliarSessionObserver(
 
 export const activate = definePlugin((ctx: ExtensionContext): ExtensionActivation => {
     setFamiliarContext(ctx);
-    try {
-        migrateLegacyFamiliarConfigIfNeeded(ctx);
-    } catch (err) {
-        ctx.log.warn(`[familiar] legacy config migration failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
     ctx.onDispose(() => {
         stopFamiliarWakes(ctx);
         stopFamiliarMemoryOrganization(ctx);

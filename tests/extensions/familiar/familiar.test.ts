@@ -10,7 +10,6 @@ import { fauxProvider, fauxAssistantMessage, fauxText } from "@earendil-works/pi
 import { encodeSessionId, type ExtensionContext } from "@seedagent/sdk";
 import {
     familiarProfilePath,
-    migrateLegacyFamiliarConfigIfNeeded,
     readFamiliarConfig,
     writeFamiliarConfig,
 } from "@/extensions/familiar/config.js";
@@ -346,7 +345,11 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         expect(existsSync(join(h.dataDir, "avatar.png"))).toBe(true);
         const profileOnDisk = JSON.parse(readFileSync(familiarProfilePath(h.ctx), "utf-8")) as { customAvatarFile?: string };
         expect(profileOnDisk.customAvatarFile).toBe("avatar.png");
+        const profileBytes = readFileSync(familiarProfilePath(h.ctx));
+        const avatarBytes = readFileSync(join(h.dataDir, "avatar.png"));
         expect(readFamiliarConfig(h.ctx).customAvatar).toBe(tinyPng);
+        expect(readFileSync(familiarProfilePath(h.ctx))).toEqual(profileBytes);
+        expect(readFileSync(join(h.dataDir, "avatar.png"))).toEqual(avatarBytes);
 
         // 3. 换绑到 coder：旧隐藏会话被中止并删除，开启全新会话
         const rebound = await rebindFamiliarAgent("coder", undefined, h.ctx);
@@ -711,26 +714,34 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         expect(settingsSrc).toContain("ctx.ui.confirm");
     });
 
-    it("旧版写入在 application.json（ctx.config）的配置自动迁移到 extension-data/familiar/profile.json 并清理旧键", () => {
+    it("does not read or migrate legacy application.json configuration on activation or read", () => {
         const legacyHarness = createTestHarness();
-        legacyHarness.ctx.config.update(() => ({
-            boundAgentId: "main",
-            sessionId: "main-52187",
-            name: "Dot",
-            avatarId: "sprout",
-            instructions: "保持简短",
-            memorySyncEnabled: true,
-        }));
+        const oldConfig = {
+            boundAgentId: "main", sessionId: "main-52187", name: "Legacy name",
+            avatarId: "sprout", instructions: "Legacy instructions", memorySyncEnabled: false,
+        };
+        legacyHarness.ctx.config.update(() => oldConfig);
+        const get = vi.spyOn(legacyHarness.ctx.config, "get");
+        const update = vi.spyOn(legacyHarness.ctx.config, "update");
+        activate(legacyHarness.ctx);
+        expect(readFamiliarConfig(legacyHarness.ctx)).toMatchObject({
+            boundAgentId: "", sessionId: "", name: "Dot", avatarId: "owl",
+            instructions: "", memorySyncEnabled: true,
+        });
+        expect(get).not.toHaveBeenCalled();
+        expect(update).not.toHaveBeenCalled();
         expect(existsSync(familiarProfilePath(legacyHarness.ctx))).toBe(false);
-
-        const migrated = migrateLegacyFamiliarConfigIfNeeded(legacyHarness.ctx);
-        expect(migrated?.boundAgentId).toBe("main");
-        expect(migrated?.sessionId).toBe("main-52187");
-        expect(migrated?.avatarId).toBe("sprout");
-        expect(existsSync(familiarProfilePath(legacyHarness.ctx))).toBe(true);
-        expect(existsSync(activitiesFilePath(legacyHarness.ctx))).toBe(true);
-        expect(existsSync(filesLedgerPath(legacyHarness.ctx))).toBe(true);
-        expect(legacyHarness.ctx.config.get()).toEqual({});
+        expect(legacyHarness.ctx.config.get()).toEqual(oldConfig);
+    });
+    it("does not read or rewrite legacy inline avatar data", () => {
+        writeFamiliarConfig({}, h.ctx);
+        const path = familiarProfilePath(h.ctx);
+        const inline = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+        const old = JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), avatarId: "custom", customAvatar: inline });
+        writeFileSync(path, old);
+        expect(readFamiliarConfig(h.ctx).customAvatar).toBeUndefined();
+        expect(readFileSync(path, "utf8")).toBe(old);
+        expect(existsSync(join(h.dataDir, "avatar.png"))).toBe(false);
     });
     it("ensure cannot bypass a change of host Agent or relabel an ordinary native session", async () => {
         const first = await ensureFamiliarSession({ agentId: "main" }, h.ctx);
