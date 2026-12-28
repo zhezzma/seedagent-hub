@@ -26,6 +26,7 @@ function openFamiliarDrawer() {
         id: "familiar-panel-drawer",
         title,
         width: "lg",
+        hideHeader: true,
         view: panelDrawerView,
     });
 }

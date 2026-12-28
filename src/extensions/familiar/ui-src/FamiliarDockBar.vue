@@ -37,6 +37,7 @@ function openActivityDrawer(activityId?: string) {
         id: "familiar-panel-drawer",
         title,
         width: "lg",
+        hideHeader: true,
         view: panelDrawerView,
         props: {
             initialTab: "activity",

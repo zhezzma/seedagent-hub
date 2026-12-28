@@ -6,7 +6,6 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import {
     ArrowLeftIcon,
-    ArrowPathIcon,
     ChevronRightIcon,
     ChatBubbleLeftRightIcon,
     CheckCircleIcon,
@@ -50,8 +49,6 @@ const store = useFamiliarStore(ctx);
 const activeTab = ref<"activity" | "plans" | "events" | "files" | "customize">(props.initialTab ?? store.activePanelTab.value);
 const selectedActivityId = ref<string | null>(props.initialActivityId ?? store.selectedActivityId.value);
 const showAllSteps = ref(false);
-const refreshing = ref(false);
-const eventPanel = ref<InstanceType<typeof FamiliarEvents> | null>(null);
 
 // ─── 活动表单 ─────────────────────────────────────────────────────────────
 const showNewActivity = ref(false);
@@ -203,23 +200,6 @@ function statusLabel(s: ActivityStatus): string {
             return tr("已暂停", "Paused");
         case "completed":
             return tr("已完成", "Completed");
-    }
-}
-
-async function refreshAll() {
-    if (refreshing.value) return;
-    refreshing.value = true;
-    try {
-        await store.refreshState(ctx, { silent: true });
-        if (activeTab.value === "events") {
-            await eventPanel.value?.refresh();
-        } else if (activeTab.value === "files") {
-            await store.refreshFiles(ctx);
-        } else if (activeTab.value === "customize") {
-            await store.refreshMemory(ctx);
-        }
-    } finally {
-        refreshing.value = false;
     }
 }
 
@@ -538,9 +518,14 @@ async function clearConversationRecords() {
 
 let unsub: (() => void) | null = null;
 
-onMounted(() => {
+onMounted(async () => {
     unsub = store.ensureSubscribed(ctx);
-    void refreshAll();
+    await store.refreshState(ctx, { silent: true });
+    if (activeTab.value === "files") {
+        void store.refreshFiles(ctx);
+    } else if (activeTab.value === "customize") {
+        void store.refreshMemory(ctx);
+    }
 });
 
 onBeforeUnmount(() => {
@@ -559,42 +544,28 @@ onBeforeUnmount(() => {
         <!-- 顶部身份头（在活动详情态下隐藏，让出空间给时间线） -->
         <div
             v-if="!selectedActivity"
-            class="shrink-0 px-3 pt-3 pb-2 border-b border-base-300/80 flex flex-col gap-3"
+            class="relative shrink-0 px-3 pt-2 pb-2 border-b border-base-300/80 flex flex-col gap-3"
         >
-            <div class="w-full min-w-0 flex items-center gap-2.5">
+            <div class="w-full min-w-0 flex flex-col items-center max-[383px]:pt-8">
                 <button
                     type="button"
-                    class="relative min-h-11 min-w-11 inline-flex items-center justify-center shrink-0 rounded-2xl cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary disabled:cursor-wait"
-                    :title="tr('刷新', 'Refresh')"
-                    :aria-label="refreshing ? tr('刷新中', 'Refreshing') : tr('刷新', 'Refresh')"
-                    :aria-busy="refreshing"
-                    :disabled="refreshing"
-                    @click="refreshAll"
+                    class="relative size-18 inline-flex items-center justify-center shrink-0 rounded-2xl cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary disabled:cursor-default"
+                    :title="tr('更换角色形象', 'Change avatar')"
+                    :aria-label="tr('更换角色形象', 'Change avatar')"
+                    :disabled="!config"
+                    @click="openCustomDialog('avatar')"
                 >
                     <FamiliarAvatar
                         :avatar-id="config?.avatarId"
                         :custom-avatar="config?.customAvatar"
-                        size="md"
+                        size="sm"
+                        style="width: 72px; height: 72px"
                     />
-                    <span class="absolute -right-0.5 -bottom-0.5 w-4 h-4 rounded-full bg-base-100 border border-base-300 flex items-center justify-center text-base-content/70 shadow-sm" aria-hidden="true">
-                        <ArrowPathIcon class="w-2.5 h-2.5" :class="refreshing && 'motion-safe:animate-spin'" />
-                    </span>
                 </button>
-                <div class="min-w-0 flex-1">
-                    <div class="text-[15px] font-semibold truncate leading-tight">{{ config?.name || "Dot" }}</div>
-                    <div class="text-xs text-base-content/55 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 leading-tight">
-                        <span v-if="counts.needsAttention > 0" class="text-warning font-medium whitespace-nowrap">
-                            {{ tr(`${counts.needsAttention} 项需要关注`, `${counts.needsAttention} needs attention`) }}
-                        </span>
-                        <span class="whitespace-nowrap">
-                            {{ tr(`进行中 ${counts.inProgress}`, `${counts.inProgress} in progress`) }}
-                        </span>
-                        <span class="whitespace-nowrap">
-                            {{ tr(`已完成 ${counts.completed}`, `${counts.completed} done`) }}
-                        </span>
-                    </div>
-                </div>
-
+                <span class="-mt-1 max-w-full truncate rounded-full px-2 py-0.5 text-sm font-semibold" style="background: color-mix(in srgb, var(--color-base-300) 84%, transparent)">{{ config?.name || 'Dot' }}</span>
+                <button type="button" class="absolute top-2 right-2 btn btn-ghost btn-sm btn-circle" :aria-label="tr('关闭面板', 'Close panel')" @click="ctx.ui.closeSelf?.()">
+                    <XMarkIcon class="w-5 h-5" />
+                </button>
             </div>
 
             <!-- 胶囊分段导航：活动 / 计划 / 消息 / 文件 / 自定义 -->
@@ -648,19 +619,19 @@ onBeforeUnmount(() => {
 
         <!-- ═══ 活动详情：垂直进度时间线 ═══ -->
         <div v-if="selectedActivity" class="flex-1 min-h-0 flex flex-col">
-            <div class="shrink-0 px-4 py-2.5 border-b border-base-300/80 flex items-center justify-between gap-2">
+            <div class="shrink-0 px-2 py-2.5 border-b border-base-300/80 flex items-center justify-between gap-1">
                 <button
                     type="button"
-                    class="btn btn-sm btn-ghost gap-2"
+                    class="btn btn-sm btn-ghost gap-1 shrink-0 px-1"
                     :title="tr('返回活动列表', 'Back')"
                     @click="openActivity(null)" :disabled="activityBusy || appendingStep"
                 >
                     <ArrowLeftIcon class="w-5 h-5" />{{ tr("活动", "Activities") }}
                 </button>
-                <div class="flex items-center gap-1.5">
+                <div class="flex items-center gap-1 min-w-0">
                     <select
                         :value="selectedActivity.status"
-                        class="select select-bordered select-sm"
+                        class="select select-bordered select-sm min-w-0"
                         @change="updateActivityStatus(selectedActivity, $event)" :disabled="activityBusy" :aria-label="tr('活动状态', 'Activity status')"
                     >
                         <option value="in_progress">{{ tr("进行中", "In Progress") }}</option>
@@ -670,11 +641,14 @@ onBeforeUnmount(() => {
                     </select>
                     <button
                         type="button"
-                        class="btn btn-sm btn-ghost btn-circle text-error/75 hover:text-error"
+                        class="btn btn-sm btn-ghost btn-circle shrink-0 text-error/75 hover:text-error"
                         :title="tr('删除活动', 'Delete')"
                         @click="removeActivity(selectedActivity)" :disabled="activityBusy" :aria-label="tr('删除活动', 'Delete activity')"
                     >
                         <TrashIcon class="w-4 h-4" />
+                    </button>
+                    <button type="button" class="btn btn-ghost btn-sm btn-circle shrink-0" :aria-label="tr('关闭面板', 'Close panel')" @click="ctx.ui.closeSelf?.()">
+                        <XMarkIcon class="w-5 h-5" />
                     </button>
                 </div>
             </div>
@@ -886,7 +860,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-else-if="activeTab === 'events'" class="flex-1 min-h-0 overflow-y-auto px-4 py-3">
-            <FamiliarEvents ref="eventPanel" :activities="activities" :bound-agent-id="config?.boundAgentId" />
+            <FamiliarEvents :activities="activities" :bound-agent-id="config?.boundAgentId" />
         </div>
 
         <div v-else-if="activeTab === 'plans'" class="flex-1 min-h-0 overflow-y-auto px-4 py-3">
@@ -921,12 +895,6 @@ onBeforeUnmount(() => {
         <!-- 自定义：设置式整行导航；编辑、保存、危险操作均有独立反馈 -->
         <div v-else class="flex-1 min-h-0 overflow-y-auto px-4 py-3">
             <div class="divide-y divide-base-300/60">
-                <button type="button" class="select-none w-full min-h-10 py-2.5 flex items-center gap-3 text-left cursor-pointer"
-                    :disabled="!config" @click="openCustomDialog('avatar')">
-                    <FamiliarAvatar :avatar-id="config?.avatarId ?? 'owl'" :custom-avatar="config?.customAvatar" size="sm" />
-                    <span class="min-w-0 flex-1 text-sm font-medium">{{ tr("角色形象", "Avatar") }}</span>
-                    <ChevronRightIcon class="w-4 h-4 shrink-0 text-base-content/50" />
-                </button>
                 <button v-for="entry in documentEntries" :key="entry.id" type="button" class="select-none w-full min-h-10 py-2.5 flex items-center gap-3 text-left cursor-pointer"
                     :disabled="!config" @click="openCustomDialog('document', entry.id)">
                     <DocumentTextIcon class="w-5 h-5 shrink-0 text-base-content/55" />

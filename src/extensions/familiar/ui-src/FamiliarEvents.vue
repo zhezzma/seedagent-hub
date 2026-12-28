@@ -93,7 +93,6 @@ async function load() {
         if (pending) void load();
     }
 }
-defineExpose({ refresh: load });
 onMounted(() => {
     active = true;
     unsubscribe = ctx.events.on("ext.familiar_events", () => { void load(); });
