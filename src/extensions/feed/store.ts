@@ -11,7 +11,7 @@ type SqlRow = Record<string, string | number | bigint | null | Uint8Array>;
 type SeenSourceItem = Pick<SourceItem,"sourceId"|"id"|"publishedAt">;
 type InternalState = FeedState & { sourceSeen: SeenSourceItem[]; bindingId: string | null; clockSessionId: string | null; clockBindingId: string | null };
 export const DEFAULT_RESEARCH_PROMPT = "Write every search query in English only: translate Chinese interests into precise English technical terms before searching, never use Chinese search keywords. For software, game development, tools and open-source topics, actively search GitHub (use site:github.com where supported); prioritize the actual repository, Releases, changelog, README and official documentation or original research over reposts. For other topics, prefer their relevant primary sources; do not force an unrelated GitHub result. Use distinct high-signal queries for different projects, features, versions, releases or recent changes; avoid repeated or near-identical searches and low-value marketing, SEO aggregators and unverified reposts. Within the existing budget, cross-check dates, versions and practical relevance to the interests against the original source and an authoritative corroborating source where useful. Prefer a small set of verifiable, useful findings over filling the quota.";
-const defaults: FeedSettings = { sources: [], interests: "", researchPrompt: DEFAULT_RESEARCH_PROMPT, enabled: false, times: ["08:00"], timeZone: "Asia/Shanghai", maxPosts: 8, agentId: null, model: null };
+const defaults: FeedSettings = { sources: [], interests: "", researchPrompt: DEFAULT_RESEARCH_PROMPT, enabled: false, times: ["08:00"], timeZone: "Asia/Shanghai", maxPosts: 8, researchTimeoutMinutes: 5, agentId: null, model: null };
 const json = (v: unknown) => JSON.stringify(v);
 const recommendationKey=(s:FeedSettings)=>createHash("sha256").update(json([s.agentId,s.interests,s.model])).digest("hex");
 function parse<T>(v: unknown): T { if (typeof v !== "string") throw new Error("Invalid Feed storage row"); return JSON.parse(v) as T; }
@@ -50,6 +50,7 @@ export class FeedStore {
     state(): InternalState {
         const state = parse<InternalState>(this.db.prepare("SELECT state FROM settings WHERE id=1").get()?.state);
         if(!state||!Array.isArray(state.times)||!Array.isArray(state.sources)||!Array.isArray(state.sourceSeen)||typeof state.researchPrompt!=="string"||"time" in state)throw new Error("Unsupported Feed settings format");
+        if(state.researchTimeoutMinutes===undefined)state.researchTimeoutMinutes=defaults.researchTimeoutMinutes;
         return state;
     }
     private saveState(s: InternalState): void { this.db.prepare("UPDATE settings SET state=? WHERE id=1").run(json(s)); }
@@ -62,7 +63,7 @@ export class FeedStore {
             const retainedSources = new Set(patch.sources.filter(source=>old.sources.some(previous=>previous.id===source.id&&previous.kind===source.kind&&previous.target===source.target)).map(source=>source.id));
             const times = normalizeTimes(patch.times);
             const model = patch.model ?? null;
-            const changed = bindingChanged || interestChanged || sourcesChanged || old.researchPrompt !== patch.researchPrompt || old.enabled !== patch.enabled || old.maxPosts !== patch.maxPosts ||
+            const changed = bindingChanged || interestChanged || sourcesChanged || old.researchPrompt !== patch.researchPrompt || old.enabled !== patch.enabled || old.maxPosts !== patch.maxPosts || old.researchTimeoutMinutes !== patch.researchTimeoutMinutes ||
                 old.timeZone !== patch.timeZone || old.model !== model || !sameTimes(old.times, times);
             if (!changed) return { state: old, cancelled: null };
             const active = this.active();

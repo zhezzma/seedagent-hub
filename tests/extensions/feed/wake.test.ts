@@ -283,7 +283,7 @@ it("shares a manual refresh that is still in flight at the deadline and advances
 });
 
 it("a manual refresh can claim an already-due slot before the native wake gets CPU",async()=>{
-    const s=store.saveSettings({sources:[],agentId:"main",interests:"a topic",enabled:true,researchPrompt:DEFAULT_RESEARCH_PROMPT,times:["08:00"],timeZone:"Asia/Shanghai",maxPosts:8},deadline).state;
+    const s=store.saveSettings({sources:[],agentId:"main",interests:"a topic",enabled:true,researchPrompt:DEFAULT_RESEARCH_PROMPT,times:["08:00"],timeZone:"Asia/Shanghai",maxPosts:8,researchTimeoutMinutes:5},deadline).state;
     expect(s.sessionId).toBeNull();
     now=deadline;
     const run=await service.refresh(store.state().version);
@@ -587,12 +587,13 @@ it("retiring a clock by rebinding Agent never removes the normal or prior resear
     expect(store.retiredClocks()).toHaveLength(0);
 });
 
-it("Feed hooks do not alter ordinary calls, block expired or other-tool research, and enforce counted searches",async()=>{
+it.each([5,12])("Feed hooks enforce the configured %s-minute budget and preserve ordinary calls",async(researchTimeoutMinutes)=>{
     await enable();await wait(()=>sleeping(deadline));
     const anchor=branch(store.state().clockSessionId!);
     const call=(name:string)=>({name,arguments:{query:"fixture"}} as never);
     expect(await service.gateTool(call("read"),{conversationId:9999,taskId:1} as never,CTX)).toBeUndefined();
     expect(await service.gateTool(call("fixture_search"),{conversationId:anchor,taskId:1} as never,CTX)).toHaveProperty("block");
+    await service.updateSettings({researchTimeoutMinutes});
     const id=await service.ensureBound(),s=store.state();
     store.claim({id:"feed:budget",expectedVersion:s.version,sessionId:id,agentId:"main",trigger:"manual",now,originalRunAt:null,nextRunAt:s.nextRunAt});
     const api=(taskId:number,names=["fixture_search","alternate_search","feed_read","feed_submit"],ambiguous=false)=>({conversationId:branch(id),taskId,now:()=>now,agent:async()=>({
@@ -618,7 +619,21 @@ it("Feed hooks do not alter ordinary calls, block expired or other-tool research
     expect(await service.gateTool(call("web_search"),api(8),CTX)).toHaveProperty("block");
     expect(await service.gateTool(call("web_fetch"),api(8),CTX)).toHaveProperty("block");
     expect(await service.gateTool(call("bash"),api(9),CTX)).toHaveProperty("block");
-    now+=300_001;
+    now+=researchTimeoutMinutes*60_000-1;
+    await expect(service.gateGeneration(api(11),CTX,messages as never)).resolves.toBeDefined();
+    now+=1;
     expect(await service.gateTool(call("feed_read"),api(10),CTX)).toHaveProperty("block");
     await expect(service.gateGeneration(api(11),CTX)).rejects.toThrow("time budget");
+});
+it.each([5,12])("launch schedules the configured %s-minute wall-clock timeout",async(researchTimeoutMinutes)=>{
+    await service.updateSettings({agentId:"main",interests:"fixture topic",researchTimeoutMinutes});
+    holdReceipt=Promise.withResolvers<void>();
+    const timer=vi.spyOn(globalThis,"setTimeout");
+    try{
+        const run=await service.refresh(store.state().version);
+        expect(timer.mock.calls.some(([,delay])=>delay===researchTimeoutMinutes*60_000)).toBe(true);
+        await wait(()=>store.staged(run.id)!==null);
+        holdReceipt.resolve();
+        await wait(()=>store.run(run.id)?.status==="success");
+    }finally{timer.mockRestore();}
 });

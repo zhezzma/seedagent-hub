@@ -60,7 +60,11 @@ describe("Feed REST boundary",()=>{
         const app=createFeedRoutes(new FeedService(ctx,db));
         const get=(path:string,fixture="owner",method="GET",body?:unknown)=>app.request(path,{method,headers:{"x-fixture":fixture,...(body?{"content-type":"application/json"}:{})},...(body?{body:JSON.stringify(body)}:{})});
         try{
-            const initial=await (await get("/status")).json();expect(initial.payload.settings.interests).toBe("");expect(initial.payload.canManage).toBe(true);
+            // Existing settings without the new field use the same default as a fresh store.
+            const row=JSON.parse(String(db.db.prepare("SELECT state FROM settings WHERE id=1").get()?.state));
+            delete row.researchTimeoutMinutes;
+            const stored=JSON.stringify(row);db.db.prepare("UPDATE settings SET state=? WHERE id=1").run(stored);
+            const initial=await (await get("/status")).json();expect(initial.payload.settings.interests).toBe("");expect(initial.payload.settings.researchTimeoutMinutes).toBe(5);expect(db.db.prepare("SELECT state FROM settings WHERE id=1").get()?.state).toBe(stored);expect(initial.payload.canManage).toBe(true);
             expect(initial.payload.settings.researchPrompt).toBe(initial.payload.defaultResearchPrompt);expect(initial.payload.settingsVersion).toBe(db.state().version);expect((await get("/refresh","owner","POST",{})).status).toBe(400);
             const custom = "Prefer original fixture release notes.";
             expect((await (await get("/settings","owner","PUT",{researchPrompt:custom})).json()).payload.settings.researchPrompt).toBe(custom);
@@ -87,6 +91,10 @@ describe("Feed REST boundary",()=>{
             expect((await get("/cleanup/preview","device")).status).toBe(403);
             expect((await get("/posts","device")).status).toBe(200);
             expect((await get("/settings","owner","PUT",{maxPosts:100})).status).toBe(400);
+            for(const invalid of [0,-1,1.5,"12",null,35792])expect((await get("/settings","owner","PUT",{researchTimeoutMinutes:invalid})).status).toBe(400);
+            const timeoutSave=await get("/settings","owner","PUT",{researchTimeoutMinutes:12});
+            expect(timeoutSave.status).toBe(200);expect((await timeoutSave.json()).payload.settings.researchTimeoutMinutes).toBe(12);
+            expect(db.state().researchTimeoutMinutes).toBe(12);
             expect((await get("/settings","owner","PUT",{time:"09:30"})).status).toBe(400);
             const multi=await (await get("/settings","owner","PUT",{times:["20:00","08:00","08:00"]})).json();
             expect(multi.payload.settings).toMatchObject({times:["08:00","20:00"]});

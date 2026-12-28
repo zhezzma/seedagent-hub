@@ -17,7 +17,7 @@ const body="Published 2026-12-26. Version 2 improves the renderer.", body3="Publ
 const page=(text:string)=>async()=>new Response("<html><body>"+text+"</body></html>",{headers:{"content-type":"text/html"}});
 function fixture(){
     const store=new FeedStore(":memory:");
-    store.saveSettings({sources:[],interests:"renderer",agentId:"main",researchPrompt:DEFAULT_RESEARCH_PROMPT,enabled:false,times:["08:00"],timeZone:"Asia/Shanghai",maxPosts:8},null);
+    store.saveSettings({sources:[],interests:"renderer",agentId:"main",researchPrompt:DEFAULT_RESEARCH_PROMPT,enabled:false,times:["08:00"],timeZone:"Asia/Shanghai",maxPosts:8,researchTimeoutMinutes:5},null);
     store.bind("main-1","b","main");return store;
 }
 function claim(store:FeedStore,id:string){
@@ -117,7 +117,7 @@ describe("Feed independent evidence and store",()=>{
     it("changing interests or cancel never publishes stale staged candidates; an empty complete batch is a no-result run",async()=>{
         const s=fixture();try{
             const r=claim(s,"r1"),v=await verifySubmission({coverage:"complete",candidates:[candidate]},now,8,page(body));s.stage(r.id,v);
-            s.saveSettings({sources:[],interests:"new topic",agentId:"main",researchPrompt:DEFAULT_RESEARCH_PROMPT,enabled:false,times:["08:00"],timeZone:"Asia/Shanghai",maxPosts:8},null);
+            s.saveSettings({sources:[],interests:"new topic",agentId:"main",researchPrompt:DEFAULT_RESEARCH_PROMPT,enabled:false,times:["08:00"],timeZone:"Asia/Shanghai",maxPosts:8,researchTimeoutMinutes:5},null);
             expect(s.publish(r.id,now)?.status).toBe("cancelled");expect(s.posts(10).posts).toHaveLength(0);
             const empty={coverage:"complete" as const,candidates:[],rejected:0};
             s.stage(claim(s,"r2").id,empty);expect(s.publish("r2",now)?.status).toBe("no-results");

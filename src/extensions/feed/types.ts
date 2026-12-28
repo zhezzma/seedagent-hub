@@ -23,6 +23,7 @@ export interface SourceItem {
 }
 export const sourceItemKey=(item:Pick<SourceItem,"sourceId"|"id">)=>item.sourceId+":"+item.id;
 export interface SourceBatch { items: SourceItem[]; successfulSourceIds: string[]; failed: number; }
+export const MAX_RESEARCH_TIMEOUT_MINUTES = Math.floor(2_147_483_647 / 60_000); // Node timer limit
 export interface FeedSettings {
     sources: FeedSource[];
     interests: string;
@@ -31,6 +32,7 @@ export interface FeedSettings {
     times: string[];
     timeZone: string;
     maxPosts: number;
+    researchTimeoutMinutes: number;
     agentId: string | null;
     /** Optional Feed session model as "provider/modelId"; null follows the Agent default. */
     model: string | null;

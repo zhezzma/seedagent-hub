@@ -3,7 +3,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import type { Message } from "@earendil-works/pi-ai";
 import { AgentDoc, LiveDoc, type ConversationId, type SubmissionId, type ToolExecutionApi, type HookApi, type ToolHookCall, type ToolExecutionResult, type Tx, type Extension } from "@earendil-works/pi-durable";
 import { decodeSessionId, encodeSessionId, type ExtensionContext } from "@seedagent/sdk";
-import { hasFeedInput, sourceItemKey, type FeedSettings, type FeedClaim, type FeedSource, type SourceBatch } from "./types.js";
+import { MAX_RESEARCH_TIMEOUT_MINUTES, hasFeedInput, sourceItemKey, type FeedSettings, type FeedClaim, type FeedSource, type SourceBatch } from "./types.js";
 import { collectSource, validateSource, verifySourceItem, fetchGitHubRelease, isGitHubReleaseUrl, distinctRecommendations } from "./sources.js";
 import { DEFAULT_RESEARCH_PROMPT, FeedStore, publicRun } from "./store.js";
 import { fetchResearchArticle, parsePublicTarget } from "./article.js";
@@ -41,6 +41,7 @@ export function validateSettings(current: FeedSettings, input: unknown): FeedSet
     if("times" in p)next.times=normalizeTimes(p.times);
     if("timeZone" in p){if(typeof p.timeZone!=="string"||p.timeZone.length>80)throw new Error("Invalid time zone");new Intl.DateTimeFormat("en",{timeZone:p.timeZone}).format();next.timeZone=p.timeZone;}
     if("maxPosts" in p){if(typeof p.maxPosts!=="number"||!Number.isInteger(p.maxPosts)||p.maxPosts<1||p.maxPosts>16)throw new Error("Invalid maxPosts");next.maxPosts=p.maxPosts;}
+    if("researchTimeoutMinutes" in p){if(typeof p.researchTimeoutMinutes!=="number"||!Number.isInteger(p.researchTimeoutMinutes)||p.researchTimeoutMinutes<1||p.researchTimeoutMinutes>MAX_RESEARCH_TIMEOUT_MINUTES)throw new Error("Invalid research timeout");next.researchTimeoutMinutes=p.researchTimeoutMinutes;}
     if("agentId" in p){if(p.agentId!==null&&(typeof p.agentId!=="string"||!p.agentId||p.agentId.length>200))throw new Error("Invalid Agent");next.agentId=p.agentId;}
     if("model" in p){
         if(p.model===null||p.model==="")next.model=null;
@@ -51,7 +52,7 @@ export function validateSettings(current: FeedSettings, input: unknown): FeedSet
     return next;
 }
 function settingsOf(s: FeedSettings):FeedSettings {
-    return {sources:s.sources,interests:s.interests,researchPrompt:s.researchPrompt,enabled:s.enabled,times:s.times,timeZone:s.timeZone,maxPosts:s.maxPosts,agentId:s.agentId,model:s.model??null};
+    return {sources:s.sources,interests:s.interests,researchPrompt:s.researchPrompt,enabled:s.enabled,times:s.times,timeZone:s.timeZone,maxPosts:s.maxPosts,researchTimeoutMinutes:s.researchTimeoutMinutes,agentId:s.agentId,model:s.model??null};
 }
 function parseModelRef(value:string|null|undefined):{provider:string;model:string}|null {
     if(!value)return null;
@@ -364,7 +365,7 @@ export class FeedService {
             if(this.store.active()?.id!==claim.id||this.stopped)return;
             this.store.fail(claim.id,"Feed research time budget exhausted");
             await this.settleCancellation(claim);
-        }).catch(()=>{});},300_000);
+        }).catch(()=>{});},this.store.state().researchTimeoutMinutes*60_000);
         expiry?.unref();
         const controller=new AbortController();
         const done=this.deliver(claim,recovered,controller.signal).finally(()=>{
@@ -464,7 +465,7 @@ export class FeedService {
         const r=this.store.active(),s=this.store.state();
         if(!r||!this.authorized(r)||!s.bindingId||api.conversationId!==decodeSessionId(r.sessionId)?.conversationId||
             await this.sessions.readAgentId(api,context)!==r.agentId||!await this.validOrigin(r.sessionId,r.agentId,s.bindingId))throw new Error("Feed research authorization is no longer active");
-        if(this.now()-r.startedAt>=300_000)throw new Error("Feed research time budget exhausted");
+        if(this.now()-r.startedAt>=s.researchTimeoutMinutes*60_000)throw new Error("Feed research time budget exhausted");
         return r;
     }
     async gateGeneration(api:HookApi,context:Context,messages?:readonly Message[]){

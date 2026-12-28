@@ -6,9 +6,10 @@ import { EVENT,get,put,post,datetime,runLabels,runSummary,researchConfirm,canRes
 import SessionModelOverrideField from "../../../shared/ui/SessionModelOverrideField.vue";
 import FeedSources from "./FeedSources.vue";
 import type { HostModelGroup } from "@seedagent/sdk/ui";
+import { MAX_RESEARCH_TIMEOUT_MINUTES } from "../types";
 import { plannedTimes } from "./schedule";
 const ctx=useHostContext(),gateway=ctx.api.getBaseUrl();
-interface Draft { interests:string; researchPrompt:string; enabled:boolean; count:number; timeZone:string; maxPosts:number; agentId:string|null; model:string; sources:FeedSource[] }
+interface Draft { interests:string; researchPrompt:string; enabled:boolean; count:number; timeZone:string; maxPosts:number; researchTimeoutMinutes:number; agentId:string|null; model:string; sources:FeedSource[] }
 const tab=ref<"daily"|"research"|"sources"|"history">("daily"),status=ref<FeedStatus>(),draft=ref<Draft>(),runs=ref<FeedRun[]>([]);
 const loading=ref(true),loadingRuns=ref(false),runsLoaded=ref(false),runsError=ref(""),error=ref(""),note=ref(""),noteKind=ref<"info"|"success"|"error"|"warning">("info"),busy=ref(false),cleanupResult=ref<CleanupResult>();
 const dirtyFields=ref(new Set<keyof Draft>());const dirty=computed(()=>dirtyFields.value.size>0);let disposed=false,sequence=0,historySeq=0,off:(()=>void)|undefined;
@@ -23,12 +24,12 @@ const countError=computed(()=>{
     return typeof count==="number"&&Number.isInteger(count)&&count>=1&&count<=24?'':'请输入 1–24 之间的整数。';
 });
 const computedTimes=computed(()=>plannedTimes(draft.value?.count??1,storedTimes.value));
-const canSave=computed(()=>!!draft.value&&canManage.value&&dirty.value&&!busy.value&&!countError.value&&Number.isInteger(draft.value.maxPosts)&&draft.value.maxPosts>=1&&draft.value.maxPosts<=16&&(!draft.value.enabled||!!status.value?.agents.some(a=>a.id===draft.value?.agentId)));
+const canSave=computed(()=>!!draft.value&&canManage.value&&dirty.value&&!busy.value&&!countError.value&&Number.isInteger(draft.value.maxPosts)&&draft.value.maxPosts>=1&&draft.value.maxPosts<=16&&Number.isInteger(draft.value.researchTimeoutMinutes)&&draft.value.researchTimeoutMinutes>=1&&draft.value.researchTimeoutMinutes<=MAX_RESEARCH_TIMEOUT_MINUTES&&(!draft.value.enabled||!!status.value?.agents.some(a=>a.id===draft.value?.agentId)));
 function apply(value:FeedStatus){
     status.value=value;
     const stored=value.settings.times;
     storedTimes.value=[...stored];
-    const latest:Draft={interests:value.settings.interests,researchPrompt:value.settings.researchPrompt,enabled:value.settings.enabled,count:Math.min(24,Math.max(1,stored.length)),timeZone:value.settings.timeZone,maxPosts:value.settings.maxPosts,agentId:value.settings.agentId,model:value.settings.model??"",sources:value.settings.sources.map(source=>({...source}))};
+    const latest:Draft={interests:value.settings.interests,researchPrompt:value.settings.researchPrompt,enabled:value.settings.enabled,count:Math.min(24,Math.max(1,stored.length)),timeZone:value.settings.timeZone,maxPosts:value.settings.maxPosts,researchTimeoutMinutes:value.settings.researchTimeoutMinutes,agentId:value.settings.agentId,model:value.settings.model??"",sources:value.settings.sources.map(source=>({...source}))};
     const previous=draft.value;
     if(previous){
         // Untouched fields follow live settings from other devices.
@@ -72,6 +73,7 @@ async function save(){
     if(fields.has("count")&&d.count!==storedTimes.value.length)next.times=computedTimes.value;
     if(fields.has("timeZone")&&d.timeZone!==s.settings.timeZone)next.timeZone=d.timeZone;
     if(fields.has("maxPosts")&&d.maxPosts!==s.settings.maxPosts)next.maxPosts=d.maxPosts;
+    if(fields.has("researchTimeoutMinutes")&&d.researchTimeoutMinutes!==s.settings.researchTimeoutMinutes)next.researchTimeoutMinutes=d.researchTimeoutMinutes;
     if(fields.has("agentId")&&d.agentId!==s.settings.agentId)next.agentId=d.agentId;
     if(fields.has("model")&&(d.model||null)!==s.settings.model)next.model=d.model||null;
     if(!Object.keys(next).length){dirtyFields.value.clear();apply(s);return;}
@@ -164,6 +166,7 @@ onBeforeUnmount(()=>{disposed=true;off?.();});
                         <label class="flex flex-col gap-1.5">每天更新次数<input v-model.number="draft.count" type="number" min="1" max="24" step="1" inputmode="numeric" class="input input-sm input-bordered w-full" :disabled="!canManage||busy" @input="changed('count')"/></label>
                         <label class="flex flex-col gap-1.5">每轮最多条数<input v-model.number="draft.maxPosts" type="number" min="1" max="16" class="input input-sm input-bordered w-full" :disabled="!canManage||busy" @input="changed('maxPosts')"/></label>
                     </div>
+                    <label class="flex flex-col gap-1.5">研究超时时间（分钟）<input v-model.number="draft.researchTimeoutMinutes" type="number" min="1" :max="MAX_RESEARCH_TIMEOUT_MINUTES" step="1" inputmode="numeric" class="input input-sm input-bordered w-full" :disabled="!canManage||busy" @input="changed('researchTimeoutMinutes')"/></label>
                     <label class="flex flex-col gap-1.5">时区<select v-model="draft.timeZone" class="select select-sm select-bordered w-full" :disabled="!canManage||busy" @change="changed('timeZone')"><option v-for="zone in timeZones" :key="zone" :value="zone">{{localTimeName(zone)}}</option></select></label>
                     <p v-if="countError" role="alert" class="text-xs text-error">{{countError}}</p>
                     <p v-else class="text-xs leading-relaxed text-base-content/60">{{draft.count===storedTimes.length?'执行时间：':'从每天 0 点起平均分配：'}}{{computedTimes.join('、')}}（{{draft.count}} 次，{{localTimeName(draft.timeZone)}}）。</p>

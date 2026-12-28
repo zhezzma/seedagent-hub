@@ -2,7 +2,7 @@ import type { ExtensionHostContext } from "@seedagent/sdk/ui";
 import type { FeedSource, SourceItem } from "../types";
 export type { FeedSource, SourceItem };
 export type RunState="claimed"|"running"|"success"|"no-results"|"partial"|"failed"|"cancelled";
-export interface FeedSettings { interests:string; researchPrompt:string; enabled:boolean; times:string[]; timeZone:string; maxPosts:number; agentId:string|null; model:string|null; sources:FeedSource[]; }
+export interface FeedSettings { interests:string; researchPrompt:string; enabled:boolean; times:string[]; timeZone:string; maxPosts:number; researchTimeoutMinutes:number; agentId:string|null; model:string|null; sources:FeedSource[]; }
 export interface ModelGroup { provider:string; models:{id:string;name:string}[]; }
 export interface FeedRun { id:string; status:RunState; trigger:"manual"|"scheduled"|"recommend"; startedAt:number; finishedAt:number|null; publishedCount:number; message?:string; }
 export interface FeedAgent { id:string; name:string; searchAvailable?:boolean; }
