@@ -39,7 +39,7 @@ owner 可在安全连接中**明确同意风险后**启用 trusted-host（默认
 
 若要求真正 OS 隔离：必须独立受控 broker（不受 Agent root 控制）、由权限受限 Agent 调用、profile/密钥属隔离账户/VM、可信 UI 直接连 broker，且 host/Agent shell 无法获取凭据和控制权。单纯新UID/子进程/加密盘面不等于真实隔离。独立 broker/hardened agent env 为后续专项，一期不假称支持，不为完成密码功能偷偷放宽。
 
-Chromium renderer sandbox 尽量强制 chromiumSandbox:true，不默默传 --no-sandbox。Linux host 常以root运行，owner 可以指定**已存在且验证过**的非root OS 账户 uid/gid，或在初始化资料时弹窗确认后创建专用系统账户 `seedagent-browser`（`useradd --system --user-group --no-create-home --no-mail --no-log-init --shell nologin`，无 nologin 时回退 `/bin/false`；已存在则只读复用其 uid/gid，不修改该账户）。专用 HOME/data 路径由 root 父进程 spawn worker 降权，无 sudo、无系统包安装；仅对本次创建的资料目录链做定向 chown（不开放 /root、不递归改用户目录）。实际可用的 scoped worker 能保护网页 renderer，但 root Agent 仍可读。无有效账户或 sandbox 自检失败则阻断相应启动，解释配置要求。Windows 同账号 worker 的沙箱仍不隔离同账号恶意 Agent。Headless 只网页viewport，不需要 Xvfb，不伪称系统认证可自动做。
+Chromium renderer sandbox 尽量强制 chromiumSandbox:true，不默默传 --no-sandbox。Linux host 常以root运行，owner 可以指定**已存在且验证过**的非root OS 账户 uid/gid，或在初始化资料时弹窗确认后创建专用系统账户 `seedagent-browser`（`useradd --system --user-group --no-create-home --no-log-init --shell nologin`，无 nologin 时回退 `/bin/false`；已存在则只读复用其 uid/gid，不修改该账户）。专用 HOME/data 路径由 root 父进程 spawn worker 降权，无 sudo、无系统包安装；仅对本次创建的资料目录链做定向 chown（不开放 /root、不递归改用户目录）。实际可用的 scoped worker 能保护网页 renderer，但 root Agent 仍可读。无有效账户或 sandbox 自检失败则阻断相应启动，解释配置要求。Windows 同账号 worker 的沙箱仍不隔离同账号恶意 Agent。Headless 只网页viewport，不需要 Xvfb，不伪称系统认证可自动做。
 
 ### 3.2 Owner 权限、传输及秘密边界
 

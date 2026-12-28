@@ -29,7 +29,7 @@ export function ensureWorkerUser():{uid:number;gid:number;created:boolean}{
  if(existing)return {...existing,created:false};
  const shell=existsSync("/usr/sbin/nologin")?"/usr/sbin/nologin":existsSync("/sbin/nologin")?"/sbin/nologin":"/bin/false";
  const useradd=existsSync("/usr/sbin/useradd")?"/usr/sbin/useradd":existsSync("/sbin/useradd")?"/sbin/useradd":"useradd";
- const result=spawnSync(useradd,["--system","--user-group","--no-create-home","--no-mail","--no-log-init","--shell",shell,WORKER_USERNAME],{encoding:"utf8",timeout:15000});
+ const result=spawnSync(useradd,["--system","--user-group","--no-create-home","--no-log-init","--shell",shell,WORKER_USERNAME],{encoding:"utf8",timeout:15000});
  if(result.error||result.status!==0){
   // A concurrent request may have won the create race; reuse it instead of failing.
   const raced=readPasswdEntry(WORKER_USERNAME);
