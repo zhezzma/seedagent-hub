@@ -8,6 +8,7 @@ import {latestVersion,PLAYWRIGHT} from "../../../src/extensions/browser/installe
 import {createProfile} from "../../../src/extensions/browser/profiles.js";
 import {BrowserManager} from "../../../src/extensions/browser/manager.js";
 import {BrowserLogin} from "../../../src/extensions/browser/login.js";
+import {createBrowserRoutes} from "../../../src/extensions/browser/browser-routes.js";
 import {createBrowserTool} from "../../../src/extensions/browser/tool.js";
 import {EventEmitter} from "node:events";
 import {cleanupOrphan,IpcDriver,sanitizeWorkerError} from "../../../src/extensions/browser/driver.js";
@@ -33,7 +34,73 @@ function fixture(){
  return {manager,login,task,row};
 }
 describe("browser lifecycle and telemetry",()=>{
- it("hides confirmed lost records during startup but preserves stop history and receipts",async()=>{
+ it("does not spend both shared worker command slots on simultaneous viewer frames",async()=>{
+  const {manager,task}=fixture();manager.store.mutate(d=>d.tasks.push({...task,id:"sibling",taskId:"sibling"}));
+  let release!:(v:unknown)=>void;
+  const held=new Promise(resolve=>release=resolve);
+  const reply={bytes:"Zml4dHVyZQ==",generation:"g",tabId:"tab",epoch:1,viewport:{width:100,height:100}};
+  const call=vi.fn(async()=>held),driver={health:()=>true,call},group={driver,tasks:new Set(["t","sibling"]),hostTaskId:"t"};
+  const live=(manager as unknown as {live:Map<string,unknown>}).live;
+  live.set("t",{driver,group});live.set("sibling",{driver,group});
+  const first=manager.frame("t",owner);
+  await vi.waitFor(()=>expect(call).toHaveBeenCalledOnce());
+  const second=manager.frame("sibling",owner).then(()=>({status:200}),e=>({status:e.status}));
+  try{
+   const response=await Promise.race([second,new Promise(r=>setTimeout(()=>r("capture occupies second slot"),50))]);
+   expect(response).toEqual({status:409});
+   expect(call).toHaveBeenCalledOnce();
+  }finally{release(reply);await first;await second}
+ });
+ it("reads one fresh state snapshot per frame authorization stage and rechecks after capture",async()=>{
+  const {manager,login,task}=fixture();
+  manager.ctx.host.authPrincipal=()=>owner;
+  let resolveFrame!:(value:unknown)=>void;
+  const result={bytes:"Zml4dHVyZQ==",generation:"g",tabId:"tab",epoch:1,viewport:{width:100,height:100}};
+  const call=vi.fn().mockResolvedValue(result);
+  (manager as unknown as {live:Map<string,unknown>}).live.set(task.id,{driver:{health:()=>true,call}});
+  const routes=createBrowserRoutes(manager.ctx,manager,login),read=vi.spyOn(manager.store,"read");
+  const clock=vi.spyOn(Date,"now").mockReturnValue(Date.now());
+  try{
+   const response=await routes.request("/tasks/t/frame");expect(response.status).toBe(200);
+   expect(read).toHaveBeenCalledTimes(4);
+   read.mockClear();
+   clock.mockReturnValue(Date.now()+500);
+   call.mockImplementationOnce(()=>new Promise(resolve=>{resolveFrame=resolve}));
+   const pending=routes.request("/tasks/t/frame");
+   await vi.waitFor(()=>expect(resolveFrame).toBeTypeOf("function"));
+   manager.ctx.host.isAuthPrincipalActive=()=>false;
+   resolveFrame(result);
+   expect((await pending).status).toBe(403);
+  }finally{clock.mockRestore();read.mockRestore()}
+ });
+ it("coalesces unchanged motion activity while preserving worker changes and idempotent input receipts",async()=>{
+  const {manager,task}=fixture();
+  const clock=vi.spyOn(Date,"now").mockReturnValue(Date.now());
+  let result={generation:task.generation,tabs:task.tabs,tabId:task.tabId,viewport:task.viewport,credentialFocus:undefined as boolean|undefined,editTarget:undefined as string|undefined};
+  const call=vi.fn(async()=>structuredClone(result));
+  (manager as unknown as {live:Map<string,unknown>}).live.set(task.id,{driver:{health:()=>true,call}});
+  try{
+   const taken=await manager.takeover("t",owner,task.generation,task.revision,"motion-lease");
+   const emit=vi.mocked(manager.ctx.events.broadcast);emit.mockClear();
+   const before=manager.store.read(),args={type:"wheel",x:1,y:1,deltaY:20,tabId:"tab",viewportEpoch:1};
+   for(let i=0;i<12;i++)await manager.manual("t",owner,task.generation,taken.leaseId,"manual",args,"motion-"+i);
+   expect(manager.store.read()).toEqual(before);expect(emit).not.toHaveBeenCalled();
+   const calls=call.mock.calls.length;
+   await manager.manual("t",owner,task.generation,taken.leaseId,"manual",args,"motion-0");
+   expect(call).toHaveBeenCalledTimes(calls);
+   clock.mockReturnValue(Date.now()+1001);
+   const active=await manager.manual("t",owner,task.generation,taken.leaseId,"manual",args,"activity");
+   expect(active.lastActivity).toBe(Date.now());expect(active.revision).toBe(taken.task.revision+1);
+   result={...result,editTarget:"new-focus"};
+   const focused=await manager.manual("t",owner,task.generation,taken.leaseId,"manual",args,"focus-change");
+   expect(focused.revision).toBe(active.revision+1);expect(manager.editTarget("t")).toBe("new-focus");
+   result={...result,viewport:{...result.viewport,epoch:2}};
+   const navigated=await manager.manual("t",owner,task.generation,taken.leaseId,"manual",args,"epoch-change");
+   expect(navigated.revision).toBe(focused.revision+1);expect(navigated.viewport.epoch).toBe(2);
+   await expect(manager.manual("t",owner,task.generation,taken.leaseId,"manual",args,"stale-frame")).rejects.toMatchObject({code:"browser_input_stale"});
+  }finally{clock.mockRestore()}
+ });
+ it("hides confirmed terminal records during startup but preserves history and receipts",async()=>{
   const {manager:initial,task}=fixture(),cleaner=vi.fn(async()=>true);
   const manager=new BrowserManager(initial.ctx,undefined,cleaner);
   const profile=savedProfile(manager);
@@ -47,7 +114,7 @@ describe("browser lifecycle and telemetry",()=>{
    expect(cleaner).toHaveBeenCalledTimes(1);
    expect(manager.task("t")).toMatchObject({state:"lost",cleanupUncertain:false,dismissed:true,requestId:"original",profileId:profile.id});
    expect(manager.task("old-lost")).toMatchObject({dismissed:true});
-   expect(manager.task("stopped")).not.toHaveProperty("dismissed");
+   expect(manager.task("stopped")).toMatchObject({state:"stopped",cleanupUncertain:false,dismissed:true});
    expect(manager.store.read().profiles).toEqual([profile]);
   }finally{await manager.dispose()}
  });
@@ -71,6 +138,24 @@ describe("browser lifecycle and telemetry",()=>{
   await tick();expect(cleaner).toHaveBeenCalledTimes(3);
   expect(manager.store.read()).toEqual(settled);
  });
+ it("keeps uncertain stopped records visible until cleanup is confirmed, without cleaning already stopped records",async()=>{
+  const {manager:initial,task}=fixture(),cleaner=vi.fn(async(_task:Task)=>false);
+  const manager=new BrowserManager(initial.ctx,undefined,cleaner);
+  manager.store.mutate(d=>{d.tasks=[{...task,state:"stopped",cleanupUncertain:true},{...task,id:"confirmed",state:"stopped",cleanupUncertain:false}];d.requests=[]});
+  const tick=()=> (manager as unknown as {tick():Promise<void>}).tick();
+  try{
+   await manager.start();
+   expect(cleaner).toHaveBeenCalledOnce();
+   expect(cleaner.mock.calls[0]?.[0]).toMatchObject({id:"t"});
+   expect(manager.task("t")).not.toHaveProperty("dismissed");
+   expect(manager.task("confirmed")).toMatchObject({dismissed:true,cleanupUncertain:false});
+   await tick();expect(cleaner).toHaveBeenCalledTimes(2);
+   expect(manager.task("t")).not.toHaveProperty("dismissed");
+   cleaner.mockResolvedValueOnce(true);
+   await tick();expect(manager.task("t")).toMatchObject({state:"stopped",dismissed:true,cleanupUncertain:false});
+   await tick();expect(cleaner).toHaveBeenCalledTimes(3);
+  }finally{await manager.dispose()}
+ });
  it("does not retry an uncertain lost sibling while a human-controlled profile remains active",async()=>{
   const {manager:initial,task}=fixture(),cleaner=vi.fn(async()=>true);
   const manager=new BrowserManager(initial.ctx,undefined,cleaner);
@@ -91,7 +176,7 @@ describe("browser lifecycle and telemetry",()=>{
   await tick();
   expect(cleaner).toHaveBeenCalledTimes(1);
   expect(manager.task("t")).toMatchObject({dismissed:true,cleanupUncertain:false});
-  expect(manager.task("active")).not.toHaveProperty("dismissed");
+  expect(manager.task("active")).toMatchObject({state:"stopped",dismissed:true});
  });
  it("idle tick reads once and preserves unrelated pending terminal notification delivery",async()=>{
   const {manager,task,row}=fixture();

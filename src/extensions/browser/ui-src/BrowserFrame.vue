@@ -46,6 +46,7 @@ async function poll(){
         // capture budget. Spread only rejected requests, never raise capture rate.
         if(r.status===429){rateLimitDelay=100+Math.floor(Math.random()*381);return;}
         if(r.status===409||r.status>=500)return;
+        if(r.status===401||r.status===403||r.status===404||r.status===410){clear();emit("stale");return;}
         if(!r.ok){interrupted.value=true;return;}
         if(!sameFrame(props.task,r.headers)){stale();return;}
         const blob=await r.blob();

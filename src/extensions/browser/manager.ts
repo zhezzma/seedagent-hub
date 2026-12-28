@@ -10,7 +10,7 @@ import {launchDriver,cleanupOrphan,profileAvailable} from "./driver.js";
 import {BrowserError,finished,permitted,principalKey,terminal,type BrowserDriver,type Frame,type LoginRequest,type NetworkDenial,type Permission,type Principal,type Profile,type Scope,type Task,type WorkerResult,type Settings} from "./types.js";
 async function ctxBranch(ctx:ExtensionContext,tx:import("@earendil-works/pi-durable").Tx,branchId:number,rootId:import("@earendil-works/pi-durable").ConversationId){const meta=await ctx.sessions.readMeta(tx as never,branchId as never,BACKGROUND_CONTEXT);return !!meta&&!meta.deleted&&String(meta.ownerSessionId)===String(rootId)}
 type Lease={id:string;requestId:string;principal:Principal;expiresAt:number;receipts:Map<string,{hash:string;task?:Task}>};
-type Shared={driver:BrowserDriver;proxy:{close():void;recheck():void};tasks:Set<string>;hostTaskId:string};
+type Shared={driver:BrowserDriver;proxy:{close():void;recheck():void};tasks:Set<string>;hostTaskId:string;capturing?:boolean};
 type Live={driver:BrowserDriver;proxy:{close():void;recheck():void};lease?:Lease;editTarget?:string|null;group?:Shared};
 export class BrowserManager {
  readonly store:BrowserStore;
@@ -35,14 +35,14 @@ export class BrowserManager {
  lastDenial(taskId:string):NetworkDenial|undefined{return this.denials.get(taskId)}
  latestDenial():NetworkDenial|undefined{return this.latestNetworkDenial}
  recordDenial(taskId:string,denial:NetworkDenial){this.denials.set(taskId,denial);this.latestNetworkDenial=denial}
- task(id:string):Task{const t=this.tasks().find(t=>t.id===id);if(!t)throw new BrowserError("Browser task not found",404);return t}
+ task(id:string,data:BrowserData=this.store.read()):Task{const t=data.tasks.find(t=>t.id===id);if(!t)throw new BrowserError("Browser task not found",404);return t}
  private revocations=new Map<string,()=>void>();
  watchPrincipal(p:Principal){if(p.kind!=="device"||this.revocations.has(p.id))return;
  const dispose=this.ctx.host.onAuthPrincipalRevoked(p,()=>{this.revocations.delete(p.id);this.onRevoked?.(p.id);void this.revokeDevice(p.id)});this.revocations.set(p.id,dispose)}
  onRevoked?:(deviceId:string)=>void;
  // Callers that already hold a store snapshot pass it; permissions never needs a fresh read of its own.
  permissions(p:Principal,permission:Permission,t:Scope,data:BrowserData=this.store.read()){if(!this.ctx.host.isAuthPrincipalActive(p))return false;this.watchPrincipal(p);const grants=data.grants;return permitted(grants,p,permission,t)&&(permission!=="login-once"||(permitted(grants,p,"viewer",t)&&permitted(grants,p,"control",t)))}
- assertPermission(p:Principal,permission:Permission,t:Scope){if(!this.permissions(p,permission,t))throw new BrowserError("Browser permission denied",403)}
+ assertPermission(p:Principal,permission:Permission,t:Scope,data?:BrowserData){if(!this.permissions(p,permission,t,data))throw new BrowserError("Browser permission denied",403)}
  assertOwner(p:Principal){if(p.kind!=="owner"||!this.ctx.host.isAuthPrincipalActive(p))throw new BrowserError("Owner required",403)}
  busy(){return this.maintenance||this.tasks().some(t=>!terminal(t.state)||t.cleanupUncertain!==false)}
  setMaintenance(value:boolean){this.maintenance=value}
@@ -53,15 +53,14 @@ export class BrowserManager {
  emit(t:Task){if(t.sessionId)this.ctx.events.emit(t.sessionId,"ext.browser_state",{taskId:t.id,revision:t.revision,changed:true},{agentId:t.agentId});else this.ctx.events.broadcast({event:"ext.browser_state",data:{taskId:t.id,revision:t.revision,changed:true}})}
  notifyRequest(row:LoginRequest){this.ctx.events.emit(row.sessionId,"ext.browser_state",{taskId:row.taskId,requestId:row.id,revision:row.revision,changed:true},{agentId:row.agentId})}
  async start(){for(const t of this.tasks().filter(t=>!terminal(t.state))){const clean=await this.cleaner(t);this.touch(t.id,x=>{x.state="lost";x.cleanupUncertain=!clean});this.onInvalidated?.(t,"stale")}
-  for(const t of this.tasks().filter(t=>terminal(t.state)&&t.state!=="lost"&&t.cleanupUncertain!==false)){if(await this.cleaner(t))this.touch(t.id,x=>{x.cleanupUncertain=false;x.rssMb=null})}
-  await this.clearLost();
+  await this.clearFinished();
   this.timer=setInterval(()=>{if(this.ticking)return;this.ticking=true;void this.tick().catch(()=>{}).finally(()=>{this.ticking=false})},5000);this.timer.unref?.()
  }
  async dispose(){for(const drop of this.revocations.values())drop();this.revocations.clear();if(this.timer)clearInterval(this.timer);if(!await this.stopAll())throw new BrowserError("Some browser cleanup has not been confirmed",409)}
  private async tick(){
   const initial=this.store.read(),active=initial.tasks.filter(t=>!terminal(t.state));
   if(!active.length){
-   await this.clearLost(initial.tasks);
+   await this.clearFinished(initial.tasks);
    if(initial.requests.some(r=>!finished(r.state)||r.delivery==="pending"))await this.onTick?.();
    return;
   }
@@ -95,11 +94,11 @@ export class BrowserManager {
    const candidate=latest.tasks.filter(t=>!terminal(t.state)&&t.control==="agent"&&!waiting(latest,t.id)).sort((a,b)=>a.lastActivity-b.lastActivity)[0];
    if(candidate)await this.stop(candidate.id,"stopped",(d,t)=>overBudget(d)&&t.control==="agent"&&!waiting(d,t.id)&&t.lastActivity===candidate.lastActivity);
   }
-  await this.clearLost();
+  await this.clearFinished();
   await this.onTick?.()
  }
- private async clearLost(tasks=this.tasks()){
-  for(const t of tasks.filter(t=>t.state==="lost"&&!t.dismissed)){
+ private async clearFinished(tasks=this.tasks()){
+  for(const t of tasks.filter(t=>terminal(t.state)&&!t.dismissed)){
    try{
     const settled=t.cleanupUncertain===false?t:await this.retryCleanup(t.id);
     if(settled.cleanupUncertain===false)await this.dismiss(t.id);
@@ -363,8 +362,8 @@ export class BrowserManager {
    l.lease=lease;const task=this.touch(id,x=>{x.control="human"});return {leaseId:lease.id,task}
   })
  }
- private verifyLease(t:Task,p:Principal,generation:string,leaseId:string){
-  this.match(t,generation);this.assertPermission(p,"control",t);const l=this.liveDriver(t.id);
+ private verifyLease(t:Task,p:Principal,generation:string,leaseId:string,data?:BrowserData){
+  this.match(t,generation);this.assertPermission(p,"control",t,data);const l=this.liveDriver(t.id);
   if(!l.lease||l.lease.id!==leaseId||l.lease.expiresAt<Date.now()||principalKey(l.lease.principal)!==principalKey(p))throw new BrowserError("Control lease expired",409);
   return l
  }
@@ -391,10 +390,12 @@ export class BrowserManager {
   })
  }
  async manual(id:string,p:Principal,generation:string,leaseId:string,op:string,args:Record<string,unknown>,requestId:string,assertTransport?:()=>void){
-  return this.exclusive(id,async()=>{assertTransport?.();const t=this.task(id),l=this.verifyLease(t,p,generation,leaseId);
-   if(op==="navigate"&&typeof args.url==="string"){args.url=normalizeAddress(String(args.url));await authorizeOrigin(args.url as string,t,()=>this.store.read().origins,this.forbiddenPorts);}
-   if(op==="tab"&&typeof args.url==="string"){args.url=normalizeAddress(String(args.url));await authorizeOrigin(args.url as string,t,()=>this.store.read().origins,this.forbiddenPorts);}
-   assertTransport?.();this.verifyLease(this.task(id),p,generation,leaseId);const before=t.viewport.epoch;
+  return this.exclusive(id,async()=>{assertTransport?.();const initial=this.store.read(),t=this.task(id,initial),l=this.verifyLease(t,p,generation,leaseId,initial);
+   if((op==="navigate"||op==="tab")&&typeof args.url==="string"){
+    args.url=normalizeAddress(String(args.url));await authorizeOrigin(args.url as string,t,()=>this.store.read().origins,this.forbiddenPorts);
+    assertTransport?.();const fresh=this.store.read();this.verifyLease(this.task(id,fresh),p,generation,leaseId,fresh);
+   }
+   const before=t.viewport.epoch;
    const receipt=l.lease!.receipts.get(requestId);const hash=createHmac("sha256",this.receiptKey).update(JSON.stringify({op,args})).digest("hex");if(receipt){if(receipt.hash!==hash)throw new BrowserError("Input identity mismatch",409);if(!receipt.task)throw new BrowserError("Earlier browser operation result unknown; observe fresh state before reacquiring",409);return receipt.task}if(l.lease!.receipts.size>=4096)throw new BrowserError("Control lease command limit; reacquire control",429);
    if(op==="manual"&&(args.viewportEpoch!==before||args.tabId!==t.tabId))throw new BrowserError("Frame is stale",409,"browser_input_stale");
    l.lease!.expiresAt=Date.now()+30000;
@@ -410,8 +411,14 @@ export class BrowserManager {
      }
      l.lease=undefined;this.touch(id,x=>{x.control=x.sessionId?"agent":"human";x.needsObservation=true});this.onInvalidated?.(t,"uncertain");throw e
     }
-    if(!l.lease||l.lease.expiresAt<=Date.now()||!this.permissions(p,"control",t)){l.lease=undefined;this.touch(id,x=>{this.applyWorker(x,result);x.control=x.sessionId?"agent":"human";x.needsObservation=true});this.onInvalidated?.(t,"uncertain");throw new BrowserError("Control revoked; result uncertain",409)}
-   const updated=this.touch(id,x=>this.applyWorker(x,result));l.lease!.receipts.set(requestId,{hash,task:updated});if(updated.viewport.epoch!==before)this.onInvalidated?.(updated,"stale");return updated
+    const currentData=this.store.read(),current=this.task(id,currentData);
+    if(!l.lease||l.lease.expiresAt<=Date.now()||!this.permissions(p,"control",current,currentData)){l.lease=undefined;this.touch(id,x=>{this.applyWorker(x,result);x.control=x.sessionId?"agent":"human";x.needsObservation=true});this.onInvalidated?.(t,"uncertain");throw new BrowserError("Control revoked; result uncertain",409)}
+   // Motion still receives full worker state; write any real change immediately,
+   // but coalesce unchanged activity updates to one per second.
+   const {editTarget,...info}=result;
+   const unchangedMotion=op==="manual"&&(args.type==="move"||args.type==="wheel")&&Date.now()-current.lastActivity<1000&&
+    this.editTarget(id)===editTarget&&Object.entries(info).every(([key,value])=>JSON.stringify((current as unknown as Record<string,unknown>)[key])===JSON.stringify(value));
+   const updated=unchangedMotion?current:this.touch(id,x=>this.applyWorker(x,result));l.lease!.receipts.set(requestId,{hash,task:updated});if(updated.viewport.epoch!==before)this.onInvalidated?.(updated,"stale");return updated
   })
  }
  private async refreshFrameState(t:Task,driver:BrowserDriver){
@@ -423,21 +430,24 @@ export class BrowserManager {
  }
  private frames=new Map<string,{last:number;lastPassive?:number}>();
  async frame(id:string,p:Principal):Promise<Frame>{
-  this.assertPermission(p,"viewer",this.task(id));
+  const viewerTask=()=>{const data=this.store.read(),t=this.task(id,data);this.assertPermission(p,"viewer",t,data);return t};
+  viewerTask();
   const now=Date.now(),last=this.frames.get(id),controller=this.controlHolder(id),controlled=controller===principalKey(p);
-  // The task's total capture budget is unchanged. Passive clients share a
+  // Limit active viewing to about 12 frames per second. Passive clients share a
   // separate 480ms allowance, so an active controller cannot starve them.
-  const interval=controller?100:480;
+  const interval=controller?80:480;
   if(last&&(now-last.last<interval||!controlled&&last.lastPassive!==undefined&&now-last.lastPassive<480))throw new BrowserError("Frame rate limited",429);
   this.frames.set(id,{last:now,lastPassive:controlled?last?.lastPassive:now});
-  // Frames are disposable; never queue old captures behind navigation or input.
-  if(this.locks.has(id))throw new BrowserError("Frame temporarily unavailable",409);
-  return this.exclusive(id,async()=>{const t=this.task(id);this.assertPermission(p,"viewer",t);const driver=this.liveDriver(id).driver;
+  // Frames are disposable; do not queue them or occupy both shared IPC slots.
+  const group=this.live.get(id)?.group;
+  if(this.locks.has(id)||group?.capturing)throw new BrowserError("Frame temporarily unavailable",409);
+  if(group)group.capturing=true;
+  try{return await this.exclusive(id,async()=>{const t=viewerTask(),driver=this.liveDriver(id).driver;
    const f=await driver.call<{bytes:string;generation:string;tabId:string;epoch:number;viewport:{width:number;height:number}}>("frame",{taskId:id});
    if(t.viewport.epoch!==f.epoch||t.tabId!==f.tabId||t.credentialFocus)await this.refreshFrameState(t,driver);
-   this.assertPermission(p,"viewer",this.task(id));
+   viewerTask();
    return {bytes:Buffer.from(f.bytes,"base64"),generation:f.generation,tabId:f.tabId,viewport:{...f.viewport,epoch:f.epoch}}
-  })
+  })}finally{if(group)group.capturing=false}
  }
  // Login callers already hold the task lock. Never persist the worker's edit target.
  async syncLoginPage(id:string){

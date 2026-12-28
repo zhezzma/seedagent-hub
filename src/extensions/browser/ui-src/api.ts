@@ -66,11 +66,17 @@ export function useTask(ctx:ExtensionHostContext,id:()=>string|undefined): {task
     const gateway=ctx.api.getBaseUrl();
     const refresh=async()=>{ const key=id(); const seq=++scope;
         if(!key||ctx.api.getBaseUrl()!==gateway){task.value=undefined;return;}
-        try { const res=await get<{tasks:Task[]}>(ctx,"/tasks"); if(seq!==scope||id()!==key||ctx.api.getBaseUrl()!==gateway)return;const next=res.tasks.find(t=>t.id===key);if(!next||!task.value||next.generation!==task.value.generation||next.revision>=task.value.revision)task.value=next;error.value=""; }
-        catch {if(seq===scope){task.value=undefined;error.value="浏览器连接中断，正在等待恢复";}}
+        try { const res=await get<{tasks:Task[]}>(ctx,"/tasks"); if(seq!==scope||id()!==key||ctx.api.getBaseUrl()!==gateway)return;const next=res.tasks.find(t=>t.id===key);if(!next?.canView||!task.value||next.generation!==task.value.generation||next.revision>=task.value.revision){task.value=next;error.value="";} }
+        catch (err) {
+            if(seq!==scope||id()!==key||ctx.api.getBaseUrl()!==gateway)return;
+            const code=typeof err==="object"&&err&&"code" in err?Number(err.code):undefined;
+            const temporary=err instanceof TypeError||(err instanceof Error&&err.name==="AbortError")||code===0||code!==undefined&&code>=500;
+            if(!temporary||!task.value?.canView)task.value=undefined;
+            error.value="浏览器状态更新失败，正在等待恢复";
+        }
     };
     useRefresh(ctx,refresh,1500);
-    watch(id,()=>{task.value=undefined;void refresh();});
+    watch([id,()=>ctx.api.getBaseUrl()],()=>{task.value=undefined;error.value="";void refresh();},{flush:"sync"});
     onBeforeUnmount(()=>{++scope;task.value=undefined;});
     return {task,error,refresh};
 }

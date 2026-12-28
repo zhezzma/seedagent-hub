@@ -142,6 +142,53 @@ it("accepts a valid JPEG that takes longer than 2500ms but less than the worker 
  }finally{vi.clearAllTimers();vi.useRealTimers()}
 });
 
+it("drops queued input and clears any old pointer gesture across a transient state failure",async()=>{
+ const s=ui("BrowserViewer.vue"),wait=deferred<void>(),post=vi.fn();
+ const task={value:{id:"t",generation:"g",tabId:"tab",viewport:{epoch:1}}},frame={value:{epoch:1}},lease={value:"held"},controlled={value:true};
+ let onError!:(message:string)=>void;
+ const clearHeld=vi.fn(),invalidateLease=vi.fn();
+ const f=compile("let inputEpoch=0,layoutEpoch=0,focusSequence=0,focusPending=true,reacquireBlocked=false,activePointer={touch:false},queuedWheel;let inputChain=wait.promise;"+
+  section(s,"watch(error,message=>","function scrollAt(")+section(s,"function input(","function pointerDown("),
+  {wait,task,frame,lease,controlled,error:{value:""},watch:(_source:unknown,fn:(message:string)=>void)=>{onError=fn},props:{taskId:"t"},
+   clearHeld,invalidateLease,post,current:()=>true,aligned:{value:true},canType:{value:true},body:()=>({})},"({input,settled:()=>inputChain,gesture:()=>activePointer})");
+ f.input({type:"move",x:1,y:1});
+ onError("transient");expect(f.gesture()).toBeUndefined();expect(clearHeld).toHaveBeenCalledWith("t");expect(invalidateLease).toHaveBeenCalledOnce();
+ // Even if state recovers before an older queued handler starts, it cannot send.
+ wait.resolve();await f.settled();expect(post).not.toHaveBeenCalled();
+});
+it("retains last authorized task for a transient refresh failure, but clears explicit denial and target switches",async()=>{
+ const source=ui("api.ts").slice(ui("api.ts").indexOf("export function useTask(")).replace("export function","function");
+ let key="t",gateway="fixture",watchTarget!:()=>void;
+ const authorized={id:"t",generation:"g",revision:1,canView:true};
+ const get=vi.fn().mockResolvedValue({tasks:[authorized]});
+ const useTask=compile(source,{ref,get,useRefresh:vi.fn(),watch:(_source:unknown,fn:()=>void)=>{watchTarget=fn},onBeforeUnmount:vi.fn()},"useTask");
+ const f=useTask({api:{getBaseUrl:()=>gateway}},()=>key);
+ await f.refresh();
+ expect(f.task.value).toEqual(authorized);
+ get.mockRejectedValueOnce(new TypeError("network timeout"));await f.refresh();
+ expect(f.task.value).toEqual(authorized);expect(f.error.value).not.toBe("");
+ get.mockResolvedValueOnce({tasks:[{...authorized,revision:2}]});await f.refresh();
+ expect(f.task.value.revision).toBe(2);expect(f.error.value).toBe("");
+ get.mockRejectedValueOnce(Object.assign(Error("permission denied"),{code:403}));await f.refresh();
+ expect(f.task.value).toBeUndefined();expect(f.error.value).not.toBe("");
+ get.mockResolvedValueOnce({tasks:[authorized]});await f.refresh();
+ const old=deferred<{tasks:unknown[]}>();get.mockReturnValueOnce(old.promise);
+ const pending=f.refresh();key="other";watchTarget();
+ expect(f.task.value).toBeUndefined();old.resolve({tasks:[authorized]});await pending;
+ expect(f.task.value).toBeUndefined();
+ key="t";get.mockResolvedValueOnce({tasks:[authorized]});await f.refresh();
+ gateway="other-gateway";watchTarget();expect(f.task.value).toBeUndefined();
+});
+it("clears previously decoded frame as soon as its next response is unauthorized",async()=>{
+ const s=ui("BrowserFrame.vue"),clear=vi.fn(),emit=vi.fn(),fetch=vi.fn().mockResolvedValue({status:403,ok:false});
+ const handles=new Set<object>(),setTimeout=()=>{const h={};handles.add(h);return h;},clearTimeout=(h:object)=>{handles.delete(h);};
+ const f=compile(section(s,"const FRAME_TIMEOUT=","const props=")+"let stopped=false,polling=false,seq=0,ctrl,timer,lastFrameAt=0,meta;"+section(s,"async function poll(","function loaded("),
+  {props:{task:{id:"t"},interval:84},visible:()=>true,ctx:{api:{fetch}},apiPrefix:"",taskPath:()=>"/frame",setTimeout,clearTimeout,clear,emit},"({poll})");
+ await f.poll();
+ expect(clear).toHaveBeenCalledOnce();expect(emit).toHaveBeenCalledWith("stale");
+ expect(handles.size).toBe(1);
+});
+
 it("frame reconnect keeps one request and one next poll",async()=>{
  const s=ui("BrowserFrame.vue"),pending=deferred<{status:number}>(),fetch=vi.fn(()=>pending.promise);
  const handles=new Set<object>(),fakeSetTimeout=()=>{const h={};handles.add(h);return h;},fakeClearTimeout=(h:object)=>{handles.delete(h);};

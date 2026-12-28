@@ -7,7 +7,7 @@ import { type Task, type PendingLogin, useTask, get, post, taskPath, requestId, 
 const props=defineProps<{taskId:string;loginRequestId?:string}>();const ctx=useHostContext();
 const {task,error,refresh}=useTask(ctx,()=>props.taskId);
 const loginClaim=ref("");const loginRevision=ref<number>();const address=ref("");const lease=ref("");const failure=ref("");const busy=ref(false);const keyboard=ref(false);const surface=ref<HTMLElement>();const typing=ref<HTMLInputElement>();
-const frame=ref<{generation:string;epoch:number;tabId:string;width:number;height:number}>();const gateway=ctx.api.getBaseUrl();let stopped=false;let composingFor:string|null=null;let lastCommit="";let committing:ReturnType<typeof setTimeout>|undefined;let focusSequence=0;let focusPending=false;let inputChain=Promise.resolve();let lastMoveAt=0;let layoutEpoch=0;let reacquireBlocked=false;let resizeObserver:ResizeObserver|undefined;let activePointer:{id:number;x:number;y:number;lastX:number;lastY:number;touch:boolean;moved:boolean;button:"left"|"right"}|undefined;
+const frame=ref<{generation:string;epoch:number;tabId:string;width:number;height:number}>();const gateway=ctx.api.getBaseUrl();let stopped=false;let composingFor:string|null=null;let lastCommit="";let committing:ReturnType<typeof setTimeout>|undefined;let focusSequence=0;let focusPending=false;let inputChain=Promise.resolve();let lastMoveAt=0;let layoutEpoch=0;let inputEpoch=0;let reacquireBlocked=false;let resizeObserver:ResizeObserver|undefined;let activePointer:{id:number;x:number;y:number;lastX:number;lastY:number;touch:boolean;moved:boolean;button:"left"|"right"}|undefined;
 type HeldTakeover={requestId:string;generation:string;gateway:string};
 const heldKey=(id:string)=>"browser.heldTakeover:"+id;
 function readHeld(id:string):HeldTakeover|undefined{const raw=ctx.shared.get(heldKey(id));if(!raw||typeof raw!=="object")return undefined;const v=raw as Partial<HeldTakeover>;return typeof v.requestId==="string"&&typeof v.generation==="string"&&v.gateway===gateway?v as HeldTakeover:undefined;}
@@ -15,7 +15,7 @@ function saveHeld(id:string,generation:string,reqId:string){ctx.shared.set(heldK
 function clearHeld(id:string){ctx.shared.delete(heldKey(id));}
 const activeTab=computed(()=>task.value?.tabs.find(t=>t.id===task.value?.tabId));
 const online=ref(navigator.onLine);const clipboardBusy=ref(false);const clipboardStatus=ref("");
-const controlled=computed(()=>!!lease.value&&task.value?.control==="human"&&task.value.canControl&&alive(task.value)&&online.value&&!document.hidden);
+const controlled=computed(()=>!error.value&&!!lease.value&&task.value?.control==="human"&&task.value.canControl&&alive(task.value)&&online.value&&!document.hidden);
 const canType=computed(()=>controlled.value);
 const canClipboard=computed(()=>canType.value&&!props.loginRequestId&&task.value?.canView===true&&!activeTab.value?.startPage);
 const startPage=computed(()=>online.value&&!error.value&&!!task.value?.canView&&alive(task.value)&&activeTab.value?.startPage===true);
@@ -49,13 +49,13 @@ function syncDevice(){const t=task.value,d=deviceSize.value;if(!d||!t||!controll
 watch([controlled,deviceSize,aligned,()=>task.value?.viewport.width,()=>task.value?.viewport.height,()=>task.value?.tabId],syncDevice);
 watch(()=>activeTab.value?.url,(v)=>{if(document.activeElement?.getAttribute("data-browser-address")!=="1")address.value=v??"";},{immediate:true});
 function tryAutoReacquire(){
-    const t=task.value;if(!t||!current()||document.hidden||busy.value||lease.value||reacquireBlocked)return;
+    const t=task.value;if(!t||error.value||!current()||document.hidden||busy.value||lease.value||reacquireBlocked)return;
     if(!alive(t)||!t.canControl||t.control!=="human")return;
     const held=readHeld(t.id);if(!held||held.generation!==t.generation)return;
     void control("takeover",false,held.requestId);
 }
 watch(()=>props.taskId,()=>{reacquireBlocked=false;});
-watch([()=>task.value?.id,()=>task.value?.generation,()=>task.value?.control,()=>task.value?.canControl,()=>task.value?.state],()=>{const t=task.value;if(!t)return;if(!t.canControl||t.control!=="human"||!alive(t)){invalidateLease();clearHeld(t.id);return;}tryAutoReacquire();},{immediate:true});
+watch([()=>task.value?.id,()=>task.value?.generation,()=>task.value?.control,()=>task.value?.canControl,()=>task.value?.state,()=>error.value],()=>{const t=task.value;if(!t)return;if(!t.canControl||t.control!=="human"||!alive(t)){invalidateLease();clearHeld(t.id);return;}tryAutoReacquire();},{immediate:true});
 watch(()=>task.value?.state,state=>{if(state==="stopped")ctx.ui.closeSelf?.();else if(state==="lost"){invalidateLease();clearHeld(props.taskId);failure.value="浏览器连接已丢失（异常退出）";}},{immediate:true});
 function invalidateLease(){if(activePointer?.touch)touchStage("lease-cleared");lease.value="";activePointer=undefined;frame.value=undefined;keyboard.value=false;deviceRequest="";focusSequence++;focusPending=false;resetTyping();}
 function current(){return !stopped&&ctx.api.getBaseUrl()===gateway;}
@@ -80,7 +80,7 @@ function controlFailure(error:unknown):string{
     return "操作未确认，请刷新任务状态后重试";
 }
 async function control(action:"takeover"|"release"|"stop",loginDone=false,reuseRequestId?:string){
-    const t=task.value;if(!t?.canControl||busy.value||!current()||!online.value)return;
+    const t=task.value;if(!t?.canControl||error.value||busy.value||!current()||!online.value)return;
     if(action==="stop"&&!await ctx.ui.confirm({message:"停止此浏览器任务？",danger:true}))return;
     if(loginDone&&!props.loginRequestId)return;
     if(loginDone&&!await ctx.ui.confirm({message:"确认已经在实际网站完成登录，并把任务交还给 AI？"}))return;
@@ -108,6 +108,14 @@ onMounted(()=>{ctx.shared.set("browser.activeViewerTask",props.taskId);if(surfac
 onBeforeUnmount(()=>{resizeObserver?.disconnect();if(ctx.shared.get("browser.activeViewerTask")===props.taskId)ctx.shared.delete("browser.activeViewerTask");stopped=true;clearInterval(heartbeat);invalidateLease();document.removeEventListener("visibilitychange",onHidden);window.removeEventListener("offline",onOffline);window.removeEventListener("online",onOnline);});
 function coordinates(e:{clientX:number;clientY:number},target?:EventTarget|null){if(startPage.value)return;const el=target instanceof HTMLElement?target:surface.value,m=frame.value,t=task.value;if(!el){touchStage("missing-surface");return;}if(!m){touchStage("missing-frame");return;}if(!t||!aligned.value){touchStage("stale-frame");return;}if(m.width!==t.viewport.width||m.height!==t.viewport.height){touchStage("size-mismatch");return;}const r=el.getBoundingClientRect();const fit=Math.min(r.width/m.width,r.height/m.height);if(!Number.isFinite(fit)||fit<=0){touchStage("invalid-fit");return;}const x=(e.clientX-r.left-(r.width-m.width*fit)/2)/fit,y=(e.clientY-r.top-(r.height-m.height*fit)/2)/fit;if(!Number.isFinite(x)||!Number.isFinite(y)||x<0||y<0||x>=m.width||y>=m.height){touchStage("out-of-bounds");return;}return {x:Math.min(m.width-1,Math.round(x)),y:Math.min(m.height-1,Math.round(y))};}
 let queuedWheel:{x:number;y:number;deltaX:number;deltaY:number;layout:number;epoch:number;lease:string;tab?:string}|undefined;
+watch(error,message=>{
+    if(!message)return;
+    const mouseHeld=activePointer&&!activePointer.touch;
+    activePointer=undefined;queuedWheel=undefined;inputEpoch++;focusSequence++;focusPending=false;frame.value=undefined;
+    // Do not replay a mouse release into an uncertain document. Require an
+    // explicit fresh takeover if the old gesture may have been dispatched.
+    if(mouseHeld){clearHeld(props.taskId);reacquireBlocked=true;invalidateLease();}
+},{flush:"sync"});
 function scrollAt(p:{x:number;y:number},deltaX:number,deltaY:number){
     const t=task.value;if(!t||!controlled.value||!aligned.value)return;
     const last=queuedWheel;
@@ -122,7 +130,7 @@ function input(data:Record<string,unknown>,needsFrame=true,syncFocus=false){
     if(!wheel)queuedWheel=undefined;
     const keyInput=data.type==="text"||data.type==="key",t=task.value;
     if(!t||t.id!==props.taskId||!controlled.value||!current()||keyInput&&!canType.value||needsFrame&&!aligned.value){if(syncFocus)focusPending=false;return;}
-    const expected=lease.value,layout=layoutEpoch,focus=focusSequence;
+    const expected=lease.value,layout=layoutEpoch,focus=focusSequence,connection=inputEpoch;
     const payload={...body(t),viewportEpoch:needsFrame?frame.value!.epoch:t.viewport.epoch,...data};
     inputChain=inputChain.then(async()=>{
         if(wheel){
@@ -130,7 +138,7 @@ function input(data:Record<string,unknown>,needsFrame=true,syncFocus=false){
             const {x,y,deltaX,deltaY}=wheel;Object.assign(payload,{x,y,deltaX,deltaY});
         }
         try{
-            if(!current()||!controlled.value||props.taskId!==t.id||keyInput&&!canType.value||("editTarget" in data&&(!data.editTarget||task.value?.editTarget!==data.editTarget))||data.clipboard===true&&!canClipboard.value||expected!==lease.value||(needsFrame&&layout!==layoutEpoch)||task.value?.generation!==t.generation||task.value?.viewport.epoch!==payload.viewportEpoch||task.value?.tabId!==t.tabId)return;
+            if(connection!==inputEpoch||!current()||!controlled.value||props.taskId!==t.id||keyInput&&!canType.value||("editTarget" in data&&(!data.editTarget||task.value?.editTarget!==data.editTarget))||data.clipboard===true&&!canClipboard.value||expected!==lease.value||(needsFrame&&layout!==layoutEpoch)||task.value?.generation!==t.generation||task.value?.viewport.epoch!==payload.viewportEpoch||task.value?.tabId!==t.tabId)return;
             const res=await post<{task:Task}>(ctx,taskPath(t.id,"/input"),payload);
             if(current()&&props.taskId===t.id&&lease.value===expected&&res.task){
                 if(!task.value||res.task.revision>=task.value.revision)task.value=res.task;
@@ -251,7 +259,7 @@ async function navigate(action:"navigate"|"tab",data:Record<string,unknown>){con
   <header class="browser-viewer-header">
     <button class="viewer-close" type="button" aria-label="关闭浏览器查看" title="关闭浏览器查看" @click="ctx.ui.closeSelf?.()">×</button>
     <div class="heading"><h2>你的浏览器</h2><p role="status" data-testid="browser-viewer-status">{{viewerStatus}}</p></div>
-    <button class="viewer-stop" type="button" :disabled="!online||!task?.canControl||!alive(task)||busy" @click="control('stop')">停止</button>
+    <button class="viewer-stop" type="button" :disabled="!online||!!error||!task?.canControl||!alive(task)||busy" @click="control('stop')">停止</button>
   </header>
   <div class="tab-row">
     <div class="tab-strip" aria-label="浏览器标签页">
@@ -275,7 +283,7 @@ async function navigate(action:"navigate"|"tab",data:Record<string,unknown>){con
     <p role="alert">{{failure||error}}</p>
   </div>
   <div ref="surface" :tabindex="startPage?-1:0" class="surface" :class="{'interactive':controlled&&!startPage}" @pointerdown.capture="pointerDown" @pointermove.capture="pointerMove" @pointerup.capture="pointerUp" @pointercancel.capture="pointerCancel" @touchstart.capture="touchStart" @touchmove.capture="touchMove" @touchend.capture="touchEnd" @touchcancel.capture="touchCancel" @wheel.capture.stop="wheel" @contextmenu.prevent @keydown="keydown" :data-input-ready="controlled&&aligned&&!startPage?'true':'false'" aria-label="实际网页画面">
-    <BrowserFrame :task="task" :interval="controlled?125:650" :reset-key="lease" dark @frame="frame=$event" @invalid="frame=undefined" @stale="refresh" />
+    <BrowserFrame :task="task" :interval="controlled?84:650" :reset-key="lease" dark @frame="frame=$event" @invalid="frame=undefined" @stale="refresh" />
     <BrowserStartPage v-if="startPage" :profile-name="task?.profileName" />
   </div>
   <footer class="viewer-footer">

@@ -60,7 +60,7 @@ describe.runIf(enabled)("real dedicated browser worker",()=>{
   const server=createServer((req,res)=>{
    res.setHeader("Content-Type","text/html");
    if(req.url==="/slow"){entered();setTimeout(()=>res.end("<html><body>New local page</body></html>"),3200)}
-   else res.end("<html><body>Initial local page</body></html>");
+   else res.end('<html><body style="margin:0"><section style="height:900px;background:red">Local top</section><section style="height:1400px;background:blue">Local bottom</section></body></html>');
   });
   server.on("connection",socket=>socket.on("error",()=>socket.destroy()));
   await new Promise<void>(r=>server.listen(0,"127.0.0.1",r));
@@ -94,6 +94,46 @@ describe.runIf(enabled)("real dedicated browser worker",()=>{
    expect(recovered.viewport.epoch).toBe(after.viewport.epoch);
    expect(recovered.viewport.epoch).toBeGreaterThan(before.viewport.epoch);
    expect(recovered.bytes.length).toBeGreaterThan(100);
+   const scrollPage=await manager.manual(opened.id,owner,opened.generation,taken.leaseId,"navigate",{action:"goto",url:origin},"fixture-scroll-page");
+   await new Promise(r=>setTimeout(r,150));
+   const top=await manager.frame(opened.id,owner);
+   await manager.manual(opened.id,owner,opened.generation,taken.leaseId,"manual",{type:"wheel",x:100,y:100,deltaY:1100,tabId:scrollPage.tabId,viewportEpoch:scrollPage.viewport.epoch},"fixture-scroll");
+   await new Promise(r=>setTimeout(r,250));
+   const scrolled=await manager.frame(opened.id,owner);
+   expect(scrolled.bytes.equals(top.bytes)).toBe(false);
+   const refreshed=await manager.manual(opened.id,owner,opened.generation,taken.leaseId,"navigate",{action:"reload"},"fixture-refresh");
+   await new Promise(r=>setTimeout(r,150));
+   expect((await manager.frame(opened.id,owner)).viewport.epoch).toBe(refreshed.viewport.epoch);
+   // Same real local worker, old and new viewer pacing; transport/decoding
+   // are measured separately by the UI fixture, not assumed from this loop.
+   const sample=async(interval:number)=>{
+    const count=24,start=performance.now(),times:number[]=[];
+    let lastStart=0;
+    for(let i=0;i<count;i++){
+     await new Promise(r=>setTimeout(r,Math.max(0,lastStart+interval-performance.now())));
+     const began=performance.now();lastStart=began;
+     const frame=await manager.frame(opened.id,owner);
+     times.push(performance.now()-began);expect(frame.bytes.length).toBeGreaterThan(100);
+    }
+    return {fps:count*1000/(performance.now()-start),p95:[...times].sort((a,b)=>a-b)[Math.ceil(count*.95)-1]};
+   };
+   await new Promise(r=>setTimeout(r,150));
+   const oldPace=await sample(125);
+   await new Promise(r=>setTimeout(r,150));
+   const newPace=await sample(84);
+   console.log("Local frame pacing",JSON.stringify({oldPace,newPace}));
+   expect(newPace.fps).toBeGreaterThan(oldPace.fps);
+   const sibling=await manager.open({agentId:"",sessionId:"",profileId:profile.id,branchId:0},origin,"fixture-sibling");
+   expect(sibling.workerPid).toBe(opened.workerPid);
+   await new Promise(r=>setTimeout(r,150));
+   const firstCapture=manager.frame(opened.id,owner);
+   await expect(manager.frame(sibling.id,owner)).rejects.toMatchObject({status:409});
+   expect((await firstCapture).tabId).toBe(refreshed.tabId);
+   await new Promise(r=>setTimeout(r,500));
+   const siblingFrame=await manager.frame(sibling.id,owner);
+   expect(siblingFrame.generation).toBe(sibling.generation);
+   expect(siblingFrame.tabId).toBe(sibling.tabId);
+   expect(siblingFrame.tabId).not.toBe(refreshed.tabId);
   }finally{
    await nav?.catch(()=>{});
    await frame?.catch(()=>{});

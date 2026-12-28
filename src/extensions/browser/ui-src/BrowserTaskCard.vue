@@ -6,7 +6,7 @@ import { alive, cleanupPending, controlLabel, stateLabel, taskLabel, useTask } f
 import { openViewer } from "./viewer";
 const props=defineProps<{customType?:string;data?:{taskId?:string}|null}>();
 const ctx=useHostContext();const {task,error}=useTask(ctx,()=>props.data?.taskId);
-const available=computed(()=>Boolean(task.value&&task.value.canView&&alive(task.value)));
+const available=computed(()=>Boolean(!error.value&&task.value&&task.value.canView&&alive(task.value)));
 </script>
 <template><div class="border border-base-300 rounded-lg px-3 py-2 my-1 flex gap-3 items-center min-w-0" data-testid="browser-task-card">
   <div class="w-28 h-16 rounded overflow-hidden shrink-0"><BrowserFrame :task="task" :interval="4000" /></div>
