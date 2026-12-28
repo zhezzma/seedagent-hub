@@ -14,7 +14,7 @@ export const activate = definePlugin((ctx:ExtensionContext)=>{
     const candidate=Type.Object({
         title:Type.String(),summary:Type.String(),reason:Type.String(),source:Type.String(),url:Type.String(),
         publishedAt:Type.Optional(Type.Union([Type.String(),Type.Null()])),dateQuote:Type.Optional(Type.String()),
-        eventKey:Type.String(),eventRevision:Type.Optional(Type.String()),kind:Type.Union([Type.Literal("news"),Type.Literal("reference")]),
+        sourceItemId:Type.Optional(Type.String()),eventKey:Type.String(),eventRevision:Type.Optional(Type.String()),kind:Type.Union([Type.Literal("news"),Type.Literal("technical")]),
         proof:Type.Array(Type.Object({quote:Type.String()}),{minItems:1,maxItems:3}),
         imageUrls:Type.Optional(Type.Array(Type.String(),{maxItems:8})),
     });
@@ -27,17 +27,25 @@ export const activate = definePlugin((ctx:ExtensionContext)=>{
         },
     });
     const feedSubmit=defineTool({
-        name:"feed_submit",deferred:true,description:"Submit one batch of Feed candidates. Each candidate quotes the original public page verbatim and may include imageUrls: an ordered array of URLs of relevant pictures you chose from that original page (og:image, twitter:image, or main img). Submit as many as illustrate the post; the feed re-reads the page for the quotes and downloads every imageUrls entry in order. Call once per research run.",
+        name:"feed_submit",deferred:true,description:"Submit one batch of Feed candidates. Each candidate quotes the original public page or its captured verified subscription record verbatim (copy sourceItemId for subscription items) and may include imageUrls: an ordered array of URLs of relevant pictures you chose from that original page (og:image, twitter:image, or main img). Submit as many as illustrate the post; the feed verifies original evidence and downloads every imageUrls entry in order. Call once per research run.",
         parameters:Type.Object({coverage:Type.Union([Type.Literal("complete"),Type.Literal("partial"),Type.Literal("failed")]),message:Type.Optional(Type.String()),candidates:Type.Array(candidate,{maxItems:16})}),
         async execute(args,api,context):Promise<ToolExecutionResult>{
             const result=await service.submit(args,api,context.abortSignal);
             return {output:[{type:"text",text:JSON.stringify(result)}],details:result};
         },
     });
+    const recommendSources=defineTool({
+        name:"feed_recommend_sources",deferred:true,description:"Submit one batch of actual subscription sources discovered through English public web search. Server verifies recent records before accepting them; does not subscribe. Only call in a recommendation run.",
+        parameters:Type.Object({sources:Type.Array(Type.Object({name:Type.String(),kind:Type.Union([Type.Literal("rss"),Type.Literal("github-releases"),Type.Literal("github-search"),Type.Literal("hn")]),target:Type.String()}),{maxItems:8})}),
+        async execute(args,api,context):Promise<ToolExecutionResult>{
+            const result=await service.submitRecommendations(args,api,context.abortSignal);
+            return {output:[{type:"text",text:JSON.stringify(result)}],details:result};
+        },
+    });
     ctx.onDispose(()=>{service.dispose();});
     return {
-        extension:defineExtension({name:"feed",tools:[feedRead,feedSubmit],tasks:[task],hooks:[hook(ToolTask,{beforeTool:(call,api,context)=>service.gateTool(call,api,context)}),hook(GenerationTask,{beforeRequest:(request,api,context)=>service.gateGeneration(api,context,request.messages)})]}),
-        contributions:{noSubsession:true,eventNames:[FEED_CHANGED],toolCapabilities:{"feed-research-local":[feedRead.name,feedSubmit.name]}},
+        extension:defineExtension({name:"feed",tools:[feedRead,feedSubmit,recommendSources],tasks:[task],hooks:[hook(ToolTask,{beforeTool:(call,api,context)=>service.gateTool(call,api,context),afterTool:async(call,result,api,context)=>{await service.observeSearch(call,result,api,context);return undefined;}}),hook(GenerationTask,{beforeRequest:(request,api,context)=>service.gateGeneration(api,context,request.messages)})]}),
+        contributions:{noSubsession:true,eventNames:[FEED_CHANGED],toolCapabilities:{"feed-research-local":[feedRead.name,feedSubmit.name,recommendSources.name]}},
         hooks:{
             "agent.delete":async({agentId})=>{const s=store.state();if(s.agentId===agentId){await service.updateSettings({enabled:false,agentId:null});}},
         },

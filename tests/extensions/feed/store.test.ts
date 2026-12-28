@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe,it,expect,vi } from "vitest";
 import { DEFAULT_RESEARCH_PROMPT, FeedStore } from "../../../src/extensions/feed/store.js";
 import { verifySubmission,publicHttpsUrl } from "../../../src/extensions/feed/evidence.js";
-import { localDeadline,nextDeadline,normalizeTimes,dailyWindow,newsWindowStart } from "../../../src/extensions/feed/calendar.js";
+import { localDeadline,nextDeadline,normalizeTimes,dailyWindow } from "../../../src/extensions/feed/calendar.js";
 import type { ExtensionContext } from "@seedagent/sdk";
 import { FeedService } from "../../../src/extensions/feed/service.js";
 import { createFeedRoutes } from "../../../src/extensions/feed/feed-routes.js";
@@ -17,7 +17,7 @@ const body="Published 2026-12-26. Version 2 improves the renderer.", body3="Publ
 const page=(text:string)=>async()=>new Response("<html><body>"+text+"</body></html>",{headers:{"content-type":"text/html"}});
 function fixture(){
     const store=new FeedStore(":memory:");
-    store.saveSettings({interests:"renderer",agentId:"main",researchPrompt:DEFAULT_RESEARCH_PROMPT,enabled:false,times:["08:00"],timeZone:"Asia/Shanghai",maxPosts:8},null);
+    store.saveSettings({sources:[],interests:"renderer",agentId:"main",researchPrompt:DEFAULT_RESEARCH_PROMPT,enabled:false,times:["08:00"],timeZone:"Asia/Shanghai",maxPosts:8},null);
     store.bind("main-1","b","main");return store;
 }
 function claim(store:FeedStore,id:string){
@@ -40,28 +40,16 @@ describe("Feed independent evidence and store",()=>{
         const invalid=await verifySubmission({coverage:"complete",candidates:[{...candidate,publishedAt:"2026-02-30",dateQuote:"Published 2026-02-30"}]},now,8,page("Published 2026-02-30. Version 2 improves the renderer."));
         expect(invalid.rejected).toBe(1);
     });
-    it("uses the selected natural day for date-only news and exact instants for timed news",async()=>{
-        const s=fixture();
-        try{
-            const at=Date.parse("2026-12-27T01:00:00Z");
-            s.saveSettings({...s.state(),interests:"from 2026-12-27"},null);
-            const settings=s.state();
-            const run=s.claim({id:"date-boundary",expectedVersion:settings.version,sessionId:"main-1",agentId:"main",trigger:"manual",now:at,originalRunAt:null,nextRunAt:null});
-            const dated=(suffix:string,publishedAt:string)=>({
-                ...candidate,title:suffix,eventKey:"release "+suffix,url:"https://example.com/"+suffix,publishedAt,
-                dateQuote:"Published "+publishedAt
-            });
-            const verified=await verifySubmission({coverage:"complete",candidates:[
-                dated("old-date","2026-12-26"),
-                dated("today-date","2026-12-27"),
-                dated("old-timed","2026-12-26T23:59:59+08:00"),
-                dated("today-timed","2026-12-27T00:00:00+08:00")
-            ]},at,8,page("Published 2026-12-26. Published 2026-12-27. Published 2026-12-26T23:59:59+08:00. Published 2026-12-27T00:00:00+08:00. Version 2 improves the renderer."));
-            expect(verified.rejected).toBe(0);
-            expect(s.stage(run.id,verified)).toBe(true);
-            expect(s.publish(run.id,at)?.publishedCount).toBe(2);
-            expect(s.posts(10).posts.map(p=>p.title).sort()).toEqual(["today-date","today-timed"]);
-        }finally{s.close();}
+    it("accepts only news within 48h and technical sources within seven days, regardless of old reference preferences",async()=>{
+        const at=Date.parse("2026-12-27T08:00:00Z");
+        const day=86_400_000;
+        const dated=(suffix:string,time:number,kind:string)=>{const publishedAt=new Date(time).toISOString();return {...candidate,title:suffix,eventKey:"release "+suffix,url:"https://example.com/"+suffix,publishedAt,dateQuote:"Published "+publishedAt,kind};};
+        const inputs=[dated("old-news",at-2*day-1000,"news"),dated("new-news",at-2*day,"news"),dated("old-technical",at-7*day-1000,"technical"),dated("new-technical",at-7*day,"technical"),{...candidate,publishedAt:null,kind:"technical"},{...candidate,kind:"reference"}];
+        const verified=await verifySubmission({coverage:"complete",candidates:inputs},at,8,page(inputs.map(c=>c.dateQuote).join(". ")+". Version 2 improves the renderer."));
+        expect(verified.rejected).toBe(4);
+        expect(verified.candidates.map(c=>c.title)).toEqual(["new-news","new-technical"]);
+        const wrong=await verifySubmission({coverage:"complete",candidates:[{...candidate,dateQuote:"Updated 2026-12-26"}]},at,8,page("Updated 2026-12-26. Version 2 improves the renderer."));
+        expect(wrong.rejected).toBe(1);
     });
     it("stores the image URL the Agent submitted and serves it to an authenticated reader",async()=>{
         const store=fixture();
@@ -129,7 +117,7 @@ describe("Feed independent evidence and store",()=>{
     it("changing interests or cancel never publishes stale staged candidates; an empty complete batch is a no-result run",async()=>{
         const s=fixture();try{
             const r=claim(s,"r1"),v=await verifySubmission({coverage:"complete",candidates:[candidate]},now,8,page(body));s.stage(r.id,v);
-            s.saveSettings({interests:"new topic",agentId:"main",researchPrompt:DEFAULT_RESEARCH_PROMPT,enabled:false,times:["08:00"],timeZone:"Asia/Shanghai",maxPosts:8},null);
+            s.saveSettings({sources:[],interests:"new topic",agentId:"main",researchPrompt:DEFAULT_RESEARCH_PROMPT,enabled:false,times:["08:00"],timeZone:"Asia/Shanghai",maxPosts:8},null);
             expect(s.publish(r.id,now)?.status).toBe("cancelled");expect(s.posts(10).posts).toHaveLength(0);
             const empty={coverage:"complete" as const,candidates:[],rejected:0};
             s.stage(claim(s,"r2").id,empty);expect(s.publish("r2",now)?.status).toBe("no-results");
@@ -156,12 +144,6 @@ describe("Feed independent evidence and store",()=>{
             expect(next.nextCursor).toBeNull();
             expect(()=>s.posts(2,"invalid")).toThrow("Invalid cursor");
         }finally{s.close();}
-    });
-    it("uses the selected time zone for an explicit local starting date",()=>{
-        const at=Date.parse("2026-12-27T01:00:00Z");
-        expect(new Date(newsWindowStart(at,"Asia/Shanghai","from 2026-12-27",null)).toISOString()).toBe("2026-12-26T16:00:00.000Z");
-        expect(newsWindowStart(at,"Asia/Shanghai","from 2026-02-30",null)).toBe(at-86400000);
-        expect(new Date(newsWindowStart(at,"America/New_York","from 2026-12-26",null)).toISOString()).toBe("2026-12-26T05:00:00.000Z");
     });
     it("does not create or migrate the old single-image table",()=>{
         const dir=mkdtempSync(join(tmpdir(),"feed-images-")),file=join(dir,"feed.sqlite");

@@ -42,9 +42,10 @@ describe("Feed REST boundary",()=>{
             await service.updateSettings({interests:"test",agentId:"main",enabled:false});
             expect(load.mock.calls.map(args=>args[0])).toEqual(["main"]);
             expect(disabled.mock.calls).toEqual([["feed","main"]]);
-            for(const agentId of ["internal","disabled","no-search","missing"])await expect(service.updateSettings({agentId})).rejects.toThrow("Agent unavailable");
+            for(const agentId of ["internal","disabled","missing"])await expect(service.updateSettings({agentId})).rejects.toThrow("Agent unavailable");
             expect(db.state().agentId).toBe("main");
-            expect((await service.agents()).map(agent=>agent.id)).toEqual(["main"]);
+            expect((await service.agents()).map(agent=>agent.id)).toEqual(["main","no-search"]);
+            await service.updateSettings({agentId:"no-search"});expect(db.state().agentId).toBe("no-search");
         }finally{db.close();}
     });
     it("authenticated owner settings save is non-billable; device management is denied",async()=>{
@@ -71,7 +72,7 @@ describe("Feed REST boundary",()=>{
             const waiting=await get("/settings","owner","PUT",{enabled:true,agentId:"main",times:["08:00","12:00"],model:"fixture/model"});
             expect(waiting.status).toBe(200);
             const waitingStatus=(await waiting.json()).payload;
-            expect(waitingStatus).toMatchObject({settings:{enabled:true,agentId:"main",interests:"",times:["08:00","12:00"],model:"fixture/model"},nextRunAt:null,blockedReason:"Choose interests before the plan can run."});
+            expect(waitingStatus).toMatchObject({settings:{enabled:true,agentId:"main",interests:"",times:["08:00","12:00"],model:"fixture/model"},nextRunAt:null,blockedReason:"Choose interests or enable a source before the plan can run."});
             expect(db.state().clockSessionId).toBeNull();
             expect(db.runs()).toEqual([]);
 

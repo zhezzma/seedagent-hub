@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+const publishedAt=new Date(Date.now()-3600000).toISOString();
 import { verifySubmission } from "../../../src/extensions/feed/evidence.js";
 import { fetchImage,fetchResearchArticle,htmlToPlainText } from "../../../src/extensions/feed/article.js";
 import { fixtureImage } from "./fixture-image.js";
@@ -24,13 +25,13 @@ describe("Feed images handled by the Agent in its session", () => {
     });
 
     it("attaches only the imageUrl the Agent submitted; never picks a picture itself", async () => {
-        const page = "<html><body><p>Readable article body.</p></body></html>";
+        const page = "<html><body><p>Published "+publishedAt+". Readable article body.</p></body></html>";
         const fetcher = (async (target: string | URL) => /\.png$/.test(String(target))
             ? response(png(), "image/png", String(target))
             : new Response(page, { headers: { "content-type": "text/html" } })) as typeof fetch;
         const base = {
             title: "Original post", summary: "Readable article body.", reason: "Useful", source: "Example",
-            url: "https://example.com/post", publishedAt: null, eventKey: "agent chosen picture test", kind: "reference" as const,
+            url: "https://example.com/post", publishedAt, dateQuote:"Published "+publishedAt, eventKey: "agent chosen picture test", kind: "technical" as const,
             proof: [{ quote: "Readable article body." }],
         };
         const chosen = await verifySubmission({ coverage: "complete", candidates: [{ ...base, imageUrls: ["https://any.example.net/pic.png", "https://any.example.net/second.png"] }] }, Date.now(), 8, fetcher);

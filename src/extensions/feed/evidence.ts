@@ -1,25 +1,18 @@
 import { createHash } from "node:crypto";
-import { isIP } from "node:net";
-import { fetchArticle, fetchImage } from "./article.js";
-import type { FeedCandidate, FeedReadImage, VerifiedCandidate, VerifiedSubmission } from "./types.js";
+import { fetchArticleEvidence, fetchImage, publicHttpsUrl } from "./article.js";
+import { verifySourceItem,fetchGitHubRelease,isGitHubReleaseUrl } from "./sources.js";
+import { sourceItemKey, type FeedCandidate, type FeedReadImage, type SourceItem, type VerifiedCandidate, type VerifiedSubmission } from "./types.js";
+export { publicHttpsUrl } from "./article.js";
 
-const tracking = /^(utm_.+|fbclid|gclid|dclid|msclkid|mc_cid|mc_eid|_ga|ref_src)$/i;
-export function publicHttpsUrl(raw: string): string {
-    if (raw.length > 4096) throw new Error("Invalid source URL");
-    const u = new URL(raw);
-    const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    // URL-level checks; the original page is read through Feed's own reader.
-    if (u.protocol !== "https:" || u.username || u.password || (u.port && u.port !== "443") ||
-        !host.includes(".") || isIP(host) || /(?:^|\.)(?:localhost|local|internal|test|invalid|onion|lan)$/.test(host)) {
-        throw new Error("Only public HTTPS source URLs are accepted");
-    }
-    u.hash = "";
-    for (const key of [...u.searchParams.keys()]) if (tracking.test(key)) u.searchParams.delete(key);
-    u.searchParams.sort();
-    return u.href;
-}
 const normal = (v: string) => v.normalize("NFKC").replace(/\s+/gu, " ").trim();
 const normKey = (v: string) => normal(v).toLocaleLowerCase().replace(/[\p{P}\p{S}\s]+/gu, "");
+function publicationDate(raw:string):{date:number;day:string;dateOnly:boolean}|undefined{
+    const match=/^(\d{4}-\d{2}-\d{2})(?:T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d))?$/.exec(raw);
+    if(!match)return;
+    const day=match[1]!,dayKey=Date.parse(day+"T00:00:00Z"),date=Date.parse(raw);
+    if(!Number.isFinite(dayKey)||new Date(dayKey).toISOString().slice(0,10)!==day||!Number.isFinite(date))return;
+    return {date,day,dateOnly:raw===day};
+}
 function text(v: unknown, label: string, max: number, min = 1): string {
     if (typeof v !== "string") throw new Error("Invalid " + label);
     const s = v.trim();
@@ -32,7 +25,7 @@ function row(v: unknown): Record<string, unknown> {
 }
 function parseCandidate(raw: unknown): FeedCandidate {
     const v = row(raw);
-    if (v.kind !== "news" && v.kind !== "reference") throw new Error("Invalid content kind");
+    if (v.kind !== "news" && v.kind !== "technical") throw new Error("Invalid content kind");
     if (!Array.isArray(v.proof) || v.proof.length < 1 || v.proof.length > 3) throw new Error("Missing source proof");
     const proof = v.proof.map(p => {
         const q = row(p);
@@ -53,11 +46,12 @@ function parseCandidate(raw: unknown): FeedCandidate {
         eventKey: text(v.eventKey, "event identity", 240, 4),
         ...(v.eventRevision !== undefined ? { eventRevision: text(v.eventRevision, "changed fact/version", 180, 3) } : {}),
         kind: v.kind, proof,
+        ...(v.sourceItemId!==undefined?{sourceItemId:text(v.sourceItemId,"source item identity",300)}:{}),
         ...(imageUrls.length ? { imageUrls: [...new Set(imageUrls)] } : {}),
     };
 }
 /** Verify every candidate against the public original page fetched now; model text alone is never proof. */
-export async function verifySubmission(raw: unknown, now: number, limit: number, fetcher?: typeof globalThis.fetch,signal?:AbortSignal): Promise<VerifiedSubmission> {
+export async function verifySubmission(raw: unknown, now: number, limit: number, fetcher?: typeof globalThis.fetch,signal?:AbortSignal, sourceItems:readonly SourceItem[]=[]): Promise<VerifiedSubmission> {
     const value = row(raw);
     if (value.coverage !== "complete" && value.coverage !== "partial" && value.coverage !== "failed") throw new Error("Invalid coverage");
     if (!Array.isArray(value.candidates) || value.candidates.length > Math.min(16, limit)) throw new Error("Too many candidates");
@@ -71,37 +65,59 @@ export async function verifySubmission(raw: unknown, now: number, limit: number,
         try {
             const c = parseCandidate(input);
             const url = publicHttpsUrl(c.url);
-            let text;
-            try { text = await fetchArticle(url, fetcher,signal); } catch { text = undefined; }
-            if (!text) continue;
-            const body = normal(text);
-            for (const p of c.proof) {
-                if (!body.includes(normal(p.quote))) throw new Error("Original quote not found");
+            const named=c.sourceItemId?sourceItems.find(item=>sourceItemKey(item)===c.sourceItemId):undefined;
+            if(c.sourceItemId&&(!named||publicHttpsUrl(named.url)!==url))throw new Error("Unknown subscription item");
+            if(!named&&sourceItems.some(item=>publicHttpsUrl(item.url)===url))throw new Error("Use the verified subscription item identity");
+            const release=isGitHubReleaseUrl(url);
+            const sourceItem=named?await verifySourceItem(named,fetcher,signal):release?await fetchGitHubRelease(url,fetcher,signal):undefined;
+            if((named||release)&&!sourceItem)throw new Error("Original source item could not be verified");
+            const syndicated=!!sourceItem?.feedUrl&&new URL(sourceItem.feedUrl).hostname!==new URL(url).hostname;
+            let original;
+            const structured=normal([sourceItem?.title,sourceItem?.text].filter(Boolean).join(" "));
+            if(!sourceItem||syndicated||c.proof.some(proof=>!structured.includes(normal(proof.quote)))){
+                try{original=await fetchArticleEvidence(url,fetcher,signal);}catch{/* Source record itself may be the exact original. */}
             }
-            let publishedAt:number|null=null,dateOnly=false;
-            if(c.publishedAt){
+            const body=syndicated?normal(original?.text??""):normal([structured,original?.text].filter(Boolean).join(" "));
+            if(!body)continue;
+            for(const p of c.proof)if(!body.includes(normal(p.quote)))throw new Error("Original quote not found");
+            let publishedAt:number,dateOnly=false;
+            const kind=sourceItem&&!sourceItem.feedUrl?sourceItem.kind:c.kind;
+            if(sourceItem){
+                publishedAt=sourceItem.publishedAt;
+                // A syndicated RSS date identifies the feed publication, not automatically the external article.
+                if(syndicated&&!(original?.publishedDates??[]).some(raw=>{const date=publicationDate(raw);return !!date&&(date.date===publishedAt||date.dateOnly&&date.day===new Date(publishedAt).toISOString().slice(0,10));}))throw new Error("Syndicated article publication date was not confirmed by its original publisher");
+                if(c.publishedAt&&publicationDate(c.publishedAt)?.date!==publishedAt)throw new Error("Subscription publication date differs from original record");
+            }else{
+                if(!c.publishedAt||!c.dateQuote)throw new Error("Publication date required");
                 const raw=c.publishedAt;
-                const match=/^(\d{4}-\d{2}-\d{2})(?:T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d))?$/.exec(raw);
-                if(!match||!c.dateQuote||!body.includes(normal(c.dateQuote)))throw new Error("Unverified source date");
-                const day=match[1]!,dayKey=Date.parse(day+"T00:00:00Z"),date=Date.parse(raw);
-                if(!Number.isFinite(dayKey)||new Date(dayKey).toISOString().slice(0,10)!==day||!Number.isFinite(date))throw new Error("Invalid source date");
-                const [year,month,dayOfMonth]=day.split("-");
-                const dateText=normal(c.dateQuote).toLowerCase(),monthDate=new Date(Date.UTC(2000,Number(month)-1,1));
-                const months=["short","long"].map(month=>monthDate.toLocaleString("en",{month:month as "short"|"long",timeZone:"UTC"}).toLowerCase()).join("|");
-                const d="0?"+Number(dayOfMonth),m="0?"+Number(month);
-                const numeric=new RegExp("(?<!\\d)"+year+"[-/.\\u5e74]"+m+"[-/.\\u6708]"+d+"(?:\\u65e5|T|\\b|$)","i");
-                const english=new RegExp("\\b(?:(?:"+months+")\\s+"+d+"(?:,)?\\s+"+year+"|"+d+"\\s+(?:"+months+")\\s+"+year+")\\b","i");
-                if(!numeric.test(dateText)&&!english.test(dateText)&&!normal(c.dateQuote).includes(raw))throw new Error("Invalid source date");
-                // Only a complete exact timestamp quoted in the verified text has time precision.
-                dateOnly=raw===day||!normal(c.dateQuote).includes(raw);
-                publishedAt=dateOnly?dayKey:date;
-                if(publishedAt>now+86_400_000)throw new Error("Invalid source date");
+                const parsed=publicationDate(raw);
+                if(!parsed)throw new Error("Invalid source date");
+                const {date,day}=parsed,dayKey=Date.parse(day+"T00:00:00Z");
+                const metadata=(original?.publishedDates??[]).filter(value=>!!publicationDate(value));
+                if(metadata.length){
+                    const verified=metadata.find(value=>normal(c.dateQuote!)===normal(value)&&(Date.parse(value)===date||(raw===day&&value.slice(0,10)===day)));
+                    if(!verified)throw new Error("Unverified original publication date");
+                    publishedAt=Date.parse(verified);dateOnly=/^\d{4}-\d{2}-\d{2}$/.test(verified);
+                }else{
+                    const quote=normal(c.dateQuote),at=body.indexOf(quote);
+                    if(at<0)throw new Error("Unverified source date");
+                    const context=normal(body.slice(Math.max(0,at-35),at+quote.length));
+                    if(!/(?:published|publication date|posted|released|release date|发布日期|发布于|发表时间)\s*[:：]?\s*[\s\S]{0,90}$/i.test(context)||/(?:updated|last modified|created|pushed)\s*[:：]?\s*[^.]{0,35}$/i.test(context))throw new Error("Date is not identified as original publication");
+                    const [year,month,dayOfMonth]=day.split("-");
+                    const dateText=quote.toLowerCase(),monthDate=new Date(Date.UTC(2000,Number(month)-1,1));
+                    const months=["short","long"].map(month=>monthDate.toLocaleString("en",{month:month as "short"|"long",timeZone:"UTC"}).toLowerCase()).join("|");
+                    const d="0?"+Number(dayOfMonth),m="0?"+Number(month);
+                    const numeric=new RegExp("(?<!\\d)"+year+"[-/.\\u5e74]"+m+"[-/.\\u6708]"+d+"(?:\\u65e5|T|\\b|$)","i");
+                    const english=new RegExp("\\b(?:(?:"+months+")\\s+"+d+"(?:,)?\\s+"+year+"|"+d+"\\s+(?:"+months+")\\s+"+year+")\\b","i");
+                    if(!numeric.test(dateText)&&!english.test(dateText)&&!quote.includes(raw))throw new Error("Invalid source date");
+                    dateOnly=raw===day||!quote.includes(raw);publishedAt=dateOnly?dayKey:date;
+                }
             }
-            if(c.kind==="news"&&publishedAt===null)throw new Error("News needs a verified date");
-            if(c.eventRevision&&!body.includes(normal(c.eventRevision)))throw new Error("Unverified new revision");
-            const eventKey = normKey(c.eventKey);
-            if (eventKey.length < 4) throw new Error("Invalid event identity");
-            const fingerprint = createHash("sha256").update(normKey(c.title) + "\n" + normKey(c.summary)).digest("hex");
+            if(publishedAt>now||publishedAt<now-(kind==="news"?2:7)*86_400_000)throw new Error("Publication outside current Feed window");
+            if(!sourceItem&&c.eventRevision&&!body.includes(normal(c.eventRevision)))throw new Error("Unverified new revision");
+            const eventKey=normKey(sourceItem?.eventKey??c.eventKey);
+            if(eventKey.length<4)throw new Error("Invalid event identity");
+            const fingerprint = createHash("sha256").update(sourceItem?eventKey:normKey(c.title)+"\n"+normKey(c.summary)).digest("hex");
             // The Agent chooses the pictures; the feed downloads each URL it submitted, in order.
             const images: FeedReadImage[] = [];
             for (const imageUrl of c.imageUrls ?? []) {
@@ -114,9 +130,9 @@ export async function verifySubmission(raw: unknown, now: number, limit: number,
                     if(size<=remainingImageBytes){images.push(image);remainingImageBytes-=size;}
                 }
             }
-            candidates.push({ title: c.title, summary: c.summary, reason: c.reason, source: c.source, url,
-                publishedAt, canonicalUrl: url, eventKey, kind: c.kind, dateOnly,
-                eventRevision: c.eventRevision ? normKey(c.eventRevision) : null, fingerprint, ...(images.length ? { images } : {}) });
+            candidates.push({ title: c.title, summary: c.summary, reason: c.reason, source: sourceItem?new URL(sourceItem.url).hostname:c.source, url,
+                publishedAt, canonicalUrl: url, eventKey, kind, dateOnly,
+                eventRevision: sourceItem?.eventRevision?normKey(sourceItem.eventRevision):!sourceItem&&c.eventRevision?normKey(c.eventRevision):null, fingerprint, ...(images.length ? { images } : {}) });
         } catch { /* Unverifiable candidates are never staged. */ }
     }
     signal?.throwIfAborted();

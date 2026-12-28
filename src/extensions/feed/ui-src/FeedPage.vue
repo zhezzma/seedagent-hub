@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { ArrowPathIcon, AdjustmentsHorizontalIcon, HeartIcon, ChatBubbleOvalLeftIcon, InformationCircleIcon as InformationCircleOutlineIcon, XMarkIcon, ChevronDownIcon, EllipsisHorizontalIcon } from "@heroicons/vue/24/outline";
+import { ArrowPathIcon, AdjustmentsHorizontalIcon, HeartIcon, ChatBubbleOvalLeftIcon, InformationCircleIcon as InformationCircleOutlineIcon, XMarkIcon, ChevronDownIcon, EllipsisHorizontalIcon, ArrowTopRightOnSquareIcon } from "@heroicons/vue/24/outline";
 import { InformationCircleIcon as InformationCircleSolidIcon, HeartIcon as HeartSolidIcon } from "@heroicons/vue/24/solid";
 import { useHostContext } from "@seedagent/sdk/ui";
 import FeedImage from "./FeedImage.vue";
 import { presentPosts } from "./presentation";
 import { appendPosts, reloadPostRange, partitionRefresh } from "./paging";
-import { EVENT, get, put, post, del, publicationDate, relativeTime, safeHttps, researchConfirm, type FeedChanged, type FeedStatus, type FeedPost, type PostPage } from "./api";
+import { EVENT, get, put, post, del, publicationDate, relativeTime, safeHttps, researchConfirm, canResearch, type FeedChanged, type FeedStatus, type FeedPost, type PostPage } from "./api";
 const props=defineProps<{routeActive?:boolean;headerTarget?:string}>();
 const ctx=useHostContext(),gateway=ctx.api.getBaseUrl();
 const status=ref<FeedStatus>(),posts=ref<FeedPost[]>([]),nextCursor=ref<string|null>(null),onlySaved=ref(false);
@@ -18,7 +18,7 @@ const now=ref(Date.now());
 const active=computed(()=>props.routeActive!==false);
 const canManage=computed(()=>status.value?.canManage===true);
 const currentRun=computed(()=>status.value?.activeRun??null);
-const canUpdate=computed(()=>canManage.value&&!busy.value&&!currentRun.value&&Number.isSafeInteger(status.value?.settingsVersion)&&!!status.value?.settings.interests.trim()&&!!status.value?.agents.some(a=>a.id===status.value?.settings.agentId));
+const canUpdate=computed(()=>canManage.value&&!busy.value&&!currentRun.value&&Number.isSafeInteger(status.value?.settingsVersion)&&canResearch(status.value));
 const headerReady=computed(()=>Boolean(props.headerTarget&&ctx.ui.hasHeaderSlot()));
 const theme=ref(ctx.env.get().theme);
 const expanded=ref(new Set<string>()),infoOpen=ref(new Set<string>()),menuFor=ref<string|null>(null);
@@ -177,8 +177,8 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
             <p v-else-if="postsFail" role="alert" class="py-8 text-center text-base-content/70">{{postsFail}} <button class="link" @click="loadPosts('refresh')">重试</button></p>
             <div v-else-if="!posts.length" class="empty">
                 <p class="font-medium">{{onlySaved?"暂无收藏":"暂无动态"}}</p>
-                <p class="text-sm mt-2 opacity-70">{{onlySaved?"收藏后可在这里查看。":status?.settings.interests?"点击更新动态获取最新内容。":canManage?"请在 Feed 扩展设置中填写兴趣。":"等待所有者配置兴趣。"}}</p>
-                <button v-if="!onlySaved&&canManage&&status?.settings.interests" class="btn btn-sm mt-4" :disabled="!canUpdate" @click="runNow">更新动态</button>
+                <p class="text-sm mt-2 opacity-70">{{onlySaved?"收藏后可在这里查看。":canResearch(status)?"点击更新动态获取最新内容。":canManage?"请在 Feed 扩展设置中配置兴趣或订阅来源。":"等待所有者更新动态。"}}</p>
+                <button v-if="!onlySaved&&canManage&&canResearch(status)" class="btn btn-sm mt-4" :disabled="!canUpdate" @click="runNow">更新动态</button>
             </div>
             <div v-if="posts.length" data-testid="feed-post-list">
                 <article v-for="{item,url,icon,color,shortened,copy} in entries" :key="item.id" class="feed-post" :data-post-id="item.id">
@@ -190,10 +190,9 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
                         <section v-if="infoOpen.has(item.id)" class="post-reason" data-testid="feed-post-reason">
                             <div class="reason-head">
                                 <h3 class="reason-title">为何我创建这篇帖子</h3>
-                                <div class="more-menu">
+                                <div v-if="canManage" class="more-menu">
                                     <button type="button" class="more-button" aria-label="更多" title="更多" :aria-expanded="menuFor===item.id" @click.stop="toggleMenu(item.id)"><EllipsisHorizontalIcon class="w-5 h-5"/></button>
                                     <div v-if="menuFor===item.id" class="more-pop">
-                                        <button type="button" :disabled="!url" @click="openSource(item)">原文</button>
                                         <button v-if="canManage" type="button" class="danger" @click="removePost(item)">删除</button>
                                     </div>
                                 </div>
@@ -203,7 +202,8 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
                         </section>
                         <div class="post-actions">
                             <button type="button" class="post-action" aria-label="收藏这条动态" :aria-pressed="item.favorite" :disabled="!canManage||favoriteBusy.has(item.id)" @click="favorite(item)"><HeartSolidIcon v-if="item.favorite" class="w-5 h-5 is-selected"/><HeartIcon v-else class="w-5 h-5"/></button>
-                            <button type="button" class="post-action discuss-action" @click="discuss(item)"><ChatBubbleOvalLeftIcon class="w-5 h-5"/>讨论</button>
+                            <button type="button" class="post-action" @click="discuss(item)"><ChatBubbleOvalLeftIcon class="w-5 h-5"/>讨论</button>
+                            <button type="button" class="post-action" :disabled="!url" @click="openSource(item)"><ArrowTopRightOnSquareIcon class="w-5 h-5"/>原文</button>
                             <time class="post-time">{{relativeTime(item.collectedAt,now)}}</time>
                             <button type="button" class="post-action" aria-label="推荐理由" :aria-expanded="infoOpen.has(item.id)" @click="toggleInfo(item.id)"><component :is="infoOpen.has(item.id)?InformationCircleSolidIcon:InformationCircleOutlineIcon" class="w-5 h-5"/></button>
                         </div>
@@ -251,11 +251,8 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
 .more-pop button:disabled{opacity:.45;}
 .more-pop button.danger{color:#d33a3a;}
 .post-actions{display:flex;align-items:center;gap:4px;margin-top:7px;}
-.post-action{display:flex;flex:none;align-items:center;justify-content:center;gap:6px;min-width:34px;min-height:40px;border-radius:10px;}
-.post-action:first-child{justify-content:flex-start;}
-.post-action:last-child{justify-content:flex-end;}
-.discuss-action{padding-inline:5px;font-size:13px;font-weight:650;white-space:nowrap;}
-.post-time{margin-inline-start:auto;font-size:12px;line-height:1.2;text-align:end;color:var(--feed-muted);}
+.post-action{display:flex;flex:none;align-items:center;justify-content:center;gap:4px;padding-inline:4px;min-height:40px;border-radius:10px;font-size:13px;font-weight:650;white-space:nowrap;}
+.post-time{min-width:0;margin-inline-start:auto;font-size:12px;line-height:1.2;text-align:end;color:var(--feed-muted);}
 .is-selected{color:#e5484d !important;}
 .empty{text-align:center;padding:64px 4px;color:var(--feed-muted);}
 .font-small .post-copy{font-size:13px}.font-small .post-title{font-size:15px}
@@ -267,6 +264,7 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
 @media(max-width:600px){
     .feed-column{--feed-gutter:16px;padding-top:10px;}
     .feed-post{grid-template-columns:40px minmax(0,1fr);gap:14px;margin-inline:calc(-1 * var(--feed-gutter));padding-inline:var(--feed-gutter);}
+    .post-actions{gap:2px;}
     .feed-dialog{padding:16px;}
 }
 </style>

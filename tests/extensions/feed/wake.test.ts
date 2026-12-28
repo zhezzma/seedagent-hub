@@ -29,6 +29,7 @@ const nativeId = (requestId:string) => "native:feed:"+requestId;
 
 const branch = (id: string) => decodeSessionId(id)!.conversationId;
 const engine = () => harness!;
+const publishedAt=new Date(deadline-3600000).toISOString();
 const quote="Two real examples prove a measured performance gain.";
 const busy=new Set<string>();
 const ctx={
@@ -94,7 +95,7 @@ const ctx={
 
     },
 };
-const page=async()=>new Response("<html><body><article>"+quote+"</article></body></html>",{headers:{"content-type":"text/html"}});
+const page=async()=>new Response("<html><body><article>Published "+publishedAt+". "+quote+"</article></body></html>",{headers:{"content-type":"text/html"}});
 
 async function open(start=true){
     store=new FeedStore(join(dir,"feed.sqlite"));
@@ -103,7 +104,7 @@ async function open(start=true){
     installReconciliation(service,task);
     const models=createModels(),faux=fauxProvider({models:[{id:"faux-1"},{id:"faux-2"}]}),registry=createRegistry();
     models.setProvider(faux.provider);
-    const args={coverage:"complete",candidates:[{title:"Example",summary:"Measured gain",reason:"Useful source",source:"Example",url:"https://example.org/engineering",eventKey:"benchmark revision one",kind:"reference",proof:[{quote}]}]};
+    const args={coverage:"complete",candidates:[{title:"Example",summary:"Measured gain",reason:"Useful source",source:"Example",url:"https://example.org/engineering",eventKey:"benchmark revision one",kind:"technical",publishedAt,dateQuote:"Published "+publishedAt,proof:[{quote}]}]};
     faux.setResponses(Array.from({length:12},()=>[
         (_context,_options,_state,model)=>{modelCalls.push(model.id);return fauxAssistantMessage([fauxToolCall("feed_submit",args)],{stopReason:"toolUse"});},
         (_context,_options,_state,model)=>{modelCalls.push(model.id);return fauxAssistantMessage([fauxText("test research complete")]);}
@@ -143,8 +144,8 @@ it("saves an enabled empty-interest plan without a clock or model run, survives 
     const custom = "Search English primary source release notes for a fixture topic.";
     await service.updateSettings({agentId:"main",enabled:true,times:["08:00","12:00"],model:"faux/faux-2",researchPrompt:custom});
     expect(store.state()).toMatchObject({enabled:true,interests:"",agentId:"main",model:"faux/faux-2",times:["08:00","12:00"],nextRunAt:null,clockSessionId:null,sessionId:null,researchPrompt:custom});
-    expect((await service.status(true)).blockedReason).toBe("Choose interests before the plan can run.");
-    await expect(service.refresh(store.state().version)).rejects.toThrow("Choose interests before updating.");
+    expect((await service.status(true)).blockedReason).toBe("Choose interests or enable a source before the plan can run.");
+    await expect(service.refresh(store.state().version)).rejects.toThrow("Choose interests or enable a source before updating.");
     expect(await tasks()).toEqual([]);
     await close();now=deadline+1000;await open();
     expect(store.state()).toMatchObject({enabled:true,nextRunAt:null,clockSessionId:null,researchPrompt:custom});
@@ -159,9 +160,9 @@ it("saves an enabled empty-interest plan without a clock or model run, survives 
     expect(modelCalls).toEqual(["faux-2","faux-2"]);
     expect(scheduledInputs[0]!.content).toContain(custom);
     expect(scheduledInputs[0]!.content).not.toContain(DEFAULT_RESEARCH_PROMPT);
-    expect(scheduledInputs[0]!.content).toContain("Fixed requirements: Open promising originals with feed_read");
-    expect(scheduledInputs[0]!.content).toContain("Submit exactly one batch with feed_submit");
-    expect(scheduledInputs[0]!.content).toContain("short exact quotes copied verbatim");
+    expect(scheduledInputs[0]!.content).toContain("Open promising original pages with feed_read");
+    expect(scheduledInputs[0]!.content).toContain("Submit exactly one feed_submit batch");
+    expect(scheduledInputs[0]!.content).toContain("short verbatim original quotes");
 });
 
 it("clearing interests pauses an existing enabled wake without changing the saved preference",async()=>{
@@ -202,10 +203,10 @@ it("restores one sleeping native wake and publishes once, then sleeps at the nex
     expect(researchPrompt).toContain("do not force an unrelated GitHub result");
     expect(researchPrompt).toContain("avoid repeated or near-identical searches");
     expect(researchPrompt).toContain("cross-check dates, versions and practical relevance");
-    expect(researchPrompt).toContain("Open promising originals with feed_read");
-    expect(researchPrompt).toContain("search snippets never count as proof");
-    expect(researchPrompt).toContain("short Chinese title, summary and reason to read");
-    expect(researchPrompt).toContain("short exact quotes copied verbatim");
+    expect(researchPrompt).toContain("Open promising original pages with feed_read");
+    expect(researchPrompt).toContain("search snippets are not proof");
+    expect(researchPrompt).toContain("concise Chinese title, summary and reason");
+    expect(researchPrompt).toContain("short verbatim original quotes");
     expect(store.latest()?.status,JSON.stringify(store.latest())).toBe("success");
     expect(store.posts(5).posts).toHaveLength(1);
     await service.updateSettings({enabled:false});
@@ -257,7 +258,7 @@ it("shares a manual refresh that is still in flight at the deadline and advances
 });
 
 it("a manual refresh can claim an already-due slot before the native wake gets CPU",async()=>{
-    const s=store.saveSettings({agentId:"main",interests:"a topic",enabled:true,researchPrompt:DEFAULT_RESEARCH_PROMPT,times:["08:00"],timeZone:"Asia/Shanghai",maxPosts:8},deadline).state;
+    const s=store.saveSettings({sources:[],agentId:"main",interests:"a topic",enabled:true,researchPrompt:DEFAULT_RESEARCH_PROMPT,times:["08:00"],timeZone:"Asia/Shanghai",maxPosts:8},deadline).state;
     expect(s.sessionId).toBeNull();
     now=deadline;
     const run=await service.refresh(store.state().version);
@@ -269,7 +270,7 @@ it("a manual refresh can claim an already-due slot before the native wake gets C
 it("permissions lost before the deadline pause the plan, and the owner can save it disabled",async()=>{
     await enable();await wait(()=>sleeping(deadline));
     disabled="fixture-search-provider";
-    expect((await service.agents()).map(agent=>agent.id)).toEqual(["other"]);
+    expect(await service.agents()).toEqual([{id:"main",name:"Example",searchAvailable:false},{id:"other",name:"Example",searchAvailable:true}]);
     now=deadline;
     await wait(async()=>(await tasks()).every(t=>t.state.status==="terminal"));
     expect(store.state()).toMatchObject({enabled:false,agentId:"main",nextRunAt:null});
@@ -577,6 +578,7 @@ it("Feed hooks do not alter ordinary calls, block expired or other-tool research
     })} as never);
     expect(await service.gateTool(call("fixture_search"),api(99,undefined,true),CTX)).toHaveProperty("block");
     expect(await service.gateTool(call("feed_submit"),api(99,undefined,true),CTX)).toHaveProperty("block");
+    expect(await service.gateTool({name:"fixture_search",arguments:{query:"\u6e38\u620f\u5f00\u53d1"}} as never,api(98),CTX)).toEqual({block:"Feed search queries must be in English"});
     for(let n=1;n<=6;n++)expect(await service.gateTool(call(n%2?"alternate_search":"fixture_search"),api(n),CTX)).toBeUndefined();
     expect(await service.gateTool(call("fixture_search"),api(6),CTX)).toBeUndefined();
     expect(await service.gateTool(call("alternate_search"),api(7),CTX)).toEqual({block:"Feed search budget exhausted"});

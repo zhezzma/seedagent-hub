@@ -23,6 +23,16 @@ export function createFeedRoutes(service:FeedService):Hono{
         await service.updateSettings(await c.req.json());
         return reply(c,await service.status(true));
     });
+    app.post("/sources/preview",async c=>{
+        if(!canManage(c))return fail(c,"Owner required",403);
+        return reply(c,await service.previewSource(body(await c.req.json()).source));
+    });
+    app.post("/sources/recommend",async c=>{
+        if(!canManage(c))return fail(c,"Owner required",403);
+        const b=body(await c.req.json());
+        if(typeof b.version!=="number"||!Number.isSafeInteger(b.version))return fail(c,"Invalid settings version",400);
+        const run=await service.recommendSources(b.version);return reply(c,{run,status:await service.status(true)});
+    });
     app.post("/refresh",async c=>{
         if(!canManage(c))return fail(c,"Owner required",403);
         const b=body(await c.req.json());

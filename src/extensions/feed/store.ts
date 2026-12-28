@@ -1,16 +1,19 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { randomUUID } from "node:crypto";
-import { localDateKey, newsWindowStart, normalizeTimes, sameTimes } from "./calendar.js";
+import { randomUUID, createHash } from "node:crypto";
+import { normalizeTimes, sameTimes } from "./calendar.js";
+import { hasFeedInput, sourceItemKey } from "./types.js";
 
-import type { FeedClaim, FeedPost, FeedReadImage, FeedRun, FeedSettings, FeedState, VerifiedSubmission, RunStatus } from "./types.js";
+import type { FeedClaim, FeedPost, FeedReadImage, FeedRun, FeedSettings, FeedState, VerifiedSubmission, RunStatus, SourceBatch, SourceItem } from "./types.js";
 
 type SqlRow = Record<string, string | number | bigint | null | Uint8Array>;
-type InternalState = FeedState & { bindingId: string | null; clockSessionId: string | null; clockBindingId: string | null };
+type SeenSourceItem = Pick<SourceItem,"sourceId"|"id"|"publishedAt">;
+type InternalState = FeedState & { sourceSeen: SeenSourceItem[]; bindingId: string | null; clockSessionId: string | null; clockBindingId: string | null };
 export const DEFAULT_RESEARCH_PROMPT = "Write every search query in English only: translate Chinese interests into precise English technical terms before searching, never use Chinese search keywords. For software, game development, tools and open-source topics, actively search GitHub (use site:github.com where supported); prioritize the actual repository, Releases, changelog, README and official documentation or original research over reposts. For other topics, prefer their relevant primary sources; do not force an unrelated GitHub result. Use distinct high-signal queries for different projects, features, versions, releases or recent changes; avoid repeated or near-identical searches and low-value marketing, SEO aggregators and unverified reposts. Within the existing budget, cross-check dates, versions and practical relevance to the interests against the original source and an authoritative corroborating source where useful. Prefer a small set of verifiable, useful findings over filling the quota.";
-const defaults: FeedSettings = { interests: "", researchPrompt: DEFAULT_RESEARCH_PROMPT, enabled: false, times: ["08:00"], timeZone: "Asia/Shanghai", maxPosts: 8, agentId: null, model: null };
+const defaults: FeedSettings = { sources: [], interests: "", researchPrompt: DEFAULT_RESEARCH_PROMPT, enabled: false, times: ["08:00"], timeZone: "Asia/Shanghai", maxPosts: 8, agentId: null, model: null };
 const json = (v: unknown) => JSON.stringify(v);
+const recommendationKey=(s:FeedSettings)=>createHash("sha256").update(json([s.agentId,s.interests,s.model])).digest("hex");
 function parse<T>(v: unknown): T { if (typeof v !== "string") throw new Error("Invalid Feed storage row"); return JSON.parse(v) as T; }
 
 export class FeedStore {
@@ -34,8 +37,8 @@ export class FeedStore {
             CREATE TABLE IF NOT EXISTS clocks (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, binding_id TEXT NOT NULL, retired INTEGER NOT NULL DEFAULT 0, cleanup_pending INTEGER NOT NULL DEFAULT 0);
         `);
         this.db.prepare("INSERT OR IGNORE INTO settings(id,state) VALUES(1,?)").run(json({
-            ...defaults, version: 1, scheduleId: randomUUID(), sessionId: null, bindingId: null, clockSessionId:null, clockBindingId:null,
-            nextRunAt: null, lastSuccessAt: null, coverageStartAt: null,
+            ...defaults, sourceSeen: [], version: 1, scheduleId: randomUUID(), sessionId: null, bindingId: null, clockSessionId:null, clockBindingId:null,
+            nextRunAt: null, lastSuccessAt: null,
         } satisfies InternalState));
     }
     close(): void { this.db.close(); }
@@ -46,8 +49,7 @@ export class FeedStore {
     }
     state(): InternalState {
         const state = parse<InternalState>(this.db.prepare("SELECT state FROM settings WHERE id=1").get()?.state);
-        if(!state||!Array.isArray(state.times)||"time" in state)throw new Error("Unsupported Feed settings format");
-        state.researchPrompt ??= DEFAULT_RESEARCH_PROMPT;
+        if(!state||!Array.isArray(state.times)||!Array.isArray(state.sources)||!Array.isArray(state.sourceSeen)||typeof state.researchPrompt!=="string"||"time" in state)throw new Error("Unsupported Feed settings format");
         return state;
     }
     private saveState(s: InternalState): void { this.db.prepare("UPDATE settings SET state=? WHERE id=1").run(json(s)); }
@@ -56,9 +58,11 @@ export class FeedStore {
             const old = this.state();
             const bindingChanged = old.agentId !== patch.agentId;
             const interestChanged = old.interests !== patch.interests;
+            const sourcesChanged = json(old.sources)!==json(patch.sources);
+            const retainedSources = new Set(patch.sources.filter(source=>old.sources.some(previous=>previous.id===source.id&&previous.kind===source.kind&&previous.target===source.target)).map(source=>source.id));
             const times = normalizeTimes(patch.times);
             const model = patch.model ?? null;
-            const changed = bindingChanged || interestChanged || old.researchPrompt !== patch.researchPrompt || old.enabled !== patch.enabled || old.maxPosts !== patch.maxPosts ||
+            const changed = bindingChanged || interestChanged || sourcesChanged || old.researchPrompt !== patch.researchPrompt || old.enabled !== patch.enabled || old.maxPosts !== patch.maxPosts ||
                 old.timeZone !== patch.timeZone || old.model !== model || !sameTimes(old.times, times);
             if (!changed) return { state: old, cancelled: null };
             const active = this.active();
@@ -67,7 +71,7 @@ export class FeedStore {
             const retireClock=(bindingChanged||!patch.enabled)&&old.clockSessionId;
             if(retireClock)this.db.prepare("UPDATE clocks SET retired=1,cleanup_pending=1 WHERE id=?").run(retireClock);
             const state: InternalState = { ...old, ...patch, times, model, version: old.version + 1, scheduleId: randomUUID(),
-                nextRunAt, ...(interestChanged ? { coverageStartAt: null } : {}),
+                nextRunAt, sourceSeen:interestChanged?[]:old.sourceSeen.filter(item=>retainedSources.has(item.sourceId)),
                 ...(bindingChanged ? { sessionId: null, bindingId: null } : {}), ...(retireClock?{clockSessionId:null,clockBindingId:null}:{}) };
             this.saveState(state);
             return { state, cancelled: active };
@@ -134,9 +138,18 @@ export class FeedStore {
         const r = this.db.prepare("SELECT claim FROM runs WHERE id=?").get(id);
         return r ? parse<FeedClaim>(r.claim) : null;
     }
-    latest(): FeedRun | null { return this.runs(1)[0] ?? null; }
+    latest(): FeedRun | null {
+        const row=this.db.prepare("SELECT claim FROM runs WHERE json_extract(claim,'$.trigger')!='recommend' ORDER BY started DESC,id DESC LIMIT 1").get();
+        return row?publicRun(parse<FeedClaim>(row.claim)):null;
+    }
+    recommendationStatus(){
+        const run=this.db.prepare("SELECT claim FROM runs WHERE json_extract(claim,'$.trigger')='recommend' ORDER BY started DESC,id DESC LIMIT 1").get();
+        const result=this.db.prepare("SELECT claim FROM runs WHERE json_extract(claim,'$.trigger')='recommend' AND status IN ('success','no-results','partial') ORDER BY started DESC,id DESC LIMIT 1").get();
+        const latest=run?parse<FeedClaim>(run.claim):null, previous=result?parse<FeedClaim>(result.claim):null;
+        return {run:latest?publicRun(latest):null,sources:previous?.recommendations??[],stale:!!previous&&previous.recommendationKey!==recommendationKey(this.state())};
+    }
     runs(limit = 100): FeedRun[] {
-        return (this.db.prepare("SELECT claim FROM runs ORDER BY started DESC,id DESC LIMIT ?").all(limit) as SqlRow[]).map(r => publicRun(parse<FeedClaim>(r.claim)));
+        return (this.db.prepare("SELECT claim FROM runs WHERE json_extract(claim,'$.trigger')!='recommend' ORDER BY started DESC,id DESC LIMIT ?").all(limit) as SqlRow[]).map(r => publicRun(parse<FeedClaim>(r.claim)));
     }
     claim(args: { id: string; expectedVersion: number; sessionId: string; agentId: string; trigger: FeedRun["trigger"]; now: number; originalRunAt: number | null; expectedNextRunAt?: number; nextRunAt: number | null }): FeedClaim {
         return this.transaction(() => {
@@ -146,11 +159,12 @@ export class FeedStore {
             if (existing) return existing;
             const s = this.state();
             if (s.version !== args.expectedVersion || s.sessionId !== args.sessionId || s.agentId !== args.agentId ||
-                !s.interests.trim() || (args.originalRunAt !== null && (!s.enabled || s.nextRunAt !== (args.expectedNextRunAt ?? args.originalRunAt)))) throw new Error("Feed settings changed");
+                !hasFeedInput(s) || (args.originalRunAt !== null && (!s.enabled || s.nextRunAt !== (args.expectedNextRunAt ?? args.originalRunAt)))) throw new Error("Feed settings changed");
             const r: FeedClaim = {
                 id: args.id, version: s.version, scheduleId: s.scheduleId, agentId: args.agentId, sessionId: args.sessionId,
                 status: "claimed", trigger: args.trigger, startedAt: args.now, finishedAt: null,
                 publishedCount: 0, originalRunAt: args.originalRunAt,
+                ...(args.trigger==="recommend"?{recommendationKey:recommendationKey(s)}:{}),
             };
             this.db.prepare("INSERT INTO runs(id,status,started,claim) VALUES(?,?,?,?)").run(r.id, r.status, r.startedAt, json(r));
             if (args.originalRunAt !== null) this.saveState({ ...s, nextRunAt: args.nextRunAt });
@@ -167,9 +181,18 @@ export class FeedStore {
             return true;
         });
     }
+    hasToolCall(runId:string,name:string):boolean { return !!this.db.prepare("SELECT 1 FROM tool_calls WHERE run_id=? AND name=? LIMIT 1").get(runId,name); }
     markRunning(id: string): void {
         const r = this.run(id);
         if (r?.status === "claimed") this.db.prepare("UPDATE runs SET status='running',claim=? WHERE id=? AND status='claimed'").run(json({ ...r, status: "running" }), id);
+    }
+    seenSourceKeys():Set<string> {
+        return new Set(this.state().sourceSeen.map(sourceItemKey));
+    }
+    recordSourceBatch(id:string,batch:SourceBatch):boolean{
+        const r=this.run(id),s=this.state();
+        if(!r||r.status!=="running"||r.version!==s.version||r.sessionId!==s.sessionId||r.sourceBatch)return false;
+        return this.db.prepare("UPDATE runs SET claim=? WHERE id=? AND status='running'").run(json({...r,sourceBatch:batch}),id).changes===1;
     }
     stage(id: string, submission: VerifiedSubmission, stagedSubmissionId?: number): boolean {
         const r = this.run(id), s = this.state();
@@ -194,7 +217,8 @@ export class FeedStore {
         });
     }
     private finishInternal(r: FeedClaim, status: RunStatus, count: number, message?: string, now = Date.now()): void {
-        const settled = { ...r, status, publishedCount: count, finishedAt: now, ...(message ? { message } : {}) };
+        const {sourceBatch:_,...claim}=r;
+        const settled = { ...claim, status, publishedCount: count, finishedAt: now, ...(message ? { message } : {}) };
         this.db.prepare("UPDATE runs SET status=?,claim=?,staged=NULL WHERE id=?").run(status, json(settled), r.id);
     }
     publish(id: string, now: number): FeedRun | null {
@@ -205,16 +229,19 @@ export class FeedStore {
                 this.finishInternal(r, "cancelled", 0, "Authorization changed.", now); return publicRun(this.run(id)!);
             }
             const staged = this.staged(id);
-            if (!staged || staged.coverage === "failed" || (staged.rejected > 0 && staged.candidates.length === 0)) {
+            if (!staged || staged.coverage === "failed" || (staged.rejected > 0 && (r.trigger==="recommend"?!staged.recommendations?.length:staged.candidates.length===0))) {
                 this.finishInternal(r, "failed", 0, staged?.message ?? "No verified submission.", now); return publicRun(this.run(id)!);
             }
+            if(r.trigger==="recommend"){
+                if(!staged.recommendations){this.finishInternal(r,"failed",0,"No verified recommendations.",now);return publicRun(this.run(id)!);}
+                const status=staged.rejected>0?"partial":staged.recommendations.length?"success":"no-results";
+                this.finishInternal({...r,recommendations:staged.recommendations},status,0,staged.message,now);
+                return publicRun(this.run(id)!);
+            }
             let count = 0;
-            const defaultCutoff = newsWindowStart(r.startedAt,s.timeZone,s.interests,s.coverageStartAt);
-            const dateCutoff = localDateKey(defaultCutoff,s.timeZone);
             for (const c of staged.candidates) {
                 if (count >= s.maxPosts) break;
-                if (c.publishedAt !== null && c.publishedAt > now + 86_400_000) continue;
-                if (c.kind === "news" && (c.publishedAt === null || c.publishedAt < (c.dateOnly ? dateCutoff : defaultCutoff))) continue;
+                if (c.publishedAt === null || c.publishedAt > now || c.publishedAt < r.startedAt-(c.kind==="news"?2:7)*86_400_000) continue;
                 const duplicate = this.db.prepare("SELECT id FROM posts WHERE event_key=? OR fingerprint=?").get(c.eventKey, c.fingerprint);
                 if (duplicate) continue;
                 const prior = this.db.prepare("SELECT revision FROM posts WHERE url=? ORDER BY collected DESC LIMIT 1").get(c.canonicalUrl);
@@ -239,9 +266,19 @@ export class FeedStore {
                     .run(postId, position, image.sourceUrl, image.contentType, image.bytes));
                 count++;
             }
-            const status = staged.coverage === "partial" || staged.rejected > 0 ? "partial" : count ? "success" : "no-results";
-            this.finishInternal(r,status,count,staged.message,now);
-            if (status !== "partial") this.saveState({ ...s, lastSuccessAt: now, coverageStartAt: now });
+            const status = staged.coverage === "partial" || staged.rejected > 0 || !!r.sourceBatch?.failed ? "partial" : count ? "success" : "no-results";
+            this.finishInternal(r,status,count,staged.message??(r.sourceBatch?.failed?"Some subscription sources could not be fully collected or reviewed.":undefined),now);
+            // Source cursor/seen identities advance only with verified complete research; failed or
+            // unpresented sources retain their old cursor. Existing events also dedupe publications.
+            if(staged.sourcesResearched&&r.sourceBatch){
+                const examined=new Map(s.sourceSeen.filter(item=>item.publishedAt>=now-8*86_400_000).map(item=>[sourceItemKey(item),item]));
+                for(const {sourceId,id,publishedAt} of r.sourceBatch.items)examined.set(sourceItemKey({sourceId,id}),{sourceId,id,publishedAt});
+                const complete=new Set(r.sourceBatch.successfulSourceIds);
+                const sources=s.sources.map(source=>complete.has(source.id)?{...source,lastSuccessAt:now}:source);
+                const sourceIds=new Set(sources.map(source=>source.id));
+                const sourceSeen=[...examined.values()].filter(item=>sourceIds.has(item.sourceId));
+                this.saveState({...s,sources,sourceSeen,...(status!=="partial"?{lastSuccessAt:now}:{})});
+            }else if(status!=="partial")this.saveState({...s,lastSuccessAt:now});
             return publicRun(this.run(id)!);
         });
     }

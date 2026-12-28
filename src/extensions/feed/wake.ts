@@ -2,6 +2,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { defineTask, type Cursor, type TaskRecord } from "@earendil-works/pi-durable";
 import { decodeSessionId } from "@seedagent/sdk";
+import { hasFeedInput } from "./types.js";
 import type { FeedService } from "./service.js";
 const KIND="seed.feed.wake";
 const BUSY_RETRY=60_000;
@@ -16,7 +17,7 @@ export function createWakeTask(service:FeedService){
             wait:async(task,runtime,ctx)=>{
                 const sleep=(until:number)=>runtime.commit(()=>({status:"sleeping",until,checkpoint:{phase:"wait"}}),ctx);
                 const terminate=()=>runtime.commit(()=>({status:"terminal",outcome:task.abortRequested?{status:"aborted"}:{status:"completed",result:{disposition:"finished"}}}),ctx);
-                const valid=()=>{const s=service.store.state();return s.enabled&&!!s.interests&&s.nextRunAt!==null&&s.clockSessionId===task.input.sessionId&&s.scheduleId===task.input.scheduleId&&decodeSessionId(s.clockSessionId)?.conversationId===runtime.conversationId;};
+                const valid=()=>{const s=service.store.state();return s.enabled&&hasFeedInput(s)&&s.nextRunAt!==null&&s.clockSessionId===task.input.sessionId&&s.scheduleId===task.input.scheduleId&&decodeSessionId(s.clockSessionId)?.conversationId===runtime.conversationId;};
                 if(task.abortRequested||runtime.signal.aborted||!valid()){await terminate();return;}
                 const s=service.store.state(),now=runtime.now();
                 if(s.nextRunAt===null){await terminate();return;}
@@ -46,7 +47,7 @@ export function installReconciliation(service:FeedService,task:ReturnType<typeof
                         let cursor:Cursor|undefined;
                         do{const page=await tx.scanTasks({conversationId,kind:KIND,status},100,cursor);records.push(...page.items);cursor=page.next;}while(cursor);
                     }
-                    const latest=service.store.state(),wanted=!cancelAll&&latest.enabled&&!!latest.interests&&latest.nextRunAt!==null&&latest.clockSessionId===sessionId;
+                    const latest=service.store.state(),wanted=!cancelAll&&latest.enabled&&hasFeedInput(latest)&&latest.nextRunAt!==null&&latest.clockSessionId===sessionId;
                     const stale:typeof records=[];let kept=false;
                     for(const record of records){
                         const input=record.input as Input|null;

@@ -1,6 +1,30 @@
 export type FeedReadImage = { sourceUrl: string; contentType: string; base64: string };
 
+export interface FeedSource {
+    id: string;
+    name: string;
+    kind: "rss" | "github-releases" | "github-search" | "hn";
+    target: string;
+    enabled: boolean;
+    lastSuccessAt: number | null;
+}
+export interface SourceItem {
+    sourceId: string;
+    /** Original RSS/Atom feed URL, to distinguish syndicated links from publisher entries. */
+    feedUrl?: string;
+    id: string;
+    url: string;
+    title: string;
+    text: string;
+    publishedAt: number;
+    eventKey: string;
+    eventRevision?: string;
+    kind: "news" | "technical";
+}
+export const sourceItemKey=(item:Pick<SourceItem,"sourceId"|"id">)=>item.sourceId+":"+item.id;
+export interface SourceBatch { items: SourceItem[]; successfulSourceIds: string[]; failed: number; }
 export interface FeedSettings {
+    sources: FeedSource[];
     interests: string;
     researchPrompt: string;
     enabled: boolean;
@@ -11,19 +35,19 @@ export interface FeedSettings {
     /** Optional Feed session model as "provider/modelId"; null follows the Agent default. */
     model: string | null;
 }
+export const hasFeedInput=(s:FeedSettings)=>!!s.interests.trim()||s.sources.some(source=>source.enabled);
 export interface FeedState extends FeedSettings {
     version: number;
     scheduleId: string;
     sessionId: string | null;
     nextRunAt: number | null;
     lastSuccessAt: number | null;
-    coverageStartAt: number | null;
 }
 export type RunStatus = "claimed" | "running" | "success" | "no-results" | "partial" | "failed" | "cancelled";
 export interface FeedRun {
     id: string;
     status: RunStatus;
-    trigger: "manual" | "scheduled";
+    trigger: "manual" | "scheduled" | "recommend";
     startedAt: number;
     finishedAt: number | null;
     publishedCount: number;
@@ -36,6 +60,9 @@ export interface FeedClaim extends FeedRun {
     sessionId: string;
     originalRunAt: number | null;
     stagedSubmissionId?: number;
+    sourceBatch?: SourceBatch;
+    recommendationKey?: string;
+    recommendations?: FeedSource[];
 }
 export interface FeedPost {
     id: string;
@@ -60,7 +87,8 @@ export interface FeedCandidate {
     dateQuote?: string;
     eventKey: string;
     eventRevision?: string;
-    kind: "news" | "reference";
+    kind: "news" | "technical";
+    sourceItemId?: string;
     proof: { quote: string }[];
     /** Chosen by the research Agent in its session; downloaded in order by the feed. */
     imageUrls?: string[];
@@ -83,4 +111,6 @@ export interface VerifiedSubmission {
     message?: string;
     candidates: VerifiedCandidate[];
     rejected: number;
+    sourcesResearched?: boolean;
+    recommendations?: FeedSource[];
 }

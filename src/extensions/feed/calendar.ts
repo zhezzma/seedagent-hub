@@ -22,11 +22,6 @@ function parts(ms: number, format: Intl.DateTimeFormat) {
     const val = (name: string) => Number(p.find(x => x.type === name)?.value);
     return { y:val("year"), m:val("month"), d:val("day"), h:val("hour"), min:val("minute") };
 }
-/** Compare a source's date-only UTC key with the owner's local calendar date. */
-export function localDateKey(ms:number,zone:string):number {
-    const p=parts(ms,formatter(zone));
-    return Date.UTC(p.y,p.m-1,p.d);
-}
 export function sameLocalDay(a: number,b: number,zone: string): boolean {
     const format=formatter(zone),x=parts(a,format),y=parts(b,format);
     return x.y===y.y && x.m===y.m && x.d===y.d;
@@ -66,26 +61,4 @@ export function dailyWindow(now:number,zone:string,times:readonly string[]):{lat
 }
 export function nextDeadline(now:number,zone:string,times:readonly string[]):number {
     return dailyWindow(now,zone,times).next;
-}
-
-/** Explicit common windows in the owner's natural-language interests take precedence. */
-export function newsWindowStart(now:number,zone:string,interests:string,lastCovered:number|null):number {
-    const format=formatter(zone),date=parts(now,format);
-    const explicit=interests.match(/(?:\bfrom\s+|\u4ece|\u81ea)(20\d{2}-\d{2}-\d{2})/i);
-    if(explicit){
-        const [y,m,d]=explicit[1]!.split("-").map(Number);
-        const day=new Date(Date.UTC(y!,m!-1,d!));
-        if(day.getUTCFullYear()===y&&day.getUTCMonth()+1===m&&day.getUTCDate()===d){
-            const at=deadlineOn({y:y!,m:m!,d:d!,h:0,min:0},format,"00:00");
-            if(at<=now)return at;
-        }
-    }
-    const days=interests.match(/(?:\u8fc7\u53bb|\u6700\u8fd1|last\s+)(\d{1,3})(?:\s*\u5929|\s+days?)/i);
-    if(days){const count=Number(days[1]);if(count>=1&&count<=365)return now-count*24*HOUR;}
-    if(/\u672c\u5468|\u8fd9\u5468|this week/i.test(interests)){
-        const weekday=new Date(Date.UTC(date.y,date.m-1,date.d)).getUTCDay();
-        return localDeadline(now,zone,"00:00",-((weekday+6)%7));
-    }
-    if(/\u672c\u6708|\u8fd9\u4e2a\u6708|this month/i.test(interests))return localDeadline(now,zone,"00:00",1-date.d);
-    return Math.max(now-72*HOUR,lastCovered===null?now-24*HOUR:lastCovered-HOUR);
 }

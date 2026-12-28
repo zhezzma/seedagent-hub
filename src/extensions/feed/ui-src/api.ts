@@ -1,16 +1,23 @@
 import type { ExtensionHostContext } from "@seedagent/sdk/ui";
+import type { FeedSource, SourceItem } from "../types";
+export type { FeedSource, SourceItem };
 export type RunState="claimed"|"running"|"success"|"no-results"|"partial"|"failed"|"cancelled";
-export interface FeedSettings { interests:string; researchPrompt:string; enabled:boolean; times:string[]; timeZone:string; maxPosts:number; agentId:string|null; model:string|null; }
+export interface FeedSettings { interests:string; researchPrompt:string; enabled:boolean; times:string[]; timeZone:string; maxPosts:number; agentId:string|null; model:string|null; sources:FeedSource[]; }
 export interface ModelGroup { provider:string; models:{id:string;name:string}[]; }
-export interface FeedRun { id:string; status:RunState; trigger:"manual"|"scheduled"; startedAt:number; finishedAt:number|null; publishedCount:number; message?:string; }
-export interface FeedAgent { id:string; name:string; }
-export interface FeedStatus { settings:FeedSettings; defaultResearchPrompt?:string; settingsVersion?:number; activeRun:FeedRun|null; lastRun:FeedRun|null; nextRunAt:number|null; lastSuccessAt:number|null; agents:FeedAgent[]; blockedReason?:string; canManage:boolean; }
+export interface FeedRun { id:string; status:RunState; trigger:"manual"|"scheduled"|"recommend"; startedAt:number; finishedAt:number|null; publishedCount:number; message?:string; }
+export interface FeedAgent { id:string; name:string; searchAvailable?:boolean; }
+export interface RecommendationStatus { run:FeedRun|null; sources:FeedSource[]; stale:boolean; }
+export interface FeedStatus { recommendation?:RecommendationStatus; settings:FeedSettings; defaultResearchPrompt?:string; settingsVersion?:number; activeRun:FeedRun|null; lastRun:FeedRun|null; nextRunAt:number|null; lastSuccessAt:number|null; agents:FeedAgent[]; blockedReason?:string; canManage:boolean; searchAvailable:boolean; }
 export interface FeedPost { id:string; title:string; summary:string; reason:string; url:string; source:string; publishedAt:number|null; dateOnly:boolean; collectedAt:number; favorite:boolean; images?:{credit?:string}[]; }
 export interface PostPage { posts:FeedPost[]; nextCursor:string|null; }
 export interface CleanupPreview { count:number; agents:{id:string;name:string;count:number}[]; skipped:{sessionId:string;reason:string}[]; confirmation:string; }
 export interface CleanupResult { removed:number; skipped:number; failed:number; status:FeedStatus; }
 export const EVENT="ext.feed_changed" as const;
 export type FeedChanged={changed:true;postsChanged:boolean};
+export function canResearch(status:FeedStatus|undefined):boolean{
+    return !!status&&status.agents.some(a=>a.id===status.settings.agentId)&&
+        (status.settings.sources.some(source=>source.enabled)||(status.searchAvailable&&!!status.settings.interests.trim()));
+}
 export const runLabels:Record<RunState,string>={claimed:"等待唤醒",running:"正在更新",success:"更新完成","no-results":"没有新动态",partial:"部分完成",failed:"更新失败",cancelled:"已取消"};
 export function get<T>(ctx:ExtensionHostContext,path:string){return ctx.api.ext<T>(path,{silent:true});}
 export function put<T>(ctx:ExtensionHostContext,path:string,body:unknown){return ctx.api.ext<T>(path,{method:"PUT",body,silent:true});}
@@ -37,6 +44,7 @@ export function safeHttps(raw:string|undefined):string|undefined{
     try{const u=new URL(raw);if(u.protocol==="https:"&&!u.username&&!u.password)return u.href;}catch{}
 }
 export function runSummary(run:FeedRun|null|undefined):string{
+    if(run?.trigger==="recommend"){return run.status==="success"?"来源推荐完成":run.status==="no-results"?"没有可验证的推荐来源":runLabels[run.status];}
     if(!run)return "尚未更新";
     if(run.status==="no-results")return "本次没有符合条件的新动态";
     if(run.status==="success")return "新增 "+run.publishedCount+" 条动态";

@@ -1,0 +1,37 @@
+import { expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import ts from "typescript";
+import { canResearch, type FeedSource, type FeedStatus, type RecommendationStatus } from "../../../src/extensions/feed/ui-src/api.js";
+
+const subscription:FeedSource={id:"source-test",name:"Fixture",kind:"github-releases",target:"sample/project",enabled:true,lastSuccessAt:null};
+
+it("allows subscribed source and active search independently",()=>{
+    const status={settings:{agentId:"a",interests:"",sources:[subscription]},agents:[{id:"a",name:"A"}],searchAvailable:false} as FeedStatus;
+    expect(canResearch(status)).toBe(true);
+    expect(canResearch({...status,settings:{...status.settings,sources:[]}})).toBe(false);
+    expect(canResearch({...status,searchAvailable:true,settings:{...status.settings,interests:"technical updates",sources:[]}})).toBe(true);
+    expect(canResearch({...status,agents:[]})).toBe(false);
+});
+
+it("verifies sources by preview and adds recommendations only on an explicit selection",async()=>{
+    const source=readFileSync(new URL("../../../src/extensions/feed/ui-src/FeedSources.vue",import.meta.url),"utf8");
+    const script=source.slice(source.indexOf("const props="),source.indexOf("</script>"));
+    const saveSources=vi.fn(async(sources:FeedSource[])=>{props.sources=sources;return true;});
+    const props={saveSources,sources:[] as FeedSource[],disabled:false,canRecommend:true,timeZone:"UTC",version:1,activeRun:null,recommendation:{run:null,sources:[subscription],stale:false} as RecommendationStatus};
+    const emit=vi.fn();
+    const ctx={api:{getBaseUrl:()=>"test"}};
+    const post=vi.fn(async(_ctx:unknown,path:string)=>path.endsWith("recommend")?{sources:[subscription]}:{items:[{id:"recent",url:"https://github.com/sample/project/releases/tag/v1",title:"Release"}]});
+    const deps={defineProps:()=>props,defineEmits:()=>emit,ref:<T>(value:T)=>({value}),computed:<T>(get:()=>T)=>({get value(){return get()}}),useHostContext:()=>ctx,post,onBeforeUnmount:()=>{}};
+    const js=ts.transpileModule(script,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+    const actions=new Function(...Object.keys(deps),js+"\nreturn {recommend,addRecommendation,previewSource,preview,recommendations,toggle,remove,editor,start,finish}")(...Object.values(deps));
+    await actions.recommend();
+    expect(post).toHaveBeenCalledWith(ctx,"/sources/recommend",{version:1});expect(emit).toHaveBeenCalledWith("refresh");emit.mockClear();
+    expect(saveSources).not.toHaveBeenCalled();expect(props.sources).toHaveLength(0);
+    await actions.previewSource(subscription);expect(post).toHaveBeenCalledWith(ctx,"/sources/preview",{source:subscription});
+    expect(actions.preview.value.items).toHaveLength(1);expect(saveSources).not.toHaveBeenCalled();
+    actions.addRecommendation(subscription);actions.addRecommendation(subscription);
+    expect(saveSources).toHaveBeenCalledOnce();expect(props.sources).toEqual([subscription]);
+    actions.toggle(subscription);expect(props.sources[0]?.enabled).toBe(false);
+    actions.start(props.sources[0]);actions.editor.value.name="Renamed";saveSources.mockResolvedValueOnce(false);await actions.finish();expect(actions.editor.value.name).toBe("Renamed");await actions.finish();expect(props.sources[0]?.name).toBe("Renamed");
+    actions.remove(props.sources[0]);expect(props.sources).toHaveLength(0);
+});
