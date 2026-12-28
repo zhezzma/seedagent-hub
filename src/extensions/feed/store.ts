@@ -189,10 +189,15 @@ export class FeedStore {
     seenSourceKeys():Set<string> {
         return new Set(this.state().sourceSeen.map(sourceItemKey));
     }
-    recordSourceBatch(id:string,batch:SourceBatch):boolean{
-        const r=this.run(id),s=this.state();
-        if(!r||r.status!=="running"||r.version!==s.version||r.sessionId!==s.sessionId||r.sourceBatch)return false;
-        return this.db.prepare("UPDATE runs SET claim=? WHERE id=? AND status='running'").run(json({...r,sourceBatch:batch}),id).changes===1;
+    recordSourceBatch(id:string,batch:SourceBatch,collectedAt:number):boolean{
+        return this.transaction(()=>{
+            const r=this.run(id),s=this.state();
+            if(!r||r.status!=="running"||r.version!==s.version||r.sessionId!==s.sessionId||r.sourceBatch)return false;
+            if(this.db.prepare("UPDATE runs SET claim=? WHERE id=? AND status='running'").run(json({...r,sourceBatch:batch}),id).changes!==1)return false;
+            const successful=new Set(batch.successfulSourceIds);
+            if(successful.size)this.saveState({...s,sources:s.sources.map(source=>successful.has(source.id)?{...source,lastSuccessAt:collectedAt}:source)});
+            return true;
+        });
     }
     stage(id: string, submission: VerifiedSubmission, stagedSubmissionId?: number): boolean {
         const r = this.run(id), s = this.state();
@@ -273,11 +278,9 @@ export class FeedStore {
             if(staged.sourcesResearched&&r.sourceBatch){
                 const examined=new Map(s.sourceSeen.filter(item=>item.publishedAt>=now-8*86_400_000).map(item=>[sourceItemKey(item),item]));
                 for(const {sourceId,id,publishedAt} of r.sourceBatch.items)examined.set(sourceItemKey({sourceId,id}),{sourceId,id,publishedAt});
-                const complete=new Set(r.sourceBatch.successfulSourceIds);
-                const sources=s.sources.map(source=>complete.has(source.id)?{...source,lastSuccessAt:now}:source);
-                const sourceIds=new Set(sources.map(source=>source.id));
+                const sourceIds=new Set(s.sources.map(source=>source.id));
                 const sourceSeen=[...examined.values()].filter(item=>sourceIds.has(item.sourceId));
-                this.saveState({...s,sources,sourceSeen,...(status!=="partial"?{lastSuccessAt:now}:{})});
+                this.saveState({...s,sourceSeen,...(status!=="partial"?{lastSuccessAt:now}:{})});
             }else if(status!=="partial")this.saveState({...s,lastSuccessAt:now});
             return publicRun(this.run(id)!);
         });

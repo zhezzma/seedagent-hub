@@ -140,8 +140,9 @@ export class FeedService {
         // Present the oldest unprocessed entries first. Entries not admitted remain eligible on the next overlapping harvest.
         const items=results.flatMap(result=>result.items??[]).sort((a,b)=>a.publishedAt-b.publishedAt).slice(0,40);
         const admitted=new Set(items.map(sourceItemKey));
-        const successfulSourceIds=results.filter(result=>result.items!==null&&result.items.every(item=>admitted.has(sourceItemKey(item)))).map(result=>result.source.id);
-        return {items,successfulSourceIds,failed:results.length-successfulSourceIds.length};
+        const successfulSourceIds=results.filter(result=>result.items!==null).map(result=>result.source.id);
+        const failed=results.filter(result=>result.items===null||!result.items.every(item=>admitted.has(sourceItemKey(item)))).length;
+        return {items,successfulSourceIds,failed};
     }
     async previewSource(raw:unknown){
         const source=validateSource({...object(raw),lastSuccessAt:null});
@@ -395,7 +396,8 @@ export class FeedService {
             this.store.markRunning(claim.id);
             const s=this.store.state();
             const sourceBatch=claim.trigger==="recommend"?{items:[],successfulSourceIds:[],failed:0}:await this.collectBatch(s,claim.startedAt,signal);
-            if(!this.authorized(claim)||(claim.trigger!=="recommend"&&!this.store.recordSourceBatch(claim.id,sourceBatch)))throw new Error("Authorization withdrawn.");
+            if(!this.authorized(claim)||(claim.trigger!=="recommend"&&!this.store.recordSourceBatch(claim.id,sourceBatch,this.now())))throw new Error("Authorization withdrawn.");
+            if(sourceBatch.successfulSourceIds.length)this.notify();
             const hasSearch=tools.some(name=>!FEED_TOOLS.includes(name));
             if(!hasSearch&&!sourceBatch.items.length){
                 if(sourceBatch.failed&&!sourceBatch.successfulSourceIds.length)throw new Error("No source could be collected.");

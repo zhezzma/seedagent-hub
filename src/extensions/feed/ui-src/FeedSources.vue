@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref } from "vue";
 import { useHostContext } from "@seedagent/sdk/ui";
 import { datetime, post, safeHttps, type FeedSource, type SourceItem, type FeedRun, type RecommendationStatus } from "./api";
 
@@ -10,6 +10,8 @@ const kinds={rss:"RSS / Atom","github-releases":"GitHub Releases","github-search
 const hints={rss:"https://example.com/feed.xml","github-releases":"owner/repository","github-search":"language:TypeScript open source",hn:"distributed systems"} as const;
 const MAX_SOURCES=12;
 const editor=ref<FeedSource|null>(null),preview=ref<{name:string;items:SourceItem[]}>();
+const dialog=ref<HTMLDialogElement|null>(null),previewSection=ref<HTMLElement|null>(null);
+const dialogTitle=computed(()=>editor.value?(props.sources.some(s=>s.id===editor.value?.id)?"编辑来源":"新增来源"):"来源预览");
 const recommendations=computed(()=>props.recommendation?.sources??[]);
 const loading=ref<"preview"|"recommend"|null>(null),error=ref("");
 let disposed=false;
@@ -19,12 +21,14 @@ const valid=computed(()=>!!editor.value?.name.trim()&&!!editor.value?.target.tri
 const targetKey=(s:FeedSource)=>s.kind==="github-releases"?s.target.trim().toLowerCase().replace(/^https:\/\/github\.com\//,"").replace(/\/$/,""):s.target.trim();
 const same=(a:FeedSource,b:FeedSource)=>a.kind===b.kind&&targetKey(a)===targetKey(b);
 const exists=(item:FeedSource)=>props.sources.some(s=>same(s,item));
+function openDialog(){if(dialog.value&&!dialog.value.open)dialog.value.showModal();}
+function closeDialog(){dialog.value?.close();editor.value=null;preview.value=undefined;error.value="";}
 function start(item?:FeedSource){
     if(locked.value)return;
     // getRandomValues also works on ordinary HTTP/LAN clients.
     const id=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,"0")).join("");
     editor.value=item?{...item}:{id:id(),name:"",kind:"rss",target:"",enabled:true,lastSuccessAt:null};
-    error.value="";preview.value=undefined;
+    error.value="";preview.value=undefined;openDialog();
 }
 async function finish(){
     const item=editor.value;
@@ -34,20 +38,20 @@ async function finish(){
     const previous=props.sources.find(s=>s.id===next.id);
     if(previous&&(previous.kind!==next.kind||previous.target!==next.target))next.lastSuccessAt=null;
     if(!previous&&props.sources.length>=MAX_SOURCES)return;
-    if(!await props.saveSources(previous?props.sources.map(s=>s.id===next.id?next:s):[...props.sources,next]))return;
-    editor.value=null;error.value="";
+    if(!await props.saveSources(previous?props.sources.map(s=>s.id===next.id?next:s):[...props.sources,next])){error.value="来源保存失败，请刷新后重试。";return;}
+    closeDialog();
 }
 function toggle(item:FeedSource){void props.saveSources(props.sources.map(s=>s.id===item.id?{...s,enabled:!s.enabled}:s));}
 function remove(item:FeedSource){
-    void props.saveSources(props.sources.filter(s=>s.id!==item.id)).then(saved=>{if(saved&&editor.value?.id===item.id)editor.value=null;});
+    void props.saveSources(props.sources.filter(s=>s.id!==item.id)).then(saved=>{if(saved&&editor.value?.id===item.id)closeDialog();});
 }
 async function previewSource(item:FeedSource){
     if(locked.value)return;
-    loading.value="preview";error.value="";preview.value=undefined;
+    const source={...item,name:item.name.trim(),target:item.target.trim()};
+    loading.value="preview";error.value="";preview.value={name:source.name,items:[]};openDialog();
     try{
-        const source={...item,name:item.name.trim(),target:item.target.trim()};
         const result=await post<{items:SourceItem[]}>(ctx,"/sources/preview",{source});
-        if(alive())preview.value={name:source.name,items:result.items};
+        if(alive()){preview.value={name:source.name,items:result.items};await nextTick();previewSection.value?.scrollIntoView({block:"nearest"});}
     }catch(cause){if(alive())error.value=cause instanceof Error?cause.message:"来源预览失败，请检查地址或搜索词。";}
     finally{loading.value=null;}
 }
@@ -102,24 +106,36 @@ onBeforeUnmount(()=>{disposed=true;});
                 <div class="flex gap-1"><button type="button" class="btn btn-ghost btn-xs" :disabled="locked" @click="previewSource(item)">预览</button><button type="button" class="btn btn-ghost btn-xs" :disabled="locked" @click="start(item)">编辑</button><button type="button" class="btn btn-ghost btn-xs text-error" :disabled="locked" @click="remove(item)">删除</button></div>
             </div>
         </article>
-        <div v-if="editor" class="flex flex-col gap-3 rounded-lg border border-base-300 p-3" data-testid="feed-source-editor">
-            <label class="flex flex-col gap-1.5">名称<input v-model="editor.name" aria-label="来源名称" class="input input-sm input-bordered w-full" maxlength="100" :disabled="locked"/></label>
-            <label class="flex flex-col gap-1.5">类型<select v-model="editor.kind" aria-label="来源类型" class="select select-sm select-bordered w-full" :disabled="locked" @change="editor.target=''">
-                <option v-for="(label,kind) in kinds" :key="kind" :value="kind">{{label}}</option>
-            </select></label>
-            <label class="flex flex-col gap-1.5">{{editor.kind==='rss'?"订阅地址":editor.kind==='github-releases'?"仓库":"英文搜索词"}}<input v-model="editor.target" aria-label="来源地址或搜索词" class="input input-sm input-bordered w-full" :placeholder="hints[editor.kind]" :disabled="locked" maxlength="2048"/></label>
-            <div class="flex flex-wrap justify-end gap-2"><button type="button" class="btn btn-ghost btn-sm" :disabled="locked" @click="editor=null;error=''">取消</button><button type="button" class="btn btn-outline btn-sm" :disabled="locked||!valid" @click="previewSource(editor)">预览</button><button type="button" class="btn btn-primary btn-sm" :disabled="locked||!valid" @click="finish">确认来源</button></div>
-        </div>
-        <p v-if="loading" role="status" class="text-xs text-base-content/70"><span class="loading loading-spinner loading-xs mr-1"/>{{loading==='preview'?"正在读取来源…":"正在查找推荐来源…"}}</p>
-        <p v-if="error" role="alert" class="text-xs text-error break-words">{{error}}</p>
-        <section v-if="preview" class="flex flex-col gap-2 rounded-lg border border-base-300 p-3 min-w-0" data-testid="feed-source-preview">
-            <div class="flex justify-between gap-2 items-center"><h3 class="font-medium break-words">预览：{{preview.name}}</h3><button type="button" class="btn btn-ghost btn-xs shrink-0" @click="preview=undefined">关闭</button></div>
-            <p v-if="!preview.items.length" class="text-xs text-base-content/60">没有符合近期时间窗口的内容。</p>
-            <div v-for="item in preview.items" :key="item.id" class="flex flex-col gap-1 text-xs min-w-0 border-b border-base-300 pb-2">
-                <button type="button" class="text-left link break-words font-medium" @click="open(item)">{{item.title}}</button>
-                <time class="text-base-content/60">{{datetime(item.publishedAt,timeZone)}}</time>
-                <p class="line-clamp-3 break-words text-base-content/80">{{item.text}}</p>
+        <p v-if="loading==='recommend'" role="status" class="text-xs text-base-content/70"><span class="loading loading-spinner loading-xs mr-1"/>正在查找推荐来源</p>
+        <p v-if="error&&!editor&&!preview" role="alert" class="text-xs text-error break-words">{{error}}</p>
+        <dialog ref="dialog" class="source-dialog bg-base-100 text-base-content shadow-xl" :aria-label="dialogTitle" @cancel.prevent="!locked&&closeDialog()">
+            <div class="flex flex-col gap-3 min-w-0">
+                <div class="flex items-center justify-between gap-2"><h2 class="font-semibold text-lg">{{dialogTitle}}</h2><button type="button" class="btn btn-ghost btn-sm btn-circle" aria-label="关闭来源弹窗" :disabled="locked" @click="closeDialog">✕</button></div>
+                <div v-if="editor" class="flex flex-col gap-3 min-w-0" data-testid="feed-source-editor">
+                    <label class="flex flex-col gap-1.5">名称<input v-model="editor.name" aria-label="来源名称" class="input input-sm input-bordered w-full" maxlength="100" :disabled="locked"/></label>
+                    <label class="flex flex-col gap-1.5">类型<select v-model="editor.kind" aria-label="来源类型" class="select select-sm select-bordered w-full" :disabled="locked" @change="editor.target=''">
+                        <option v-for="(label,kind) in kinds" :key="kind" :value="kind">{{label}}</option>
+                    </select></label>
+                    <label class="flex flex-col gap-1.5">{{editor.kind==='rss'?"订阅地址":editor.kind==='github-releases'?"仓库":"英文搜索词"}}<input v-model="editor.target" aria-label="来源地址或搜索词" class="input input-sm input-bordered w-full" :placeholder="hints[editor.kind]" :disabled="locked" maxlength="2048"/></label>
+                    <div class="flex flex-wrap justify-end gap-2"><button type="button" class="btn btn-ghost btn-sm" :disabled="locked" @click="closeDialog">取消</button><button type="button" class="btn btn-outline btn-sm" :disabled="locked||!valid" @click="previewSource(editor)">预览</button><button type="button" class="btn btn-primary btn-sm" :disabled="locked||!valid" @click="finish">确认来源</button></div>
+                </div>
+                <p v-if="loading==='preview'" role="status" class="text-xs text-base-content/70"><span class="loading loading-spinner loading-xs mr-1"/>正在读取来源…</p>
+                <p v-if="error" role="alert" class="text-xs text-error break-words">{{error}}</p>
+                <section v-if="preview" ref="previewSection" class="flex flex-col gap-2 rounded-lg border border-base-300 p-3 min-w-0" data-testid="feed-source-preview">
+                    <div class="flex justify-between gap-2 items-center"><h3 class="font-medium break-words">预览：{{preview.name}}</h3><button type="button" v-if="editor" class="btn btn-ghost btn-xs shrink-0" :disabled="locked" @click="preview=undefined">关闭</button></div>
+                    <p v-if="!loading&&!error&&!preview.items.length" class="text-xs text-base-content/60">没有符合近期时间窗口的内容。</p>
+                    <div v-for="item in preview.items" :key="item.id" class="flex flex-col gap-1 text-xs min-w-0 border-b border-base-300 pb-2">
+                        <button type="button" class="text-left link break-words font-medium" @click="open(item)">{{item.title}}</button>
+                        <time class="text-base-content/60">{{datetime(item.publishedAt,timeZone)}}</time>
+                        <p class="line-clamp-3 break-words text-base-content/80">{{item.text}}</p>
+                    </div>
+                </section>
             </div>
-        </section>
+        </dialog>
     </section>
 </template>
+
+<style scoped>
+.source-dialog{box-sizing:border-box;width:min(460px,calc(100vw - 32px));max-height:90dvh;overflow:auto;border-radius:18px;padding:16px;margin:auto;border:1px solid var(--color-base-300);}
+.source-dialog::backdrop{background:#0009;}
+</style>

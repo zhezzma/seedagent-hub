@@ -95,7 +95,15 @@ const ctx={
 
     },
 };
-const page=async()=>new Response("<html><body><article>Published "+publishedAt+". "+quote+"</article></body></html>",{headers:{"content-type":"text/html"}});
+const page=async(input:RequestInfo|URL)=>{
+    const pathname=new URL(String(input)).pathname;
+    if(pathname==="/failure.xml")return new Response(null,{status:503});
+    if(pathname==="/many.xml"||pathname==="/empty.xml"){
+        const entries=pathname==="/many.xml"?Array.from({length:45},(_,i)=>`<item><title>Release ${i}</title><link>https://example.org/release-${i}</link><pubDate>${new Date(deadline-3600000+i*1000).toUTCString()}</pubDate><description>Actual source item ${i}</description></item>`).join(""):"";
+        return new Response(`<rss version="2.0"><channel><title>Fixture feed</title>${entries}</channel></rss>`,{headers:{"content-type":"application/rss+xml"}});
+    }
+    return new Response("<html><body><article>Published "+publishedAt+". "+quote+"</article></body></html>",{headers:{"content-type":"text/html"}});
+};
 
 async function open(start=true){
     store=new FeedStore(join(dir,"feed.sqlite"));
@@ -242,6 +250,23 @@ it("rejects a stale manual confirmation before a native run, using the already e
     const accepted=await request(store.state().version);expect(accepted.status).toBe(200);const run=(await accepted.json()).payload.run;
     await wait(()=>store.run(run.id)?.status==="success");
     expect(admissions).toEqual([run.id]);
+});
+it("reports real source fetch success before AI research finishes, even when the research batch is capped",async()=>{
+    const sources=["many","empty","failure"].map(id=>({id,name:id,kind:"rss",target:`https://example.org/${id}.xml`,enabled:true,lastSuccessAt:null}));
+    await service.updateSettings({agentId:"main",interests:"fixture topic",sources});
+    holdReceipt=Promise.withResolvers<void>();
+    const app=createFeedRoutes(service),run=await service.refresh(store.state().version);
+    await wait(()=>store.staged(run.id)!==null);
+    const status=await app.request("/status",{headers:{"x-fixture":"owner"}});
+    expect(status.status).toBe(200);
+    expect((await status.json()).payload.settings.sources.map((s:{lastSuccessAt:number|null})=>s.lastSuccessAt)).toEqual([now,now,null]);
+    expect(store.run(run.id)?.sourceBatch).toMatchObject({successfulSourceIds:["many","empty"],failed:2});
+    expect(store.run(run.id)?.sourceBatch?.items).toHaveLength(40);
+    expect(store.seenSourceKeys().size).toBe(0);
+    holdReceipt.resolve();
+    await wait(()=>store.run(run.id)?.status==="partial");
+    expect(store.seenSourceKeys().size).toBe(40);
+    expect(store.state().sources.map(s=>s.lastSuccessAt)).toEqual([now,now,null]);
 });
 it("shares a manual refresh that is still in flight at the deadline and advances that slot",async()=>{
     await enable();await wait(()=>sleeping(deadline));

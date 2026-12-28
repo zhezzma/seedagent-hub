@@ -40,17 +40,18 @@ describe("Feed source batches",()=>{
         expect((await verifySubmission({coverage:"complete",candidates:[search]},now,8,original(true))).rejected).toBe(1);
         expect((await verifySubmission({coverage:"complete",candidates:[search]},now,8,original(false))).rejected).toBe(1);
     });
-    it("only acknowledges successfully researched batch items, retries failure, preserves unprocessed overlap and avoids duplicate posts",async()=>{
+    it("records collection independently of research, retries unresearched items and avoids duplicate posts",async()=>{
         const s=fixture();try{
-            const first=claim(s,"first");expect(s.recordSourceBatch(first.id,{items:[item],successfulSourceIds:[source.id],failed:1})).toBe(true);
+            const first=claim(s,"first");expect(s.recordSourceBatch(first.id,{items:[item],successfulSourceIds:[source.id],failed:1},now-1000)).toBe(true);
+            expect(s.state().sources.map(source=>source.lastSuccessAt)).toEqual([now-1000,null]);
             s.stage(first.id,{coverage:"failed",message:"interrupted research",candidates:[],rejected:0});expect(s.publish(first.id,now)?.status).toBe("failed");
-            expect(s.state().sources.map(source=>source.lastSuccessAt)).toEqual([null,null]);expect(s.seenSourceKeys().size).toBe(0);
-            const next=claim(s,"next");s.recordSourceBatch(next.id,{items:[item],successfulSourceIds:[source.id],failed:1});
+            expect(s.state().sources.map(source=>source.lastSuccessAt)).toEqual([now-1000,null]);expect(s.seenSourceKeys().size).toBe(0);
+            const next=claim(s,"next");s.recordSourceBatch(next.id,{items:[item],successfulSourceIds:[source.id],failed:1},now);
             const verified=await verifySubmission({coverage:"complete",candidates:[candidate]},now,8,failFetch,undefined,[item]);
             s.stage(next.id,{...verified,sourcesResearched:true});expect(s.publish(next.id,now)?.status).toBe("partial");
             expect(s.state().sources.map(source=>source.lastSuccessAt)).toEqual([now,null]);expect(s.seenSourceKeys().has(source.id+":"+item.id)).toBe(true);expect(s.posts(10).posts).toHaveLength(1);
             expect(s.run(next.id)).not.toHaveProperty("sourceBatch");
-            const overlap=claim(s,"overlap");const repeated={...item,sourceId:other.id};s.recordSourceBatch(overlap.id,{items:[repeated],successfulSourceIds:[other.id],failed:0});
+            const overlap=claim(s,"overlap");const repeated={...item,sourceId:other.id};s.recordSourceBatch(overlap.id,{items:[repeated],successfulSourceIds:[other.id],failed:0},now);
             const again=await verifySubmission({coverage:"complete",candidates:[{...candidate,sourceItemId:other.id+":"+item.id}]},now,8,failFetch,undefined,[repeated]);
             s.stage(overlap.id,{...again,sourcesResearched:true});expect(s.publish(overlap.id,now)?.status).toBe("no-results");expect(s.posts(10).posts).toHaveLength(1);expect(s.seenSourceKeys().size).toBe(2);
         }finally{s.close();}
@@ -59,11 +60,11 @@ describe("Feed source batches",()=>{
         const s=fixture();try{
             for(let batch=0;batch<14;batch++){
                 const r=claim(s,"bulk-"+batch),items=Array.from({length:40},(_,i)=>({...item,id:`entry-${batch*40+i}`}));
-                expect(s.recordSourceBatch(r.id,{items,successfulSourceIds:[source.id],failed:0})).toBe(true);
+                expect(s.recordSourceBatch(r.id,{items,successfulSourceIds:[source.id],failed:0},now)).toBe(true);
                 s.stage(r.id,{coverage:"complete",candidates:[],rejected:0,sourcesResearched:true});s.publish(r.id,now);
             }
             expect(s.seenSourceKeys().size).toBe(560);expect(s.seenSourceKeys().has(source.id+":entry-0")).toBe(true);expect(s.seenSourceKeys().has(source.id+":entry-559")).toBe(true);
-            const expired=claim(s,"expired");s.recordSourceBatch(expired.id,{items:[],successfulSourceIds:[source.id],failed:0});s.stage(expired.id,{coverage:"complete",candidates:[],rejected:0,sourcesResearched:true});s.publish(expired.id,now+9*86400000);expect(s.seenSourceKeys().size).toBe(0);
+            const expired=claim(s,"expired");s.recordSourceBatch(expired.id,{items:[],successfulSourceIds:[source.id],failed:0},now);s.stage(expired.id,{coverage:"complete",candidates:[],rejected:0,sourcesResearched:true});s.publish(expired.id,now+9*86400000);expect(s.seenSourceKeys().size).toBe(0);
         }finally{s.close();}
     });
     it("does not migrate an obsolete settings document",()=>{
