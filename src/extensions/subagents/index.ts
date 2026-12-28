@@ -1,9 +1,10 @@
 /**
  * Subagents Extension — 子代理委派工具集（pi-durable 官方前台模式，Task 11c 复活）
  *
- * 包含一个工具：
+ * 包含两个工具：
  *   - subagent:  委派任务给当前 agent 的子代理（replay:"safe"；子代理会话是
  *     durable conversation，见 executor.ts 头注与 example 22 对位说明）
+ *   - subagent_wait:  让出当前 run，等待后台自动回报，无阻塞轮询。
  *
  * 1.0.0 官方形态（Task 10.5 解耦令）：模块级 `export const extension =
  * defineExtension({name, tools, sections})` 零闭包——agentId 经 api.snapshot
@@ -22,7 +23,7 @@
 
 import { Type, type Static, type TSchema } from "typebox";
 import { Value } from "typebox/value"; // 复用 schema 校验，避免手写元素判断（见 coerceTaskArray）
-import { defineExtension, defineTool, section, type Extension, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, section, LiveDoc, type Extension, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { ALL_THINKING_LEVELS, definePlugin, encodeSessionId, type ExtensionActivation, type ExtensionContext } from "@seedagent/sdk";
@@ -34,6 +35,7 @@ import { getFinalOutput, aggregateResultUsage } from "./utils.js";
 import { runSingleAgent, runResumedAgent, listResumableSubagents, SUBAGENT_TRACE_EVENT, type SubagentTracePushPayload, type ResumableSubagentInfo } from "./executor.js";
 import {
     runBackgroundAction,
+    hasPendingBackgroundReport,
     BackgroundAnchor,
     BackgroundReporter,
     BACKGROUND_STATE_EVENT,
@@ -144,6 +146,7 @@ function buildSubagentDescription(): string {
         "并行 = 同一轮发多个前台调用（无需特殊参数）；串行 = 依次调用，自行把上一步结果写进下一个 message。",
         "恢复或继续前台子代理（action:\"resume\"，仅前台，fork 承接完整历史）：{\"action\":\"resume\"} 列出当前分支运行过的全部前台子代理及状态（running/completed/error/aborted/interrupted、是否无输出、续跑链）；{\"action\":\"resume\",\"session\":\"<子会话id>\",\"message\":\"...\"} 按 id 精确续跑或追问（每次前台返回末尾均附 session=<id>）；{\"action\":\"resume\",\"agent\":\"<标识>\",\"message\":\"...\"} 按名续跑（多候选时列出要求传 session）。不仅限错误/中止，已完成但未完整汇报或需要追问的前台子代理均可继续；沿用该子代理当前的模型/思考档，用量只统计续跑新增。",
         "后台模式（mode:\"background\"，长任务不阻塞当前对话）：{\"mode\":\"background\",\"agent\":\"<子代理ID>\",\"message\":\"任务...\"} 启动后台任务（action:\"spawn\" 可省）；name 可选——缺省自动编号 bg-1/bg-2…（返回文案与报告署名可见），每次 spawn 一个新任务（重复执行同一 prompt 互不干扰）；显式传 name（如 \"reader\"）= 长期持有一个工人：同 name 再次 spawn 幂等复用（消息投给它，有之前记忆，本次 agent 配置被忽略）。",
+        "后台任务已派完、没有其他工作可做而只需等报告时，单独调用 subagent_wait（{}），不要用 shell sleep、status 轮询或反复查询。",
         "后台工人管理：{\"mode\":\"background\",\"action\":\"send\",\"name\":\"bg-1\",\"message\":\"追加消息\",\"followUp\":false} 追加消息（缺省 steer 加入当前工作；followUp:true 排在其当前回答之后——工人出错的续跑也用 send，它有完整记忆）；{\"action\":\"stop\",\"name\":\"bg-1\"} 停止其当前工作（会话保留，仍可 send）；{\"action\":\"status\"} 列出全部后台工人及状态。",
         "选择建议：需要结果才能继续当前推理用前台；任务耗时长、可并行、想继续对话用后台。收到 [bg-subagent-report] 输入时：若你正处于多步主线任务中途，先吸收报告内容并据此继续完成当前主线任务，最后统一向用户汇报；若当前已无其他待办则直接消化并告知用户。报告首行附（本轮输入：…）标注该报告回应的是哪条消息——若你最近 send 过消息而报告标注里没有它，说明这是更早轮次的产出，新消息的回答仍在途中，不要重复派活。",
         "可用子代理以调用时校验为准：传错 id 时错误信息会列出全部可用预设子代理；也可在 agent 传 {name, systemPrompt, model?, thinkingLevel?} 对象创建动态子代理。",
@@ -623,11 +626,30 @@ const subagentCatalog = section(
 );
 
 // ─── 1.0.0 官方形态装配（registry-assembly 经 `export const extension` 发现）──
+export const subagentWaitTool = defineTool({
+    name: "subagent_wait",
+    description: "仅当当前会话已有后台子代理待回报、且无其他可继续的工作时使用。直接单独调用 subagent_wait({})（不要与其他工具并发，也不要嵌套在脚本或其他工具内）。有待交付的报告时立即让出当前回答轮，后台原生回报会自动唤醒主会话；没有待回报时正常返回，不需要等待。不要使用 shell sleep、循环查询状态或重复催促代替等待。",
+    parameters: Type.Object({}, { additionalProperties: false }),
+    replay: "safe",
+    async execute(_params, api, ctx): Promise<ToolExecutionResult> {
+        if (api.caller !== "model" || ((await api.snapshot(LiveDoc, api.conversationId, ctx))?.tools?.length ?? 0) > 1) {
+            return { output: [{ type: "text", text: "请直接单独调用 subagent_wait，不要与其他工具同时调用或嵌套。" }], isError: true };
+        }
+        if (!(await hasPendingBackgroundReport(api, ctx))) {
+            return { output: [{ type: "text", text: "当前会话没有待交付的后台子代理报告，无需等待。" }] };
+        }
+        return {
+            output: [{ type: "text", text: "已让出当前回答轮；后台子代理仍在工作或交付报告，报告到达后自动继续。" }],
+            control: { terminate: true },
+        };
+    },
+});
+
 // tasks：后台子代理的 Anchor/Reporter 任务定义必须随扩展装进 registry——重启后
 // pending 的 Reporter 才能被 resume 续跑（harness 经 TaskRecord.kind 按名解析定义）。
 export const extension: Extension = defineExtension({
     name: "subagents",
-    tools: [createSubagentTool()],
+    tools: [createSubagentTool(), subagentWaitTool],
     sections: [subagentCatalog],
     tasks: [BackgroundAnchor, BackgroundReporter],
 });

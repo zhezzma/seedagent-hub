@@ -91,7 +91,8 @@ describe("subagents extension（1.0.0 官方 defineExtension 形态）", () => {
 
     it("extension 导出 name/tools/sections：subagent 工具（replay safe）+ subagent-catalog section", () => {
         expect(extension.name).toBe("subagents");
-        expect(extension.tools?.map((t) => t.name)).toEqual(["subagent"]);
+        expect(extension.tools?.map((t) => t.name)).toEqual(["subagent", "subagent_wait"]);
+        expect(extension.tools?.[1].replay).toBe("safe");
         expect(extension.tools?.[0].replay).toBe("safe");
         // 2026-11 重构：subagent-preamble section 已删（身份提示词改 instructions 直写）
         expect(extension.sections?.map((s) => s.key)).toEqual(["subagent-catalog"]);

@@ -607,6 +607,57 @@ export const BackgroundReporter = defineTask<ReporterInput, ReporterState, null>
     },
 });
 
+/** Does this conversation still have a report that can be placed after the current run?
+ * Scan native live tasks: the bounded reporters index is a rerun anchor, not a queue
+ * (UI sends also create Reporter tasks directly). Never join these tasks: report
+ * settlement may itself depend on the parent reaching its next input boundary.
+ */
+export async function hasPendingBackgroundReport(api: ToolExecutionApi, ctx: Context): Promise<boolean> {
+    return api.commit(async tx => {
+        for (const status of ["pending", "running", "sleeping", "waiting"] as const) {
+            let cursor: Cursor | undefined;
+            do {
+                const page = await tx.scanTasks({
+                    conversationId: api.conversationId, kind: BackgroundReporter.definition.name,
+                    status, abortRequested: false, background: true,
+                }, 64, cursor);
+                for (const task of page.items) {
+                    const checkpoint = task.state.checkpoint as ReporterState;
+                    const input = task.input as unknown as ReporterInput;
+                    if (checkpoint.phase === "deliver" || checkpoint.phase === "drive") {
+                        const agent = lookupAgent(await tx.doc(BackgroundAgents, api.conversationId), input.name);
+                        if (!agent) continue;
+                        const childId = Number(input.conversationId) as ConversationId;
+                        if (checkpoint.phase === "deliver") {
+                            if (await tx.conversation(childId)) return true;
+                            continue;
+                        }
+                        const receipt = await tx.submissionByRequest(childId, childRequestId(input, task.id));
+                        if (receipt?.status === "unanswered" && receipt.reason === "aborted") continue;
+                        if (receipt?.type === "input" && receipt.status === "done" && agent.reported.includes(String(receipt.answer))) continue;
+                        return true;
+                    }
+                    const receipt = await tx.submissionByRequest(api.conversationId, checkpoint.requestId);
+                    if (receipt?.entry !== undefined) continue; // already visible, even if this run has not settled
+                    if (receipt?.status === "unanswered") {
+                        if (receipt.reason === "aborted" && checkpoint.attempt + 1 < REPORT_DELIVER_MAX_ATTEMPTS) return true;
+                        continue;
+                    }
+                    if (checkpoint.phase === "report-settled") {
+                        if (receipt?.status === "queued") return true;
+                        continue;
+                    }
+                    // Mirror Reporter's delivery budget. An unattempted first report has no window anchor.
+                    if (checkpoint.attempt < REPORT_DELIVER_MAX_ATTEMPTS &&
+                        (checkpoint.lastAttemptAt === 0 || api.now() - checkpoint.lastAttemptAt < REPORT_DELIVER_WINDOW_MS)) return true;
+                }
+                cursor = page.next;
+            } while (cursor !== undefined);
+        }
+        return false;
+    }, ctx);
+}
+
 // ─── 工具动作面（index.ts execute 的 background 分支转调）──────────────────
 
 type BackgroundTraceResult = {

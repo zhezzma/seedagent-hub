@@ -228,13 +228,13 @@ function routeResponses(routes: RouteMap, hangOnToolResult?: Promise<void>, hold
 async function openHarness(
     routes: RouteMap,
     hangOnToolResult?: Promise<void>,
-    options?: { fakeClock?: boolean; sqlite?: string; holdText?: string },
+    options?: { fakeClock?: boolean; sqlite?: string; holdText?: string; responses?: FauxResponseStep[] },
 ): Promise<Fixture> {
     const models = createModels();
     const faux = fauxProvider();
     models.setProvider(faux.provider);
     models.setProvider(workerProvider());
-    faux.setResponses(routeResponses(routes, hangOnToolResult, options?.holdText));
+    faux.setResponses(options?.responses ?? routeResponses(routes, hangOnToolResult, options?.holdText));
 
     const registry = createRegistry();
     registry.install(extension);
@@ -367,6 +367,158 @@ describe("subagents 后台模式（真实 Harness，example 23 对位）", () =>
             }
         } finally { await fixture.close(); }
     });
+
+    it("wait yields immediately, preserves user input, and automatically wakes for both background reports", async () => {
+        let releaseFirst!: () => void;
+        let releaseSecond!: () => void;
+        const first = new Promise<void>(resolve => { releaseFirst = resolve; });
+        const second = new Promise<void>(resolve => { releaseSecond = resolve; });
+        const wait = () => fauxAssistantMessage([fauxToolCall("subagent_wait", {})], { stopReason: "toolUse" });
+        const route: FauxResponseStep = async (request, options) => {
+            const last = request.messages.findLast(message => message.role !== "system")!;
+            const text = typeof last.content === "string" ? last.content : last.content.map(part => part.type === "text" ? part.text : "").join("");
+            if (text.startsWith("Task: first") || text.startsWith("Task: second")) {
+                await Promise.race([
+                    text.startsWith("Task: first") ? first : second,
+                    new Promise<never>((_, reject) => options?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true })),
+                ]);
+                return fauxAssistantMessage([fauxText(text.includes("first") ? "first result" : "second result")]);
+            }
+            if (text === "start wait test") return fauxAssistantMessage([
+                fauxToolCall("subagent", { mode: "background", agent: "researcher", name: "one", message: "first" }),
+                fauxToolCall("subagent", { mode: "background", agent: "researcher", name: "two", message: "second" }),
+            ], { stopReason: "toolUse" });
+            if (last.role === "toolResult" && last.toolName === "subagent") return wait();
+            if (text.startsWith("[bg-subagent-report]") && text.includes("first result")) return wait();
+            if (text.startsWith("[bg-subagent-report]") && text.includes("second result")) return wait();
+            if (last.role === "toolResult" && last.toolName === "subagent_wait") {
+                return fauxAssistantMessage([fauxText("No more pending reports")]);
+            }
+            return fauxAssistantMessage([fauxText("User input answered")]);
+        };
+        const fixture = await openHarness({}, undefined, { responses: Array.from({ length: 40 }, () => route) });
+        try {
+            const root = (await fixture.harness.conversation(fixture.rootId, CTX))!;
+            const start = await root.submit({ type: "input", content: "start wait test" }, CTX);
+            expect((await start.wait(CTX)).status).toBe("done");
+            let transcript = await parentTranscriptText(fixture);
+            expect(transcript.toolResult.filter(text => text.includes("已让出"))).toHaveLength(1);
+            expect(transcript.assistant).not.toContain("No more pending reports");
+            expect(transcript.user.filter(text => text.startsWith("[bg-subagent-report]"))).toHaveLength(0);
+            // The user may send another message before a worker finishes.
+            expect((await (await root.submit({ type: "input", content: "user continues" }, CTX)).wait(CTX)).status).toBe("done");
+            expect((await parentTranscriptText(fixture)).assistant).toContain("User input answered");
+            releaseFirst();
+            expect(await until(async () => (await parentTranscriptText(fixture)).toolResult.filter(text => text.includes("已让出")).length === 2)).toBe(true);
+            releaseSecond();
+            expect(await until(async () => (await parentTranscriptText(fixture)).assistant.includes("No more pending reports"))).toBe(true);
+            transcript = await parentTranscriptText(fixture);
+            expect(transcript.user.filter(text => text.startsWith("[bg-subagent-report]"))).toHaveLength(2);
+            expect(transcript.toolResult.filter(text => text.includes("已让出"))).toHaveLength(2);
+            expect(transcript.toolResult.filter(text => text.includes("没有待交付"))).toHaveLength(1);
+        } finally { releaseFirst(); releaseSecond(); await fixture.close(); }
+    }, 30_000);
+
+    it.each(["steer", "followUp"])("rapid report queued before wait (%s): final boundary wakes new run, placed report does not yield again", async mode => {
+        const spy = vi.spyOn(configManager, "getExtensionSetting").mockImplementation((ext, key) =>
+            ext === "subagents" && key === "backgroundDeliveryMode" ? mode : undefined);
+        let fixture!: Fixture;
+        const wait = () => fauxAssistantMessage([fauxToolCall("subagent_wait", {})], { stopReason: "toolUse" });
+        const route: FauxResponseStep = async request => {
+            const last = request.messages.findLast(message => message.role !== "system")!;
+            const text = typeof last.content === "string" ? last.content : last.content.map(part => part.type === "text" ? part.text : "").join("");
+            if (text === "rapid report") return fauxAssistantMessage([fauxToolCall("subagent", {
+                mode: "background", agent: "researcher", name: "quick", message: "quick",
+            })], { stopReason: "toolUse" });
+            if (text.startsWith("Task:")) return fauxAssistantMessage([fauxText("quick answer")]);
+            if (last.role === "toolResult" && last.toolName === "subagent") {
+                // Gate the model request until the child has already finished and its report is durably queued.
+                expect(await until(async () => fixture.harness.commit(async tx => {
+                    const reporter = (await tx.scanTasks({ conversationId: fixture.rootId, kind: BackgroundReporter.definition.name }, 20)).items[0];
+                    return reporter !== undefined && (await tx.submissionByRequest(fixture.rootId, "bg-report:" + reporter.id))?.status === "queued";
+                }, CTX))).toBe(true);
+                return wait();
+            }
+            if (text.startsWith("[bg-subagent-report]")) return wait();
+            return fauxAssistantMessage([fauxText("Finished after report")]);
+        };
+        fixture = await openHarness({}, undefined, { responses: Array.from({ length: 30 }, () => route) });
+        try {
+            const root = (await fixture.harness.conversation(fixture.rootId, CTX))!;
+            expect((await (await root.submit({ type: "input", content: "rapid report" }, CTX)).wait(CTX)).status).toBe("done");
+            expect(await until(async () => (await parentTranscriptText(fixture)).assistant.includes("Finished after report"))).toBe(true);
+            const transcript = await parentTranscriptText(fixture);
+            expect(transcript.toolResult.filter(text => text.includes("已让出"))).toHaveLength(1);
+            expect(transcript.toolResult.filter(text => text.includes("没有待交付"))).toHaveLength(1);
+            expect(transcript.user.filter(text => text.startsWith("[bg-subagent-report]"))).toHaveLength(1);
+        } finally { spy.mockRestore(); await fixture.close(); }
+    }, 30_000);
+
+    it("wait without an in-flight report does not terminate, including after a stopped worker", async () => {
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        const wait = () => fauxAssistantMessage([fauxToolCall("subagent_wait", {})], { stopReason: "toolUse" });
+        const route: FauxResponseStep = async (request, options) => {
+            const last = request.messages.findLast(message => message.role !== "system")!;
+            const text = typeof last.content === "string" ? last.content : last.content.map(part => part.type === "text" ? part.text : "").join("");
+            if (text.startsWith("Task:")) {
+                await Promise.race([gate, new Promise<never>((_, reject) => options?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true }))]);
+                return fauxAssistantMessage([fauxText("Unexpected answer")]);
+            }
+            if (text === "spawn worker") return fauxAssistantMessage([fauxToolCall("subagent", { mode: "background", name: "stop-me", agent: "researcher", message: "hold" })], { stopReason: "toolUse" });
+            if (text === "stop worker") return fauxAssistantMessage([fauxToolCall("subagent", { mode: "background", action: "stop", name: "stop-me" })], { stopReason: "toolUse" });
+            if (text === "wait now") return wait();
+            if (last.role === "toolResult" && last.toolName === "subagent_wait") return fauxAssistantMessage([fauxText("No waiting needed")]);
+            return fauxAssistantMessage([fauxText("Acknowledged")]);
+        };
+        const fixture = await openHarness({}, undefined, { responses: Array.from({ length: 30 }, () => route) });
+        try {
+            const root = (await fixture.harness.conversation(fixture.rootId, CTX))!;
+            const say = async (content: string) => (await root.submit({ type: "input", content }, CTX)).wait(CTX);
+            await say("wait now");
+            expect((await parentTranscriptText(fixture)).assistant.filter(text => text === "No waiting needed")).toHaveLength(1);
+            await say("spawn worker");
+            await say("stop worker");
+            await say("wait now");
+            const transcript = await parentTranscriptText(fixture);
+            expect(transcript.toolResult.filter(text => text.includes("没有待交付"))).toHaveLength(2);
+            expect(transcript.assistant.filter(text => text === "No waiting needed")).toHaveLength(2);
+            expect(transcript.user.filter(text => text.startsWith("[bg-subagent-report]"))).toHaveLength(0);
+        } finally { release(); await fixture.close(); }
+    }, 30_000);
+
+    it("waiting run and background report survive SQLite restart without repeating the task", async () => {
+        const db = join(dataRoot, "wait-restart.sqlite");
+        const never = new Promise<void>(() => {});
+        const route: FauxResponseStep = async (request, options) => {
+            const last = request.messages.findLast(message => message.role !== "system")!;
+            const text = typeof last.content === "string" ? last.content : last.content.map(part => part.type === "text" ? part.text : "").join("");
+            if (text === "restart wait") return fauxAssistantMessage([fauxToolCall("subagent", { mode: "background", agent: "researcher", name: "persistent", message: "resume after restart" })], { stopReason: "toolUse" });
+            if (text.startsWith("Task:")) {
+                await Promise.race([never, new Promise<never>((_, reject) => options?.signal?.addEventListener("abort", () => reject(new Error("closed")), { once: true }))]);
+                return fauxAssistantMessage([fauxText("Unexpected answer")]);
+            }
+            if (last.role === "toolResult" && last.toolName === "subagent") return fauxAssistantMessage([fauxToolCall("subagent_wait", {})], { stopReason: "toolUse" });
+            return fauxAssistantMessage([fauxText("Unexpected extra parent request")]);
+        };
+        let fixture = await openHarness({}, undefined, { sqlite: db, responses: Array.from({length:30},()=>route) });
+        try {
+            const root = (await fixture.harness.conversation(fixture.rootId, CTX))!;
+            expect((await (await root.submit({type:"input", content:"restart wait"}, CTX)).wait(CTX)).status).toBe("done");
+            expect((await parentTranscriptText(fixture)).toolResult.some(text => text.includes("已让出"))).toBe(true);
+            await fixture.close();
+            fixture = await openHarness({"^Task:":fauxAssistantMessage([fauxText("restarted answer")])}, undefined, { sqlite: db });
+            fixture.harness.resume();
+            expect(await until(async () => (await parentTranscriptText(fixture)).assistant.includes("收到后台报告。"))).toBe(true);
+            const transcript = await parentTranscriptText(fixture);
+            expect(transcript.user.filter(text => text.includes("[bg-subagent-report]") && text.includes("restarted answer"))).toHaveLength(1);
+            expect(transcript.toolResult.filter(text => text.includes("已让出"))).toHaveLength(1);
+            const childId = (await findBackgroundChild(fixture)).id!;
+            const child = (await fixture.harness.conversation(childId, CTX))!;
+            const entries = await child.entries({}, 100, undefined, CTX);
+            expect(entries.items.flatMap(entry => entry.model ?? []).filter(message => message.role === "user" && JSON.stringify(message.content).includes("resume after restart"))).toHaveLength(1);
+        } finally { await fixture.close(); }
+    }, 30_000);
 
     it("e2e：spawn（缺省 name 自动 bg-1）立即返回，报告自动回传并驱动新 run", async () => {
         const spawnCall = fauxToolCall("subagent", {
