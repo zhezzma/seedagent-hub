@@ -1,237 +1,119 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createRegistry, type Registry, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createRegistry, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord/context";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { Hono } from "hono";
 import { activate } from "@/extensions/question/index.js";
-import { renderQuestionToA2UI } from "@/extensions/question/render.js";
 import { createMockExtensionContext } from "../../helpers/mock-ctx.js";
 
+const roots:string[]=[];
+afterEach(()=>{for(const root of roots.splice(0))rmSync(root,{recursive:true,force:true});});
+
 function setup() {
-    const warn = vi.fn();
-    const steer = vi.fn(async (_sessionId: string, _text: string) => {});
-    const ensure = vi.fn(async (_sessionId: string) => ({}));
-    const handlers = new Map<string, { sessionKey: string; onAction: (payload: any) => Promise<any[]> }>();
-
-    const ctx = createMockExtensionContext({
-        id: "question",
-        overrides: {
-            log: { info: vi.fn(), warn, error: vi.fn(), debug: vi.fn(), agent: vi.fn(), task: vi.fn() },
-            sessions: {
-                readAgentId: async () => "lifecycle-agent",
-                resolveSessionScopeId: async (_api: unknown, conversationId: unknown) => String(conversationId),
-                ensure,
-                steer,
-            },
-            events: {
-                onA2uiAction: (surfaceId: string, handler: { sessionKey: string; onAction: (payload: any) => Promise<any[]> }) => {
-                    handlers.set(surfaceId, handler);
-                },
-                clearA2uiActionsBySession: (sessionId: string) => {
-                    for (const [id, h] of handlers.entries()) {
-                        if (h.sessionKey === sessionId) handlers.delete(id);
-                    }
-                },
-            },
-        },
+    const root=mkdtempSync(join(tmpdir(),"question-panel-test-"));roots.push(root);
+    const ui=join(root,"ui");mkdirSync(ui);writeFileSync(join(ui,"panel.mjs"),"fixture");
+    let disabled=false,view=true,branch=7;
+    const steer=vi.fn(async(_sessionId:string,_text:string,_opts:{requestId?:string})=>{}), ensure=vi.fn(async()=>({})), warn=vi.fn();
+    const entries:{kind:string;data:any}[]=[];
+    const harness={conversation:async()=>({entries:async()=>({items:[...entries].reverse()})})};
+    let beforeAdmission: (()=>void) | undefined;
+    const guardedSteer=vi.fn(async (sessionId:string,text:string,opts:{requestId?:string;beforeSubmit?:(h:any,b:any)=>Promise<void>})=>{
+        beforeAdmission?.();beforeAdmission=undefined;
+        await opts.beforeSubmit?.(harness,branch);
+        return steer(sessionId,text,{requestId:opts.requestId});
     });
-
-    const activation = activate(ctx);
-    const registry = createRegistry();
-    registry.install(activation.extension);
-    return { activation, registry, warn, steer, ensure, handlers };
+    const ctx=createMockExtensionContext({id:"question",dataRoot:root,overrides:{
+        onDispose:()=>()=>{},
+        agents:{isExtensionDisabled:()=>disabled,getExtensionCatalogGlobal:()=>view?[{id:"question",dirPath:root,views:[{slot:"message-block",match:{customTypes:["question:panel"]},entry:"ui/panel.mjs"}]}]:[]},
+        log:{warn},sessions:{readAgentId:async()=>"agent",resolveSessionScopeId:async()=>7,withDockedBranchDocs:async(_id:string,fn:Function)=>fn(harness,branch),ensure,steer:guardedSteer},
+        events:{broadcast:vi.fn()},
+    }});
+    const activation=activate(ctx),registry=createRegistry();registry.install(activation.extension);
+    const app=new Hono();activation.server?.mountRoutes?.(app,"/");
+    const tool=registry.snapshot().tools().map(x=>x.tool).find(t=>t.name==="ask_question")!;
+    const call=(args:unknown, fail=false)=>tool.execute(args as never,{
+        conversationId:7,taskId:1,callId:"ask",
+        commit:async(fn:Function)=>{if(fail)throw Error("append failed");return fn({appendEntry:async(_id:unknown,row:any)=>{entries.push(row);return {id:entries.length}}})}
+    } as unknown as ToolExecutionApi,{} as Context);
+    const req=(id:string,body?:unknown,auth=true,session="agent-7")=>app.request(`/panels/${id}?sessionId=${session}`,{method:body===undefined?"GET":"POST",headers:{"Content-Type":"application/json",...(auth?{Authorization:"Bearer test-token"}:{})},body:body===undefined?undefined:JSON.stringify(body)});
+    return {activation,call,req,entries,steer,guardedSteer,ensure,warn,disable:()=>disabled=true,hideView:()=>view=false,changeBranch:()=>branch=8,beforeAdmission:(fn:()=>void)=>beforeAdmission=fn};
 }
-
-function makeApi(conversationId = 7) {
-    const appended: Array<{ kind: string; data?: unknown }> = [];
-    const api = {
-        taskId: 1,
-        conversationId,
-        callId: "call-1",
-        async commit(change: (tx: { appendEntry(id: unknown, value: { kind: string; data?: unknown }): Promise<unknown> }) => unknown) {
-            return change({
-                appendEntry: async (_id, value) => {
-                    appended.push(value);
-                    return { id: appended.length };
-                },
-            });
-        },
-    };
-    return { api: api as unknown as ToolExecutionApi, appended };
-}
-
-function questionTool(registry: Registry) {
-    const tool = registry.snapshot().tools().map(({ tool }) => tool).find((entry) => entry.name === "ask_question");
-    if (!tool) throw new Error("ask_question not registered");
-    return tool;
-}
-
-const CTX = {} as Context;
-const askArgs = (question = "选哪个？") => ({
-    question,
-    options: [{ label: "A", value: "a" }],
-});
-
-async function callAsk(registry: Registry, args: unknown, conversationId = 7) {
-    const { api, appended } = makeApi(conversationId);
-    const result = await questionTool(registry).execute(args as never, api, CTX);
-    return { result, appended };
-}
-
-function extractSurfaceId(data: unknown): string {
-    const match = String(data).match(/"surfaceId":"([^"]+)"/);
-    expect(match).not.toBeNull();
-    return match![1];
-}
-
-describe("question 扩展（v16 activate 契约）", () => {
-    beforeEach(() => {
-        vi.clearAllMocks();
+const args={question:"Choose",options:[{label:"A",value:"a"},{label:"B",description:"Description"}],allowCustom:false};
+describe("question message-block lifecycle",()=>{
+    it("appends typed panel, normalizes omitted option value and waits only on a displayed question",async()=>{
+        const f=setup(),res=await f.call(args);
+        expect(res.control).toEqual({terminate:true});expect(f.activation.contributions?.displayableKinds).toEqual(["question:panel"]);
+        expect(f.entries).toMatchObject([{kind:"question:panel",data:{sessionId:"agent-7",question:"Choose",options:[{label:"A",value:"a"},{label:"B",value:"B",description:"Description"}]}}]);
     });
-
-    it("activate 注册 ask_question 工具 + question-render displayableKinds 贡献", () => {
-        const { activation, registry } = setup();
-        expect(questionTool(registry)).toBeTruthy();
-        expect(activation.contributions?.displayableKinds).toContain("question-render");
-        expect(activation.contributions?.interactiveTools?.ask_question).toBe("问题");
+    it("uses one authenticated, bound submission and ignores repeats",async()=>{
+        const f=setup();await f.call(args);const id=f.entries[0].data.id;
+        expect((await f.req(id,{value:"a"},false)).status).toBe(403);
+        expect((await f.req(id,{value:"a"},true,"other-7")).status).toBe(410);
+        expect((await f.req(id,{customAnswer:"forbidden"})).status).toBe(400);
+        expect((await f.req(id,{value:"not-offered"})).status).toBe(400);
+        expect((await f.req(id,{value:"a"})).status).toBe(200);
+        expect((await f.req(id,{value:"a"})).status).toBe(200);
+        expect(f.steer).toHaveBeenCalledTimes(1);expect(f.steer).toHaveBeenCalledWith("agent-7",expect.stringContaining("Selected: A (a)"),{requestId:`question:${id}`});
+        expect((await (await f.req(id)).json()).payload).toEqual({state:"submitted",answer:"A"});
     });
-
-    it("execute 渲染面板 + 注册 handler + custom 条目落流（api.commit 内 appendEntry）", async () => {
-        const { registry, handlers } = setup();
-        const { result, appended } = await callAsk(registry, askArgs());
-
-        expect(result.control).toEqual({ terminate: true });
-        expect((result.output as Array<{ type: string; text: string }>)[0].text).toContain("Question queued");
-        expect(result.details).toEqual({ queued: true, question: "选哪个？" });
-
-        expect(appended).toHaveLength(1);
-        expect(appended[0].kind).toBe("question-render");
-        expect(String(appended[0].data)).toContain("question.submit");
-        const surfaceId = extractSurfaceId(appended[0].data);
-        expect(handlers.get(surfaceId)?.sessionKey).toBe("lifecycle-agent-7");
+    it("rejects stale branch, replaced card, disabled extension and deleted session",async()=>{
+        const f=setup();await f.call(args);const first=f.entries[0].data.id;
+        await f.call(args);const second=f.entries[1].data.id;
+        expect((await f.req(first,{value:"a"})).status).toBe(410);
+        f.changeBranch();expect((await f.req(second,{value:"a"})).status).toBe(410);
+        await f.activation.hooks?.["session.delete"]?.({sessionId:"agent-7"} as never);
+        expect((await f.req(second,{value:"a"})).status).toBe(410);
+        await f.call(args);const third=f.entries[2].data.id;
+        f.disable();expect((await f.req(third,{value:"a"})).status).toBe(410);expect(f.steer).not.toHaveBeenCalled();
     });
-
-    it("参数非法 → 不渲染不注册 handler，仍 terminate（queued:false 带内反馈）", async () => {
-        const { registry, handlers } = setup();
-        const { result, appended } = await callAsk(registry, { question: "" });
-
-        expect(result.control).toEqual({ terminate: true });
-        expect(result.details).toEqual({ queued: false, question: "" });
-        expect(appended).toEqual([]);
-        expect(handlers.size).toBe(0);
+    it("uses the same request ID on a failed submission and forbids a different answer",async()=>{
+        const f=setup();await f.call(args);const id=f.entries[0].data.id;
+        f.steer.mockRejectedValueOnce(Error("failure"));
+        expect((await f.req(id,{value:"a"})).status).toBe(500);
+        expect((await f.req(id,{value:"B"})).status).toBe(409);
+        expect((await f.req(id,{value:"a"})).status).toBe(200);
+        expect(f.steer.mock.calls[0]).toEqual(f.steer.mock.calls[1]);
     });
-
-    it("落流失败只记 warn（不阻断 terminate 返回）", async () => {
-        const { registry, warn } = setup();
-        const { api } = makeApi();
-        (api as unknown as { commit: () => Promise<unknown> }).commit = async () => {
-            throw new Error("append boom");
-        };
-
-        const result = await questionTool(registry).execute(askArgs() as never, api, CTX);
-        expect(result.control).toEqual({ terminate: true });
-        expect(warn).toHaveBeenCalledWith(expect.stringContaining("append boom"));
+    it("rejects an old card after a same-branch human message or reset",async()=>{
+        const f=setup();await f.call(args);const id=f.entries[0].data.id;
+        f.entries.push({kind:"pi.user",data:{}});
+        expect((await f.req(id,{value:"a"})).status).toBe(410);
+        f.entries.pop();f.entries.push({kind:"seed.message",data:{role:"user",content:[{type:"image",url:"/fixture.png"}],hostMedia:{body:"",images:[{url:"/fixture.png",mimeType:"image/png"}],attachments:[]}}});
+        expect((await f.req(id,{value:"a"})).status).toBe(410);
+        f.entries.pop();f.entries.push({kind:"pi.reset",data:{}});
+        expect((await f.req(id,{value:"a"})).status).toBe(410);
+        expect(f.steer).not.toHaveBeenCalled();
+        expect(f.guardedSteer).not.toHaveBeenCalled();
     });
-
-    it("每次工具调用一张新面板（不同 surfaceId）", async () => {
-        const { registry } = setup();
-        const first = await callAsk(registry, askArgs("第一问"));
-        const second = await callAsk(registry, askArgs("第二问"));
-        expect(first.appended).toHaveLength(1);
-        expect(second.appended).toHaveLength(1);
-        expect(extractSurfaceId(second.appended[0].data)).not.toBe(extractSurfaceId(first.appended[0].data));
-        expect(String(second.appended[0].data)).toContain("第二问");
+    it("rejects a branch switch or user-media input at the admission boundary",async()=>{
+        const f=setup();await f.call(args);const id=f.entries[0].data.id;
+        f.beforeAdmission(()=>f.entries.push({kind:"seed.message",data:{role:"user",hostMedia:{body:"",images:[{url:"/fixture.png",mimeType:"image/png"}],attachments:[]}}}));
+        expect((await f.req(id,{value:"a"})).status).toBe(410);
+        expect(f.guardedSteer).toHaveBeenCalledTimes(1);
+        f.entries.pop();f.beforeAdmission(f.changeBranch);
+        expect((await f.req(id,{value:"a"})).status).toBe(410);
+        expect(f.steer).not.toHaveBeenCalled();
+        expect(f.guardedSteer).toHaveBeenCalledTimes(2);
     });
-
-    it("面板提交（question.submit）→ steer 注入 /a2ui-event + /result 回填", async () => {
-        const { registry, handlers, steer } = setup();
-        const { appended } = await callAsk(registry, askArgs());
-        const surfaceId = extractSurfaceId(appended[0].data);
-
-        const handler = handlers.get(surfaceId)!;
-        const messages = await handler.onAction({
-            action: { name: "question.submit", surfaceId, sourceComponentId: "opt-a", timestamp: new Date().toISOString(), context: { value: "a", label: "A" } },
-            surfaces: {},
-        });
-
-        expect(steer).toHaveBeenCalledTimes(1);
-        const text = steer.mock.calls[0][1];
-        expect(text).toContain("/a2ui-event ");
-        expect(text).toContain('"name":"question.submit"');
-        expect(text).toContain('"value":"a"');
-        expect(messages).toEqual([
-            {
-                version: "v1.0",
-                updateDataModel: { surfaceId, path: "/result", value: "✅ 已选择：A" },
-            },
-        ]);
+    it("does not admit concurrent submissions",async()=>{
+        const f=setup();await f.call(args);const id=f.entries[0].data.id;
+        const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+        f.steer.mockImplementationOnce(async()=>{entered.resolve();await release.promise;});
+        const first=f.req(id,{value:"a"});await entered.promise;
+        expect((await f.req(id,{value:"a"})).status).toBe(409);
+        release.resolve();expect((await first).status).toBe(200);expect(f.steer).toHaveBeenCalledTimes(1);
     });
-
-    it("steer 失败 → 面板给出失败回填（不静默丢失点击）", async () => {
-        const { registry, handlers, steer, warn } = setup();
-        const { appended } = await callAsk(registry, askArgs());
-        const surfaceId = extractSurfaceId(appended[0].data);
-        steer.mockRejectedValueOnce(new Error("session closed"));
-
-        const messages = await handlers.get(surfaceId)!.onAction({
-            action: { name: "question.submit", surfaceId, sourceComponentId: "opt-a", timestamp: new Date().toISOString(), context: { value: "a", label: "A" } },
-            surfaces: {},
-        });
-
-        expect(messages[0].updateDataModel.value).toBe("⚠️ 提交失败，请重试");
-        expect(warn).toHaveBeenCalledWith(expect.stringContaining("session closed"));
+    it("allows custom answer when no effective choice exists",async()=>{
+        const f=setup();await f.call({question:"Free text",allowCustom:false});
+        expect(f.entries[0].data.allowCustom).toBe(true);
+        expect((await f.req(f.entries[0].data.id,{customAnswer:" Hello "})).status).toBe(200);
+        expect(f.steer).toHaveBeenCalledWith("agent-7","Question answered: Hello",expect.anything());
     });
-
-    it("自定义作答走 surfaces 快照的 customAnswer，且长度钳制生效", async () => {
-        const { registry, handlers, steer } = setup();
-        const { appended } = await callAsk(registry, askArgs("说说你的想法？"));
-        const surfaceId = extractSurfaceId(appended[0].data);
-
-        const longAnswer = "长".repeat(5000);
-        const messages = await handlers.get(surfaceId)!.onAction({
-            action: { name: "question.submit", surfaceId, sourceComponentId: "opt-a", timestamp: new Date().toISOString(), context: {} },
-            surfaces: { [surfaceId]: { customAnswer: longAnswer } },
-        });
-
-        const text = steer.mock.calls[0][1];
-        expect(text).toContain(`"customAnswer":"${"长".repeat(4000)}`);
-        expect(messages[0].updateDataModel.value).toBe(`✅ 已收到：${"长".repeat(4000)}`);
-    });
-
-    it("同名面板上的非 question.submit 事件静默忽略（防串台）", async () => {
-        const { registry, handlers, steer } = setup();
-        const { appended } = await callAsk(registry, askArgs());
-        const surfaceId = extractSurfaceId(appended[0].data);
-
-        const messages = await handlers.get(surfaceId)!.onAction({
-            action: { name: "other.action", surfaceId, sourceComponentId: "x", timestamp: new Date().toISOString(), context: {} },
-            surfaces: {},
-        });
-
-        expect(messages).toEqual([]);
-        expect(steer).not.toHaveBeenCalled();
-    });
-
-    it("uninstall 注销工具", () => {
-        const { activation, registry } = setup();
-        expect(questionTool(registry)).toBeTruthy();
-        registry.uninstall(activation.extension);
-        expect(registry.snapshot().tools().some(({ tool }) => tool.name === "ask_question")).toBe(false);
-    });
-
-    it("session.delete 钩子回收面板 handler", async () => {
-        const { activation, registry, handlers } = setup();
-        const { appended } = await callAsk(registry, askArgs(), 42);
-        const surfaceId = extractSurfaceId(appended[0].data);
-        expect(handlers.get(surfaceId)).toBeTruthy();
-
-        await activation.hooks?.["session.delete"]?.({ sessionId: "lifecycle-agent-42", sessionPath: "/tmp/x.jsonl", agentId: "lifecycle-agent", cwd: "/tmp" });
-        expect(handlers.get(surfaceId)).toBeUndefined();
-    });
-
-    it("renderQuestionToA2UI 面板内容带 surfaceId 与 submit 事件（渲染契约锚点）", () => {
-        const a2ui = renderQuestionToA2UI({ question: "选哪个？", options: [{ label: "A", value: "a" }] }, "surface-x");
-        expect(a2ui).toContain("dev.seedcode/basic");
-        expect(a2ui).toContain('"version":"v1.0"');
-        expect(a2ui).toContain("question.submit");
-        expect(a2ui).toContain('"surfaceId":"surface-x"');
+    it("does not terminate the run on invalid input, missing view or append failure",async()=>{
+        const f=setup();expect((await f.call({question:""})).control).toBeUndefined();
+        expect((await f.call(args,true)).control).toBeUndefined();expect(f.entries).toEqual([]);
+        f.hideView();expect((await f.call(args)).control).toBeUndefined();
     });
 });

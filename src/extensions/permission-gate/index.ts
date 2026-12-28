@@ -2,9 +2,11 @@
  * 权限门禁扩展 (Permission Gate Extension)
  *
  * 四面（读/写/删/执行）三态（deny > ask > allow）的 per-agent 策略门禁 +
- * 流内 A2UI 审批面板（permission-render custom 条目）。
+ * 扩展自有审批消息块。
  */
 
+import { statSync } from "node:fs";
+import { join } from "node:path";
 import { ToolTask, defineExtension, hook, type ConversationId, type Extension } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord/context";
 import {
@@ -19,12 +21,13 @@ import { classifyToolCall, consultedEntries } from "./classify.js";
 import { decide } from "./decide.js";
 import { DEFAULT_POLICY, PermissionPolicy, SessionApprovals, sanitizePolicy } from "./policy.js";
 import { PERMISSION_MODES, PermissionModeDoc, applyMode, type PermissionMode } from "./mode.js";
-import { buildRuleText, renderPermissionPanel } from "./render.js";
-import { awaitPermissionDecision, cleanupPermissionSession, configurePermissionPending } from "./pending.js";
+import { buildRuleText, PERMISSION_BLOCK_ENTRY, PERMISSION_BLOCK_KIND, renderPermissionPanel } from "./render.js";
+import { awaitPermissionDecision, cancelPermissionRequest, cleanupPermissionSession, configurePermissionPending, disposePermissionPending, permissionStatus } from "./pending.js";
 import {
     applySessionPermissionMode,
     configurePermissionServerRoutes,
     createPermissionModeRoutes,
+    createPermissionRequestRoutes,
     readSessionPermissionMode,
 } from "./server-routes.js";
 import { createPermissionGateSettingsRoutes } from "./settings-routes.js";
@@ -32,6 +35,16 @@ import { createPermissionGateSettingsRoutes } from "./settings-routes.js";
 const PERMISSION_GATE_BASE_PATH = "/api/extensions/permission-gate";
 
 let configuredCtx: ExtensionContext | undefined;
+
+function permissionViewAvailable(ctx: ExtensionContext, sessionId: string): boolean {
+    const ref = decodeSessionId(sessionId);
+    if (!ref || ctx.agents.isExtensionDisabled(ctx.id) || ctx.agents.isExtensionDisabled(ctx.id, ref.agentId)) return false;
+    const view = ctx.agents.getExtensionCatalogGlobal().find(item => item.id === ctx.id)?.views
+        .find(item => item.slot === "message-block" && item.mode === "bundle"
+            && item.entry === PERMISSION_BLOCK_ENTRY && item.match?.customTypes?.includes(PERMISSION_BLOCK_KIND));
+    try { return Boolean(view && statSync(join(ctx.paths.extDir, PERMISSION_BLOCK_ENTRY)).isFile()); }
+    catch { return false; }
+}
 
 const MODE_LABELS: Record<PermissionMode, string> = {
     careful: "变更前确认",
@@ -168,22 +181,9 @@ export const extension: Extension = defineExtension({
                     ruleText: buildRuleText(v.matchedRule, "ask"),
                     matchedRule: v.matchedRule,
                 }));
-                const surfaceId = crypto.randomUUID();
-                try {
-                    await configuredCtx.sessions.postCustomEntry(
-                        ref.agentId,
-                        api.conversationId,
-                        "permission-render",
-                        renderPermissionPanel({ tool: call.name, subject: classification.subject, asks, opaque: classification.opaque }, surfaceId),
-                    );
-                } catch (error) {
-                    warn(`权限门禁：面板渲染失败：${error}`);
-                    return { block: "权限面板渲染失败，按拒绝处理。" };
-                }
-
-                const outcome = await awaitPermissionDecision(
-                    surfaceId,
-                    sessionId!,
+                const requestId = crypto.randomUUID();
+                const result = awaitPermissionDecision(
+                    requestId, sessionId!,
                     {
                         agentId: ref.agentId,
                         rootConversationId: ref.conversationId as ConversationId,
@@ -191,7 +191,22 @@ export const extension: Extension = defineExtension({
                     },
                     context.abortSignal,
                 );
-
+                if (!permissionStatus(sessionId!, requestId).pending) {
+                    return { block: "权限审批面板不可用，操作未执行。" };
+                }
+                try {
+                    await configuredCtx.sessions.postCustomEntry(
+                        ref.agentId,
+                        api.conversationId,
+                        PERMISSION_BLOCK_KIND,
+                        renderPermissionPanel({ tool: call.name, subject: classification.subject, asks, opaque: classification.opaque }, requestId, sessionId!),
+                    );
+                } catch (error) {
+                    cancelPermissionRequest(sessionId!, requestId);
+                    warn(`权限闸门面板发布失败：${error}`);
+                    return { block: "权限审批面板发布失败，操作未执行。" };
+                }
+                const outcome = await result;
                 if (outcome.kind === "allow-once" || outcome.kind === "allow-session") return undefined;
                 if (outcome.kind === "session-deleted") return { block: "会话已删除，操作未执行。" };
                 if (outcome.kind === "aborted") return { block: "会话已中止，操作未执行。" };
@@ -204,13 +219,14 @@ export const extension: Extension = defineExtension({
 export const activate = definePlugin((ctx: ExtensionContext): ExtensionActivation => {
     configuredCtx = ctx;
     configurePermissionServerRoutes(ctx.sessions);
-    configurePermissionPending(ctx);
+    configurePermissionPending(ctx, sessionId => permissionViewAvailable(ctx, sessionId));
+    ctx.onDispose(disposePermissionPending);
 
     return {
         extension,
         commands,
         contributions: {
-            displayableKinds: ["permission-render"],
+            displayableKinds: [PERMISSION_BLOCK_KIND],
         },
         hooks: {
             "session.delete": ({ sessionId }) => cleanupPermissionSession(sessionId),
@@ -234,6 +250,7 @@ export const activate = definePlugin((ctx: ExtensionContext): ExtensionActivatio
                     }),
                 );
                 app.route(basePath, createPermissionModeRoutes());
+                app.route(basePath, createPermissionRequestRoutes());
             },
             resolveScopeTargets: (c) => {
                 const relPath = c.req.path.startsWith(PERMISSION_GATE_BASE_PATH)

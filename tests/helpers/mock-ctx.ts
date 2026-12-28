@@ -125,9 +125,6 @@ export function createMockExtensionContext(opts: MockContextOptions = {}): Exten
         },
         events: {
             broadcast: noop,
-            registerA2uiActionHandler: () => noop,
-            unregisterA2uiActionHandler: noop,
-            unregisterA2uiActionHandlersBySession: noop,
             emitExtensionEvent: noop,
             registerRunEndWork: () => noop,
             notify: noopAsync,

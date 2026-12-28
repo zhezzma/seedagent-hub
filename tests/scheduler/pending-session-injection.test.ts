@@ -65,7 +65,7 @@ beforeEach(() => {
             messages: mockGetMessages,
             withDockedBranchDocs: async (_sid: string, fn: (h: unknown, bid: number) => Promise<unknown>) => fn({}, 1),
             branchEntries: async () => (await mockEnsure()).getBranchEntries(),
-            isInteractiveHang: (branch: EntryRecord[]) => branch.some((e) => e.kind === "question-render"),
+            isInteractiveHang: (branch: EntryRecord[]) => branch.some((e) => e.kind === "question:panel"),
         },
         host: {
             contracts: {
@@ -102,7 +102,7 @@ function hangingBranch(): EntryRecord[] {
             ],
         }),
         rec("pi.tool-result", { role: "toolResult", toolCallId: "call_ask", toolName: "ask_question", content: [{ type: "text", text: "queued" }], isError: false }),
-        rec("question-render"),
+        rec("question:panel"),
     ];
 }
 

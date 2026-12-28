@@ -1,5 +1,5 @@
 /**
- * rea 设置与 vendor 安装 REST 路由（替换原 A2UI settings-form.ts）：
+ * rea 设置与 vendor 安装 REST 路由：
  * - GET  /settings：返回 agents / nodePath / maxResponseBytes + node 版本探测 + MCP 条目状态
  * - PUT  /settings：校验并保存（agents 支持 "*" 或 string[]；maxResponseBytes 正整数或留空；联动 upsertReaEntry）
  * - GET  /vendor/status

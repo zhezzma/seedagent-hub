@@ -1,5 +1,5 @@
 /**
- * scheduler 扩展设置 REST 路由（替换原 A2UI settings-form.ts）：
+ * scheduler 扩展设置 REST 路由：
  * - GET /settings：读取心跳全局配置 + SMTP 配置（密码经 maskSecret 脱敏）
  * - PUT /settings：校验并写入心跳配置（保留非 notification/none 额外投递目标）+ SMTP 配置
  *   （密码收到 SECRET_FIELD_MASK 时经 resolveMaskedSecret 保留已存原值，不 trim）

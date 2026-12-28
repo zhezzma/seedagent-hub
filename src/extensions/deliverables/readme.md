@@ -117,7 +117,7 @@ write/edit/shell 写目标与提及候选的 mtime 门同刻重叠时，环境�
 ## 汇报通道
 
 `active.postCustomMessage("deliverables", { files, summary })`——同 notify /
-question-render 先例：落 transcript、刷新重连后可见、不进 LLM 上下文。
+question:panel 先例：落 transcript、刷新重连后可见、不进 LLM 上下文。
 
 实时送达：run_end 收尾工作登记进 `sharedRunEndWork()` 契约
 （`@/agent/contracts/run-end-work.ts`）——流式端点写 done 前排空（3s 上限），

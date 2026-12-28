@@ -128,7 +128,7 @@ npm run gen-index
 - `icon`：两种写法任一——内联 `<svg>…</svg>` 字面量（推荐单引号属性免转义；用 `stroke="currentColor"` 才能跟随主题色；服务端会净化，`<script>` / 事件属性 / 外链一律剥离），或扩展目录内相对路径的 `.svg` 文件（如 `./assets/icon.svg`，不限于 `ui/`）。视图级 `pi.views[].icon` 与 `sessionOrigins[].icon` 同规则；市场列表与会话分类读不到扩展目录，只有内联生效。
 - `extensions`：有代码扩展编译后固定为 `["./index.cjs"]`（纯技能/提示词扩展可省略）。
 - `skills` / `prompts`：仅允许 `./` 扩展内路径或 `<vendor>/<id>/` 路径，严禁 `..` 越界。
-- `views`：声明前端视图，模式仅限 `bundle` / `declarative`（由 `parsePiViews` 统一严格校验）。扩展设置使用 `slot: "extension-settings"`（`mode: "bundle"`，每个扩展最多 1 个），可复用 `@seedagent/sdk/ui` 提供的 `ModelPicker`、`ThinkingLevelPicker` 以及 `src/shared/ui/` 共享设置组件；已彻底移除旧 A2UI `settings-form.ts` 体系。
+- `views`：声明前端视图，模式仅限 `bundle` / `declarative`（由 `parsePiViews` 统一严格校验）。扩展设置使用 `slot: "extension-settings"`（`mode: "bundle"`，每个扩展最多 1 个），可复用 `@seedagent/sdk/ui` 提供的 `ModelPicker`、`ThinkingLevelPicker` 以及 `src/shared/ui/` 共享设置组件。
 - `sessionOrigins`：静态会话溯源与能力开关声明（如 `scheduler`、`channel-wechat`、`familiar`）。
 - `publicPrefixes`：静态公网路由前缀声明（仅 `system` 与受信任 `official` 扩展可挂载 `mountPublicRoutes`）。
 
@@ -142,7 +142,7 @@ npm run gen-index
 4. `ctx.agents`（配置读写、技能/命令/工具/提示词目录）
 5. `ctx.sessions`（会话生命周期、Durable 文档三原语、执行与活控制面，含 `appendCommandReceipt` / `postCustomMessage` / `expandResource(agentId, invocation)`）
 6. `ctx.models`（模型查询、生图、直连调用、目录枚举）
-7. `ctx.events` & `ctx.host`（事件广播、A2UI action、契约查询、受管 MCP、内建工具、媒体压缩、Codemode、受控 `createVendorTsLoader`）
+7. `ctx.events` & `ctx.host`（事件广播、契约查询、受管 MCP、内建工具、媒体压缩、Codemode、受控 `createVendorTsLoader`）
 
 ### 3. 硬红线约束
 

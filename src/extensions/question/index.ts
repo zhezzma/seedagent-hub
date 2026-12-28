@@ -1,13 +1,18 @@
-import { defineExtension, type Extension } from "@earendil-works/pi-durable";
+import { defineExtension, type Extension, type ConversationId, type Harness } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
 import {
-    A2UI_VERSION,
+    reply, fail,
     encodeSessionId,
-    resolveSurfaceId,
+
     type ExtensionActivation,
     type ExtensionContext,
 } from "@seedagent/sdk";
-import { renderQuestionToA2UI, type QuestionData, type QuestionOption } from "./render.js";
+import type { QuestionData, QuestionOption, QuestionPanel } from "./types.js";
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { Hono, type Context as RouteContext } from "hono";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 
 const QuestionOptionSchema = Type.Object({
     label: Type.String({ description: "显示给用户看的选项标题。" }),
@@ -76,70 +81,93 @@ function normalizeQuestionData(value: unknown): QuestionData | null {
 const ASK_QUESTION_TOOL_NAME = "ask_question";
 const ASK_QUESTION_TOOL_DESCRIPTION = "向用户提出一个需要交互回答的问题。每个 assistant 回合最多调用一次；若环境提供批量问卷类交互工具且需要同时询问多个问题时，优先一次性发起。工具参数是隐藏的结构化 JSON，不会写入文件。";
 
-const QUESTION_DISPLAY_LABEL = { zh: "问题回答", en: "Question Answered" } as const;
-
-function buildWebSubmitEvent(surfaceId: string, value: string, label: string, customAnswer: string): string {
-    const choice = (label || value).trim();
-    const custom = customAnswer.trim();
-    const displaySummary = choice
-        ? { zh: `已选择：${choice}`, en: `Selected: ${choice}` }
-        : custom
-            ? { zh: `自定义回答：${custom}`, en: `Custom answer: ${custom}` }
-            : undefined;
-    return `/a2ui-event ${JSON.stringify({
-        version: A2UI_VERSION,
-        action: {
-            name: "question.submit",
-            displayLabel: QUESTION_DISPLAY_LABEL,
-            ...(displaySummary ? { displaySummary } : {}),
-            surfaceId,
-            context: { value, label, customAnswer },
-        },
-    })}`;
-}
-
-const CUSTOM_ANSWER_MAX_LENGTH = 4000;
-const CONTEXT_VALUE_MAX_LENGTH = 2000;
-
-function extractSubmitAnswers(
-    context: Record<string, unknown>,
-    snapshot: Record<string, unknown> | undefined,
-): { value: string; label: string; customAnswer: string } {
-    const value = typeof context.value === "string" ? context.value.slice(0, CONTEXT_VALUE_MAX_LENGTH) : "";
-    const label = typeof context.label === "string" ? context.label.slice(0, CONTEXT_VALUE_MAX_LENGTH) : "";
-    const raw = typeof snapshot?.customAnswer === "string" ? snapshot.customAnswer.trim() : "";
-    return { value, label, customAnswer: raw.slice(0, CUSTOM_ANSWER_MAX_LENGTH) };
-}
-
-function buildSubmitResultText(answers: { value: string; label: string; customAnswer: string }): string {
-    if (answers.value) return `✅ 已选择：${answers.label || answers.value}`;
-    if (answers.customAnswer) return `✅ 已收到：${answers.customAnswer}`;
-    return "✅ 已提交";
-}
+const KIND = "question:panel";
+type Pending = QuestionPanel & { owner: string; branch: string; state: "pending" | "submitting" | "submitted"; answer?: string; attempt?: string };
 
 export function activate(ctx: ExtensionContext): ExtensionActivation {
-    const surfaces = new Map<string, string>();
-
-    function registerQuestionActionHandler(sessionKey: string, surfaceId: string): void {
-        ctx.events.onA2uiAction(surfaceId, {
-            sessionKey,
-            async onAction(payload) {
-                if (payload.action.name !== "question.submit") return [];
-                const answers = extractSubmitAnswers(payload.action.context, payload.surfaces[surfaceId]);
-                try {
-                    await ctx.sessions.ensure(sessionKey);
-                    await ctx.sessions.steer(
-                        sessionKey,
-                        buildWebSubmitEvent(surfaceId, answers.value, answers.label, answers.customAnswer),
-                    );
-                    return [{ version: A2UI_VERSION, updateDataModel: { surfaceId, path: "/result", value: buildSubmitResultText(answers) } }];
-                } catch (error) {
-                    ctx.log.warn(`[question] submit steer failed: ${error instanceof Error ? error.message : String(error)}`);
-                    return [{ version: A2UI_VERSION, updateDataModel: { surfaceId, path: "/result", value: "⚠️ 提交失败，请重试" } }];
+    const panels = new Map<string, Pending>();
+    const allowed = (owner: string) => !ctx.agents.isExtensionDisabled(ctx.id) && !ctx.agents.isExtensionDisabled(ctx.id, owner);
+    const available = () => {
+        const own = ctx.agents.getExtensionCatalogGlobal().find(item => item.id === ctx.id);
+        return own?.views.some(view => view.slot === "message-block" && view.match?.customTypes?.includes(KIND) && !!view.entry && existsSync(join(own.dirPath, view.entry)));
+    };
+    const current = (c: RouteContext) => {
+        const session = c.req.query("sessionId");
+        const row = session ? panels.get(session) : undefined;
+        return row?.id === c.req.param("id") ? row : undefined;
+    };
+    const authenticated = (c: RouteContext) => {
+        const principal = ctx.host.authPrincipal(c.req.raw);
+        return Boolean(principal && ctx.host.isAuthPrincipalActive(principal));
+    };
+    const matchesCard = async (row: Pending, harness: Harness, branch: ConversationId, pending = false) => {
+        if (String(branch) !== row.branch) return false;
+        const conversation = await harness.conversation(branch, BACKGROUND_CONTEXT);
+        if (!conversation) return false;
+        let cursor: Parameters<typeof conversation.entries>[2];
+        do {
+            const page = await conversation.entries({}, 100, cursor, BACKGROUND_CONTEXT);
+            for (const entry of page.items) {
+                if (entry.kind === "pi.reset" || (pending && (entry.kind === "pi.user" || (entry.kind === "seed.message" && entry.data && typeof entry.data === "object" && !Array.isArray(entry.data) && entry.data.role === "user")))) return false;
+                if (entry.kind === KIND && entry.data && typeof entry.data === "object" && !Array.isArray(entry.data)) {
+                    const card = entry.data as Record<string, unknown>;
+                    if (card.id === row.id && card.sessionId === row.sessionId) return true;
                 }
-            },
-        });
-    }
+            }
+            cursor = page.next;
+        } while (cursor !== undefined);
+        return false;
+    };
+    const docked = (row: Pending) => ctx.sessions.withDockedBranchDocs(row.sessionId, (harness, branch) => matchesCard(row, harness, branch));
+    const routes = new Hono();
+    routes.get("/panels/:id", async c => {
+        if (!authenticated(c)) return fail(c, "Unauthorized", 403);
+        const row = current(c);
+        if (!row || !available() || !(await docked(row)) || !authenticated(c) || !allowed(row.owner)) return reply(c, { state: "closed" });
+        return reply(c, { state: row.state, answer: row.state === "submitted" ? row.answer : undefined });
+    });
+    routes.post("/panels/:id", async c => {
+        if (!authenticated(c)) return fail(c, "Unauthorized", 403);
+        const row = current(c);
+        if (!row || !allowed(row.owner) || !available()) return fail(c, "Question has closed", 410);
+        if (row.state === "submitted") return reply(c, { state: row.state, answer: row.answer });
+        if (row.state !== "pending") return fail(c, "Question is being submitted", 409);
+        let body: unknown;
+        try { body = await c.req.json(); } catch { return fail(c, "Invalid answer", 400); }
+        if (!body || typeof body !== "object" || Array.isArray(body)) return fail(c, "Invalid answer", 400);
+        const input = body as { value?: unknown; customAnswer?: unknown };
+        const option = typeof input.value === "string" ? row.options?.find(item => item.value === input.value) : undefined;
+        const custom = typeof input.customAnswer === "string" && row.allowCustom !== false ? input.customAnswer.trim().slice(0, 4000) : "";
+        if ((!option && !custom) || (option && custom)) return fail(c, "Select one answer", 400);
+        const answer = option ? option.label : custom;
+        const text = option ? `Question answered: Selected: ${option.label}${option.value === option.label ? "" : ` (${option.value})`}` : `Question answered: ${custom}`;
+        // The idempotency key binds retries to the exact same answer.
+        if (row.attempt && row.attempt !== text) return fail(c, "Retry the original answer", 409);
+        if (current(c) !== row || row.state !== "pending") return fail(c, "Question has closed", 409);
+        row.state = "submitting";
+        const stale = new Error("Panel has closed");
+        const canSubmit = async (harness: Harness, branch: ConversationId) =>
+            await matchesCard(row, harness, branch, true) && authenticated(c) && allowed(row.owner) && available() && current(c) === row;
+        try {
+            if (!(await ctx.sessions.withDockedBranchDocs(row.sessionId, canSubmit))) throw stale;
+            await ctx.sessions.steer(row.sessionId, text, {
+                requestId: `question:${row.id}`,
+                beforeSubmit: async (harness, branch) => {
+                    if (!(await canSubmit(harness, branch))) throw stale;
+                    row.answer = answer; row.attempt = text;
+                },
+            });
+            row.state = "submitted";
+            ctx.events.broadcast({ sessionId: row.sessionId, event: "ext.question_state", refreshMessages: "always", data: { id: row.id } });
+            return reply(c, { state: row.state, answer });
+        } catch (error) {
+            if (error === stale) return fail(c, "Panel has closed", 410);
+            ctx.log.warn(`[question] submit steer failed: ${error instanceof Error ? error.message : String(error)}`);
+            return fail(c, "Could not submit answer", 500);
+        } finally {
+            if (row.state === "submitting") row.state = "pending";
+        }
+    });
 
     const extension: Extension = defineExtension({
         name: "question",
@@ -150,48 +178,42 @@ export function activate(ctx: ExtensionContext): ExtensionActivation {
             callers: ["model"],
             async execute(args, api, context) {
                 const data = normalizeQuestionData(args);
-                const question = data?.question ?? "";
-
-                if (data) {
-                    const owner = await ctx.sessions.readAgentId(api, context);
-                    const sessionId = owner
-                        ? encodeSessionId(owner, await ctx.sessions.resolveSessionScopeId(api, api.conversationId, context))
-                        : "";
-                    const surfaceId = resolveSurfaceId(surfaces, sessionId, true);
-                    registerQuestionActionHandler(sessionId, surfaceId);
-                    try {
-                        await api.commit(async (tx) => {
-                            await tx.appendEntry(api.conversationId, {
-                                kind: "question-render",
-                                data: renderQuestionToA2UI(data, surfaceId),
-                            });
-                        }, context);
-                    } catch (error) {
-                        ctx.log.warn(`[question] render append failed: ${error instanceof Error ? error.message : String(error)}`);
-                    }
+                const owner = await ctx.sessions.readAgentId(api, context);
+                if (!data || !owner || !allowed(owner) || !available()) {
+                    return { output: [{ type: "text" as const, text: "Question could not be displayed. Ask in the normal conversation instead." }], details: { queued: false, question: data?.question ?? "" } };
                 }
-
+                const sessionId = encodeSessionId(owner, await ctx.sessions.resolveSessionScopeId(api, api.conversationId, context));
+                const panel: QuestionPanel = { ...data, id: randomUUID(), sessionId };
+                const row: Pending = { ...panel, owner, branch: String(api.conversationId), state: "pending" };
+                try {
+                    await api.commit(async tx => {
+                        await tx.appendEntry(api.conversationId, { kind: KIND, data: JSON.parse(JSON.stringify(panel)) });
+                    }, context);
+                    panels.delete(sessionId);
+                    panels.set(sessionId, row);
+                    if (panels.size > 2048) panels.delete(panels.keys().next().value!);
+                } catch (error) {
+                    ctx.log.warn(`[question] panel append failed: ${error instanceof Error ? error.message : String(error)}`);
+                    return { output: [{ type: "text" as const, text: "Question could not be displayed. Ask in the normal conversation instead." }], details: { queued: false, question: data.question } };
+                }
                 return {
-                    output: [{ type: "text" as const, text: "Question queued. Wait for the user's question.submit event before continuing." }],
-                    details: { queued: data !== null, question },
+                    output: [{ type: "text" as const, text: "Question queued. Wait for the user's answer before continuing." }],
+                    details: { queued: true, question: data.question },
                     control: { terminate: true },
                 };
             },
         }],
     });
-
+    ctx.onDispose(() => panels.clear());
     return {
         extension,
         contributions: {
-            displayableKinds: ["question-render"],
-            interactiveTools: { [ASK_QUESTION_TOOL_NAME]: "问题" },
+            displayableKinds: [KIND],
+            interactiveTools: { [ASK_QUESTION_TOOL_NAME]: "提问" },
             toolCapabilities: { "interactive-single-choice": [ASK_QUESTION_TOOL_NAME] },
+            eventNames: ["ext.question_state"],
         },
-        hooks: {
-            "session.delete": ({ sessionId }) => {
-                surfaces.delete(sessionId);
-                ctx.events.clearA2uiActionsBySession(sessionId);
-            },
-        },
+        server: { mountRoutes(app, basePath) { app.route(basePath, routes); } },
+        hooks: { "session.delete": ({ sessionId }) => { panels.delete(sessionId); } },
     };
 }

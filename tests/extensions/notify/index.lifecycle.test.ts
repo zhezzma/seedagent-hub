@@ -40,7 +40,7 @@ function setup() {
                 getSessionDetail: sessionDetail,
                 postCustomMessage,
                 isInteractiveHang: (entries: Array<{ kind?: string }>) =>
-                    entries.some((e) => e.kind === "question-render" || e.kind === "questionnaire-render"),
+                    entries.some((e) => e.kind === "question:panel" || e.kind === "questionnaire:panel"),
             },
             events: {
                 broadcastNotification,
@@ -176,7 +176,7 @@ describe("notify 扩展（v16 activate 契约）", () => {
                 content: [{ type: "toolCall", id: "call_ask", name: "ask_question", arguments: { question: "采用哪个方案？" } }],
             }),
             messageEntry({ role: "toolResult", toolCallId: "call_ask", toolName: "ask_question", content: [{ type: "text", text: "Question queued." }], isError: false }),
-            customEntry("question-render"),
+            customEntry("question:panel"),
         );
 
         h.emitEvent({ type: "run_end" });

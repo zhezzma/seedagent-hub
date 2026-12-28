@@ -1,5 +1,5 @@
 /**
- * permission-gate 设置 REST 路由（替换原 A2UI settings-form.ts）：
+ * permission-gate 设置 REST 路由：
  * 每 agent 独立的四面三态策略编辑。
  *
  * 严格无状态实现：不在进程级单例闭包中持有 failedAgents / loadedPolicies 等可变状态，

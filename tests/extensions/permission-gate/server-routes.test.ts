@@ -163,7 +163,7 @@ describe("chat.prompt.body hook 接线（/chat 随消息体消费扩展自有字
     it("body.permissionMode → 落账所选档", async () => {
         const activation = activate(createMockExtensionContext({
             id: "permission-gate",
-            overrides: { sessions: sessionsMock },
+            overrides: { sessions: sessionsMock, onDispose: () => () => {} },
         }));
         await activation.hooks!["chat.prompt.body"]!({ sessionId: "test-agent-42", agentId: "test-agent", body: { permissionMode: "full" } } as never);
         expect(store.modeDoc).toEqual({ mode: "full" });
@@ -172,7 +172,7 @@ describe("chat.prompt.body hook 接线（/chat 随消息体消费扩展自有字
     it("无 permissionMode 字段 → no-op；非法档位 → 不落账", async () => {
         const activation = activate(createMockExtensionContext({
             id: "permission-gate",
-            overrides: { sessions: sessionsMock },
+            overrides: { sessions: sessionsMock, onDispose: () => () => {} },
         }));
         await activation.hooks!["chat.prompt.body"]!({ sessionId: "test-agent-42", agentId: "test-agent", body: {} } as never);
         expect(store.modeDoc).toBeUndefined();

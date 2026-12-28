@@ -19,6 +19,14 @@
     ],
     "views": [
       {
+        "id": "permission-panel",
+        "slot": "message-block",
+        "mode": "bundle",
+        "match": {"customTypes": ["permission-gate:request"]},
+        "src": "./ui-src/permission-panel.ts",
+        "entry": "./ui/permission-panel.mjs"
+      },
+      {
         "id": "permission-toggle",
         "slot": "chat-input-action",
         "mode": "bundle",

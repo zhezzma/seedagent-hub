@@ -12,7 +12,7 @@ import {
 
 describe("permission-gate routes resolveScopeTargets", () => {
     it("extracts sessionId from /:sessionId/mode and ignores unrelated paths", async () => {
-        const activation = activate(createMockExtensionContext({ id: "permission-gate" }));
+        const activation = activate(createMockExtensionContext({ id: "permission-gate", overrides: { onDispose: () => () => {} } }));
         expect(activation.server?.resolveScopeTargets).toBeTypeOf("function");
         const resolve = activation.server!.resolveScopeTargets!;
 

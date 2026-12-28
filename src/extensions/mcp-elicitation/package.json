@@ -1,0 +1,20 @@
+{
+  "name": "mcp-elicitation",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "MCP 用户输入请求的独立表单界面",
+  "engines": { "seedagent": "^1.0.0" },
+  "pi": {
+    "id": "mcp-elicitation",
+    "name": "MCP 用户输入",
+    "category": "utilities",
+    "views": [{
+      "id": "elicitation",
+      "slot": "message-block",
+      "mode": "bundle",
+      "match": { "customTypes": ["mcp:elicitation"] },
+      "src": "./ui-src/elicitation.ts",
+      "entry": "./ui/elicitation.mjs"
+    }]
+  }
+}

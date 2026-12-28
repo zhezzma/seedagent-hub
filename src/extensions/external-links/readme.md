@@ -18,5 +18,4 @@
 - 每条链接一张卡片：卡片上「删除」按钮**即时生效**（rpc deleteLink）；
   名称/URL 可内联编辑，点底部「保存」统一落盘（同 URL 保留原 id/createdAt）
 - 校验与上限：http(s) 闸门、最多 100 条、名称 100 字符、URL 2048 字符（拒收非截断）
-- 即时刷新机制：rpc 响应携带 `updateComponents + updateDataModel(root)` 回推整棵新表单，
-  客户端 A2UIFormDialog 就地换树换模（协议消息本就存在，弹层从"丢弃告警"改为"就地应用"）
+- 即时刷新机制：扩展设置 Vue 组件通过自己的 REST 路由更新并读取最新列表。

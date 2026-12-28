@@ -161,7 +161,7 @@ src/extensions/subagents/
 ├── routes.ts                   # 扩展路由注册入口（/api/extensions/subagents）
 ├── server-routes.ts            # 子代理轨迹只读 API 与运行配置读写 API
 ├── child-config.ts             # 子代理运行配置（模型/思考档）读写核心（GET/PUT config 路由后端）
-├── settings-form.ts            # 默认扩展集设置表单（全局默认扩展集，a2ui）
+├── ui-src/settings.ts           # 扩展自己的设置视图入口
 ├── extension-mounts.ts         # 动态子代理默认扩展集读写（application.json 扩展配置区块）
 ├── package.json                # 扩展清单（元数据 + pi 入口声明，扩展开关 UI 展示）
 ├── types.ts                    # 共享类型定义

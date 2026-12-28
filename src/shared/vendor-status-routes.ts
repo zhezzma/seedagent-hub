@@ -2,7 +2,7 @@
  * vendor-status-routes.ts — Shared REST controller & Hono route factory for
  * on-demand vendor dependency install / update checking.
  *
- * Replaces legacy A2UI `install-rpc.ts` completely:
+ * Shared vendor installation status routes:
  * - `GET  ${prefix}/status`
  * - `POST ${prefix}/install`
  * - `POST ${prefix}/check-update`

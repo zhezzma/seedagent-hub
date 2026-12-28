@@ -1,5 +1,5 @@
 /**
- * key-rotator 设置 REST 路由（替换原 A2UI settings-form.ts）：
+ * key-rotator 设置 REST 路由：
  * - GET /settings：返回可轮询 provider 列表、损坏/不可读标记、配置上限与脱敏 key 状态
  * - PUT /settings：校验并保存（保留损坏保护锁、models.json 不可读 fail-closed 锁、
  *   陈旧清理、不可见字符清洗、禁止 `!` 命令式 key、按 key 值合并保留禁用状态）

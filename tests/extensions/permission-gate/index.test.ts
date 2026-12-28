@@ -1,23 +1,42 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PERMISSION_BLOCK_KIND, PERMISSION_BLOCK_ENTRY } from "@/extensions/permission-gate/render.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { activate, extension } from "@/extensions/permission-gate/index.js";
-import { cleanupPermissionSession } from "@/extensions/permission-gate/pending.js";
+import { cleanupPermissionSession, handlePermissionSubmit, permissionStatus } from "@/extensions/permission-gate/pending.js";
 import { PermissionPolicy, SessionApprovals } from "@/extensions/permission-gate/policy.js";
 import { PermissionModeDoc } from "@/extensions/permission-gate/mode.js";
 import { createMockExtensionContext } from "../../helpers/mock-ctx.js";
 
 const opsState = {
-    posted: [] as Array<{ agentId: string; conversationId: number; kind: string; data: string }>,
+    posted: [] as Array<{ agentId: string; conversationId: number; kind: string; data: any }>,
     approvals: [] as string[],
     identity: { agentId: "test-agent" } as { agentId: string } | undefined,
     identityError: false,
     postCustomEntryError: false,
 };
-const handlers = new Map<string, { sessionKey: string; onAction: (p: any) => Promise<any[]> }>();
+let bundleDir = "";
+let available = true;
+let disabled = false;
+let dispose = () => {};
 
 function setup() {
+    bundleDir = mkdtempSync(join(tmpdir(), "permission-gate-view-"));
+    mkdirSync(join(bundleDir, "ui"));
+    writeFileSync(join(bundleDir, PERMISSION_BLOCK_ENTRY), "// fake built bundle for view availability checks");
     const ctx = createMockExtensionContext({
         id: "permission-gate",
         overrides: {
+            onDispose: (fn: () => void) => { dispose = fn; return () => {}; },
+            paths: { extDir: bundleDir },
+            agents: {
+                isExtensionDisabled: () => disabled,
+                getExtensionCatalogGlobal: () => available ? [{
+                    id: "permission-gate", views: [{ slot: "message-block", mode: "bundle", entry: PERMISSION_BLOCK_ENTRY,
+                        match: { customTypes: [PERMISSION_BLOCK_KIND] } }],
+                }] : [],
+            },
             log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), agent: vi.fn(), task: vi.fn() },
             sessions: {
                 postCustomEntry: vi.fn(async (agentId: string, conversationId: number, kind: string, data: string) => {
@@ -32,17 +51,6 @@ function setup() {
                     if (opsState.identityError) throw new Error("identity gone");
                     return opsState.identity?.agentId;
                 }),
-            },
-            events: {
-                onA2uiAction: (surfaceId: string, handler: any) => {
-                    handlers.set(surfaceId, handler);
-                    return () => { handlers.delete(surfaceId); };
-                },
-                clearA2uiActionsBySession: (sessionKey: string) => {
-                    for (const [id, h] of handlers.entries()) {
-                        if (h.sessionKey === sessionKey) handlers.delete(id);
-                    }
-                },
             },
         },
     });
@@ -93,29 +101,24 @@ async function flushMicrotasks(rounds = 40): Promise<void> {
     for (let i = 0; i < rounds; i += 1) await Promise.resolve();
 }
 
-async function submitFirstPanel(decision: string, note?: string): Promise<void> {
-    const surfaceId = /"surfaceId":"([^"]+)"/.exec(opsState.posted[0]!.data)![1]!;
-    const handler = handlers.get(surfaceId);
-    expect(handler).toBeDefined();
-    await handler!.onAction({
-        action: { name: "permission.submit", surfaceId, sourceComponentId: "btn", timestamp: "", context: { decision } },
-        surfaces: note !== undefined ? { [surfaceId]: { note } } : {},
-    });
+async function submitFirstPanel(decision: "allow-once" | "allow-session" | "deny" | "cancel", note?: string): Promise<void> {
+    const { requestId, sessionId } = opsState.posted[0]!.data;
+    expect(permissionStatus(sessionId, requestId).pending).toBe(true);
+    await handlePermissionSubmit(sessionId, requestId, decision, note);
 }
-
 beforeEach(() => {
     opsState.posted.length = 0;
     opsState.approvals = [];
     opsState.identity = { agentId: "test-agent" };
     opsState.identityError = false;
     opsState.postCustomEntryError = false;
-    handlers.clear();
+    available = true; disabled = false;
     setup();
 });
 
 afterEach(() => {
     cleanupPermissionSession("test-agent-42");
-    handlers.clear();
+    dispose(); rmSync(bundleDir, { recursive: true, force: true });
 });
 
 describe("直通面", () => {
@@ -137,17 +140,14 @@ describe("直通面", () => {
 });
 
 describe("ask：面板渲染与提交", () => {
-    it("sudo rm -rf build/ → permission-render 面板；allow-once → 放行", async () => {
+    it("sudo rm -rf build/ → permission-gate:request 面板；allow-once → 放行", async () => {
         const pending = fireBeforeTool(toolCall("bash", { command: "sudo rm -rf build/" }));
         await flushMicrotasks();
         expect(opsState.posted).toHaveLength(1);
         const post = opsState.posted[0]!;
-        expect(post).toMatchObject({ agentId: "test-agent", conversationId: 42, kind: "permission-render" });
-        expect(post.data).toContain("sudo rm -rf build/");
-        expect(post.data).toContain("sudo * → 询问");
-        expect(post.data).toContain('"decision":"allow-once"');
-        expect(post.data).toContain('"decision":"allow-session"');
-        expect(post.data).toContain('"decision":"deny"');
+        expect(post).toMatchObject({ agentId: "test-agent", conversationId: 42, kind: PERMISSION_BLOCK_KIND });
+        expect(post.data.subject).toBe("sudo rm -rf build/");
+        expect(post.data.rules).toContain("sudo * → 询问");
         await submitFirstPanel("allow-once");
         expect(await pending).toBeUndefined();
     });
@@ -234,7 +234,7 @@ describe("deny / fail-closed / 护栏", () => {
     it("postCustomEntry 抛错 → block（渲染失败按拒绝）", async () => {
         opsState.postCustomEntryError = true;
         const result = await fireBeforeTool(toolCall("bash", { command: "sudo rm -rf x" }));
-        expect(result).toEqual({ block: "权限面板渲染失败，按拒绝处理。" });
+        expect(result).toEqual({ block: "权限审批面板发布失败，操作未执行。" });
     });
 });
 
@@ -252,7 +252,7 @@ describe("写/读面裁决与会话模式叠加", () => {
         const pending = fireBeforeTool(toolCall("write", { path: "app/.env" }), { policy });
         await flushMicrotasks();
         expect(opsState.posted).toHaveLength(1);
-        expect(opsState.posted[0]!.data).toContain("app/.env");
+        expect(JSON.stringify(opsState.posted[0]!.data)).toContain("app/.env");
         await submitFirstPanel("allow-once");
         expect(await pending).toBeUndefined();
 
@@ -279,9 +279,9 @@ describe("terminal permission hook integration", () => {
             { approvals: ["delete:sudo *"] });
         await flushMicrotasks();
         expect(opsState.posted).toHaveLength(1);
-        expect(opsState.posted[0]!.data).toContain("terminal_send");
-        expect(opsState.posted[0]!.data).toContain("任意终端 shell 能力");
-        expect(opsState.posted[0]!.data).not.toContain("synthetic-private-password");
+        expect(JSON.stringify(opsState.posted[0]!.data)).toContain("terminal_send");
+        expect(JSON.stringify(opsState.posted[0]!.data)).toContain("任意终端 shell 能力");
+        expect(JSON.stringify(opsState.posted[0]!.data)).not.toContain("synthetic-private-password");
         await submitFirstPanel("allow-once");
         expect(await pending).toBeUndefined();
     });
@@ -301,9 +301,9 @@ describe("Agent communication permission hook integration", () => {
         });
         await flushMicrotasks();
         expect(opsState.posted).toHaveLength(1);
-        expect(opsState.posted[0]!.data).toContain("other-agent");
-        expect(opsState.posted[0]!.data).toContain("跨智能体委派能力");
-        expect(opsState.posted[0]!.data).not.toContain("synthetic-private-credential");
+        expect(JSON.stringify(opsState.posted[0]!.data)).toContain("other-agent");
+        expect(JSON.stringify(opsState.posted[0]!.data)).toContain("跨智能体委派能力");
+        expect(JSON.stringify(opsState.posted[0]!.data)).not.toContain("synthetic-private-credential");
         await submitFirstPanel("allow-once");
         expect(await pending).toBeUndefined();
     });
@@ -323,9 +323,9 @@ describe("Agent history permission hook integration", () => {
         });
         await flushMicrotasks();
         expect(opsState.posted).toHaveLength(1);
-        expect(opsState.posted[0]!.data).toContain("other-agent");
-        expect(opsState.posted[0]!.data).toContain("各目标授权和拒绝规则仍生效");
-        expect(opsState.posted[0]!.data).not.toContain("synthetic-private-query");
+        expect(JSON.stringify(opsState.posted[0]!.data)).toContain("other-agent");
+        expect(JSON.stringify(opsState.posted[0]!.data)).toContain("各目标授权和拒绝规则仍生效");
+        expect(JSON.stringify(opsState.posted[0]!.data)).not.toContain("synthetic-private-query");
         await submitFirstPanel("allow-once");
         expect(await pending).toBeUndefined();
     });
@@ -338,9 +338,35 @@ describe("capability document read permission hook", () => {
         const pending = fireBeforeTool(toolCall("capability_read", {kind:"skill",id:"../synthetic-private-path"}), { policy });
         await flushMicrotasks();
         expect(opsState.posted).toHaveLength(1);
-        expect(opsState.posted[0]!.data).toContain("capability_read skill");
-        expect(opsState.posted[0]!.data).not.toContain("synthetic-private-path");
+        expect(JSON.stringify(opsState.posted[0]!.data)).toContain("capability_read skill");
+        expect(JSON.stringify(opsState.posted[0]!.data)).not.toContain("synthetic-private-path");
         await submitFirstPanel("allow-once");
         expect(await pending).toBeUndefined();
+    });
+});
+describe("message block availability", () => {
+    it("does not publish or suspend when the view is absent", async () => {
+        available = false;
+        const outcome = await fireBeforeTool(toolCall("bash", { command: "sudo true" }));
+        expect(outcome).toMatchObject({ block: expect.stringContaining("不可用") });
+        expect(opsState.posted).toHaveLength(0);
+    });
+    it("rejects a pending request when the view becomes unavailable", async () => {
+        vi.useFakeTimers();
+        try {
+            const pending = fireBeforeTool(toolCall("bash", { command: "sudo true" }));
+            await flushMicrotasks();
+            expect(opsState.posted).toHaveLength(1);
+            disabled = true;
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(await pending).toMatchObject({ block: expect.any(String) });
+        } finally { vi.useRealTimers(); }
+    });
+    it("cancels pending approval on extension disposal", async () => {
+        const pending = fireBeforeTool(toolCall("bash", { command: "sudo true" }));
+        await flushMicrotasks();
+        expect(opsState.posted).toHaveLength(1);
+        dispose();
+        expect(await pending).toMatchObject({ block: expect.any(String) });
     });
 });

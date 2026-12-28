@@ -2,22 +2,28 @@
  * questionnaire 扩展（pi-durable 契约）——机制映射镜像 question：
  * 「control.terminate 工具 + execute 内 appendEntry 渲染 + steer 提交」。
  */
-import { defineExtension, type Extension } from "@earendil-works/pi-durable";
+import { defineExtension, type Extension, type ConversationId, type Harness } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
 import {
-    A2UI_VERSION,
-    encodeSessionId,
-    resolveSurfaceId,
+    reply, fail,
+    encodeSessionId, agentIdForSession,
+
     type ExtensionActivation,
     type ExtensionContext,
 } from "@seedagent/sdk";
 import {
-    renderQuestionnaireToA2UI,
+
     type QuestionnaireData,
     type QuestionnaireOption,
     type QuestionnaireQuestion,
     type QuestionnaireQuestionType,
-} from "./render.js";
+    type QuestionnairePanel,
+} from "./types.js";
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { Hono, type Context as RouteContext } from "hono";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 
 const SHOW_QUESTIONNAIRE_TOOL_NAME = "show_questionnaire";
 
@@ -105,7 +111,7 @@ function normalizeQuestionnaireData(value: unknown): QuestionnaireData | null {
     const questions = input.questions
         .map(normalizeQuestion)
         .filter((question): question is QuestionnaireQuestion => question !== null);
-    if (questions.length === 0) return null;
+    if (questions.length === 0 || questions.length > 200 || new Set(questions.map(q => q.id)).size !== questions.length || questions.some(q => ["__proto__", "constructor", "prototype"].includes(q.id))) return null;
 
     const data: QuestionnaireData = { title: input.title, questions };
     if (typeof input.summaryText === "string") {
@@ -123,69 +129,165 @@ function isFreshQuestionnaire(data: QuestionnaireData | null): boolean {
     return data.questions.every((question) => !question.result || question.result.trim() === "");
 }
 
-const QUESTIONNAIRE_DISPLAY_LABEL = { zh: "问卷提交", en: "Questionnaire Submitted" } as const;
+const SHOW_QUESTIONNAIRE_GUIDELINES = [
+    "Use show_questionnaire when the user needs to answer multiple questions at once.",
+    "Never call show_questionnaire more than once in the same assistant turn. Do not issue parallel or sequential show_questionnaire calls.",
+    "Put all questions for the current turn into one questionnaire call; never split them across multiple calls.",
+    "For a NEW questionnaire, call it as the final action of the turn and wait for the questionnaire submission before continuing.",
+    "On new questionnaires leave each result empty and submitted false/omitted.",
+    "After the user submits, re-call show_questionnaire with the same questions plus each result filled and submitted=true to grade in place. The backfill call does not end your turn: after it returns, continue normally (summarize the results, proceed with the task). Never wait for another questionnaire submission after backfilling — it will not come.",
+    "Do not print the questionnaire JSON in normal assistant text; it belongs in the tool call.",
+];
+const SHOW_QUESTIONNAIRE_DESCRIPTION = [
+    "生成或回填一份交互式问卷。每个 assistant 回合最多调用一次，当前需要询问的所有问题必须放进同一份问卷。工具参数是结构化 JSON，不写入文件。出新卷时 result 留空；用户提交后用同一工具回写每题 result/summaryText 并置 submitted=true，会就地回填到原面板。回填调用不会结束回合：工具返回后正常继续（总结判分、推进任务），不要再等 用户提交。",
+    ...SHOW_QUESTIONNAIRE_GUIDELINES.map((g, i) => `${i + 1}. ${g}`),
+].join("\n");
 
-function buildQuestionnaireSubmitEvent(answers: Record<string, string | string[]>): string {
-    return `/a2ui-event ${JSON.stringify({
-        action: { name: "questionnaire.submit", displayLabel: QUESTIONNAIRE_DISPLAY_LABEL },
-        data: { answers },
-    })}`;
-}
+const KIND = "questionnaire:panel";
+const RECEIPT = "questionnaire:submitted";
+const GRADE = "questionnaire:graded";
+type Answers = Record<string, string | string[]>;
+type Pending = QuestionnairePanel & { owner: string; branch: string; state: "pending" | "submitting" | "submitted" | "graded"; answers?: Answers; grade?: QuestionnaireData };
 
-const ANSWER_VALUE_MAX_LENGTH = 4000;
-const ANSWER_MAX_COUNT = 200;
-
-function extractAnswers(snapshot: Record<string, unknown> | undefined): Record<string, string | string[]> {
-    const answers: Record<string, string | string[]> = {};
-    const raw = snapshot?.answers;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return answers;
-    for (const [key, value] of Object.entries(raw as Record<string, unknown>).slice(0, ANSWER_MAX_COUNT)) {
-        if (key === "__proto__" || key === "constructor") continue;
-        if (typeof value === "string") {
-            answers[key] = value.slice(0, ANSWER_VALUE_MAX_LENGTH);
-        } else if (Array.isArray(value) && value.every((item) => typeof item === "string")) {
-            answers[key] = value.map((item) => item.slice(0, ANSWER_VALUE_MAX_LENGTH));
+function readAnswers(value: unknown, questions: QuestionnaireQuestion[]): Answers | undefined {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const raw = value as Record<string, unknown>, answers: Answers = Object.create(null);
+    for (const q of questions) {
+        if (q.id === "__proto__" || q.id === "constructor" || q.id === "prototype") return;
+        const answer = raw[q.id];
+        if (q.type === "fill" || q.type === "essay") {
+            if (answer !== undefined && typeof answer !== "string") return;
+            answers[q.id] = typeof answer === "string" ? answer.slice(0, 4000) : "";
+        } else {
+            const values = answer === undefined ? [] : Array.isArray(answer) ? answer : [answer];
+            if (values.length > 200 || (q.type !== "multi" && values.length > 1) || !values.every(v => typeof v === "string" && q.options?.some(o => o.value === v))) return;
+            answers[q.id] = [...new Set(values as string[])];
         }
     }
     return answers;
 }
 
-const SHOW_QUESTIONNAIRE_GUIDELINES = [
-    "Use show_questionnaire when the user needs to answer multiple questions at once.",
-    "Never call show_questionnaire more than once in the same assistant turn. Do not issue parallel or sequential show_questionnaire calls.",
-    "Put all questions for the current turn into one questionnaire call; never split them across multiple calls.",
-    "For a NEW questionnaire, call it as the final action of the turn and wait for the questionnaire.submit event before continuing.",
-    "On new questionnaires leave each result empty and submitted false/omitted.",
-    "After the user submits, re-call show_questionnaire with the same questions plus each result filled and submitted=true to grade in place. The backfill call does not end your turn: after it returns, continue normally (summarize the results, proceed with the task). Never wait for another questionnaire.submit after backfilling — it will not come.",
-    "Do not print the questionnaire JSON in normal assistant text; it belongs in the tool call.",
-];
-const SHOW_QUESTIONNAIRE_DESCRIPTION = [
-    "生成或回填一份交互式问卷。每个 assistant 回合最多调用一次，当前需要询问的所有问题必须放进同一份问卷。工具参数是结构化 JSON，不写入文件。出新卷时 result 留空；用户提交后用同一工具回写每题 result/summaryText 并置 submitted=true，会就地回填到原面板。回填调用不会结束回合：工具返回后正常继续（总结判分、推进任务），不要再等 questionnaire.submit。",
-    ...SHOW_QUESTIONNAIRE_GUIDELINES.map((g, i) => `${i + 1}. ${g}`),
-].join("\n");
-
 export function activate(ctx: ExtensionContext): ExtensionActivation {
-    const surfaces = new Map<string, string>();
-
-    function registerQuestionnaireActionHandler(sessionKey: string, surfaceId: string): void {
-        ctx.events.onA2uiAction(surfaceId, {
-            sessionKey,
-            async onAction(payload) {
-                if (payload.action.name !== "questionnaire.submit") return [];
-                try {
-                    await ctx.sessions.ensure(sessionKey);
-                    await ctx.sessions.steer(
-                        sessionKey,
-                        buildQuestionnaireSubmitEvent(extractAnswers(payload.surfaces[surfaceId])),
-                    );
-                } catch (error) {
-                    ctx.log.warn(`[questionnaire] submit steer failed: ${error instanceof Error ? error.message : String(error)}`);
-                    return [{ version: A2UI_VERSION, updateDataModel: { surfaceId, path: "/submitted", value: false } }];
+    const panels = new Map<string, Pending>();
+    const allowed = (owner: string) => !ctx.agents.isExtensionDisabled(ctx.id) && !ctx.agents.isExtensionDisabled(ctx.id, owner);
+    const available = () => {
+        const own = ctx.agents.getExtensionCatalogGlobal().find(item => item.id === ctx.id);
+        return own?.views.some(view => view.slot === "message-block" && view.match?.customTypes?.includes(KIND) && !!view.entry && existsSync(join(own.dirPath, view.entry)));
+    };
+    const authenticated = (c: RouteContext) => {
+        const principal = ctx.host.authPrincipal(c.req.raw);
+        return Boolean(principal && ctx.host.isAuthPrincipalActive(principal));
+    };
+    const current = (c: RouteContext) => {
+        const session = c.req.query("sessionId");
+        const row = session ? panels.get(session) : undefined;
+        return row?.id === c.req.param("id") ? row : undefined;
+    };
+    const matchesCard = async (row: Pending, harness: Harness, branch: ConversationId, pending = false) => {
+        if (String(branch) !== row.branch) return false;
+        const conversation = await harness.conversation(branch, BACKGROUND_CONTEXT);
+        if (!conversation) return false;
+        let cursor: Parameters<typeof conversation.entries>[2];
+        do {
+            const page = await conversation.entries({}, 100, cursor, BACKGROUND_CONTEXT);
+            for (const entry of page.items) {
+                if (entry.kind === "pi.reset" || (pending && (entry.kind === "pi.user" || (entry.kind === "seed.message" && entry.data && typeof entry.data === "object" && !Array.isArray(entry.data) && entry.data.role === "user")))) return false;
+                if (entry.kind === KIND && entry.data && typeof entry.data === "object" && !Array.isArray(entry.data)) {
+                    const card = entry.data as Record<string, unknown>;
+                    if (card.id === row.id && card.sessionId === row.sessionId) return true;
                 }
-                return [{ version: A2UI_VERSION, updateDataModel: { surfaceId, path: "/submitted", value: true } }];
-            },
+            }
+            cursor = page.next;
+        } while (cursor !== undefined);
+        return false;
+    };
+    const docked = (row: Pending) => ctx.sessions.withDockedBranchDocs(row.sessionId, (harness, branch) => matchesCard(row, harness, branch));
+    const payload = (row: Pending) => ({
+        state: row.state,
+        answers: row.state === "submitted" || row.state === "graded" ? row.answers : undefined,
+        grade: row.grade,
+    });
+
+    // Existing session transcript is authoritative for completed cards after restart.
+    // Read only the requested card's own status/grade entries on the docked branch.
+    async function historical(sessionId: string, id: string) {
+        return ctx.sessions.withDockedBranchDocs(sessionId, async (harness, branch) => {
+            const conversation = await harness.conversation(branch, BACKGROUND_CONTEXT);
+            if (!conversation) return;
+            let cursor: Parameters<typeof conversation.entries>[2];
+            let grade: QuestionnaireData | undefined, answers: Answers | undefined;
+            do {
+                const page = await conversation.entries({}, 100, cursor, BACKGROUND_CONTEXT);
+                for (const entry of page.items) {
+                    if (entry.kind === "pi.reset") return;
+                    if (!entry.data || typeof entry.data !== "object" || Array.isArray(entry.data)) continue;
+                    const record = entry.data as Record<string, unknown>;
+                    if (record.id !== id) continue;
+                    if (entry.kind === GRADE && !grade) { grade = record.grade as QuestionnaireData; answers ??= record.answers as Answers; }
+                    if (entry.kind === RECEIPT && !answers) answers = record.answers as Answers;
+                    if (entry.kind === KIND && record.sessionId === sessionId) {
+                        return { state: grade ? "graded" : answers ? "submitted" : "closed", grade, answers };
+                    }
+                }
+                cursor = page.next;
+            } while (cursor !== undefined);
         });
     }
+
+    const routes = new Hono();
+    routes.get("/panels/:id", async c => {
+        if (!authenticated(c)) return fail(c, "Unauthorized", 403);
+        const sessionId = c.req.query("sessionId") ?? "";
+        const owner = agentIdForSession(sessionId);
+        if (!owner || !allowed(owner) || !(await ctx.sessions.exists(sessionId))) return fail(c, "Questionnaire unavailable", 404);
+        const row = current(c);
+        if (row && available() && await docked(row) && authenticated(c) && allowed(row.owner)) return reply(c, payload(row));
+        const found = await historical(sessionId, c.req.param("id"));
+        if (!authenticated(c) || !allowed(owner)) return fail(c, "Questionnaire unavailable", 403);
+        return reply(c, found ?? { state: "closed" });
+    });
+    routes.post("/panels/:id", async c => {
+        if (!authenticated(c)) return fail(c, "Unauthorized", 403);
+        const row = current(c);
+        if (!row || !allowed(row.owner) || !available()) return fail(c, "Questionnaire has closed", 410);
+        if (row.state === "submitted" || row.state === "graded") return reply(c, payload(row));
+        if (row.state !== "pending") return fail(c, "Questionnaire is being submitted", 409);
+        let body: unknown;
+        try { body = await c.req.json(); } catch { return fail(c, "Invalid answers", 400); }
+        const answers = readAnswers((body as {answers?:unknown})?.answers, row.questions);
+        if (!answers) return fail(c, "Invalid answers", 400);
+        if (row.answers && JSON.stringify(row.answers) !== JSON.stringify(answers)) return fail(c, "Retry the original answers", 409);
+        if (current(c) !== row || row.state !== "pending") return fail(c, "Questionnaire has closed", 409);
+        row.state = "submitting";
+        const stale = new Error("Panel has closed");
+        const canSubmit = async (harness: Harness, branch: ConversationId) =>
+            await matchesCard(row, harness, branch, true) && authenticated(c) && allowed(row.owner) && available() && current(c) === row;
+        try {
+            if (!(await ctx.sessions.withDockedBranchDocs(row.sessionId, canSubmit))) throw stale;
+            await ctx.sessions.steer(row.sessionId, `Questionnaire submitted: ${JSON.stringify({ answers })}`, {
+                requestId: `questionnaire:${row.id}`,
+                beforeSubmit: async (harness, branch) => {
+                    if (!(await canSubmit(harness, branch))) throw stale;
+                    // An immediate grading call can address this submitted panel.
+                    row.answers = answers;
+                },
+            });
+            if (!row.grade) row.state = "submitted";
+            try {
+                await ctx.sessions.postCustomEntry(row.owner, Number(row.branch) as ConversationId, RECEIPT, JSON.parse(JSON.stringify({ id: row.id, answers })));
+            } catch (error) {
+                ctx.log.warn(`[questionnaire] receipt append failed: ${String(error)}`);
+            }
+            ctx.events.broadcast({ sessionId: row.sessionId, event: "ext.questionnaire_state", refreshMessages: "always", data: { id: row.id } });
+            return reply(c, payload(row));
+        } catch (error) {
+            if (error === stale) return fail(c, "Panel has closed", 410);
+            ctx.log.warn(`[questionnaire] submit steer failed: ${String(error)}`);
+            return fail(c, "Could not submit questionnaire", 500);
+        } finally {
+            if (row.state === "submitting") row.state = "pending";
+        }
+    });
 
     const extension: Extension = defineExtension({
         name: "questionnaire",
@@ -197,53 +299,47 @@ export function activate(ctx: ExtensionContext): ExtensionActivation {
             async execute(args, api, context) {
                 const data = normalizeQuestionnaireData(args);
                 const title = data?.title ?? "";
-                const fresh = isFreshQuestionnaire(data);
-
-                if (data) {
-                    const owner = await ctx.sessions.readAgentId(api, context);
-                    const sessionId = owner
-                        ? encodeSessionId(owner, await ctx.sessions.resolveSessionScopeId(api, api.conversationId, context))
-                        : "";
-                    const surfaceId = resolveSurfaceId(surfaces, sessionId, fresh);
-                    registerQuestionnaireActionHandler(sessionId, surfaceId);
-                    try {
-                        await api.commit(async (tx) => {
-                            await tx.appendEntry(api.conversationId, {
-                                kind: "questionnaire-render",
-                                data: renderQuestionnaireToA2UI(data, surfaceId),
-                            });
-                        }, context);
-                    } catch (error) {
-                        ctx.log.warn(`[questionnaire] render append failed: ${error instanceof Error ? error.message : String(error)}`);
-                    }
-                }
-
-                if (data && !fresh) {
-                    return {
-                        output: [{ type: "text" as const, text: "Questionnaire graded and updated in place. Do not wait for another questionnaire.submit — it will not come. Continue and finish your turn normally (summarize the results, proceed with the task)." }],
-                        details: { queued: false, graded: true, title },
+                const owner = await ctx.sessions.readAgentId(api, context);
+                const unavailable = () => ({ output: [{ type: "text" as const, text: "Questionnaire panel unavailable. Continue in the normal conversation." }], details: { queued: false, graded: false, title } });
+                if (!data || !owner || !allowed(owner) || !available()) return unavailable();
+                const sessionId = encodeSessionId(owner, await ctx.sessions.resolveSessionScopeId(api, api.conversationId, context));
+                if (!isFreshQuestionnaire(data)) {
+                    const row = panels.get(sessionId);
+                    if (!row || row.branch !== String(api.conversationId) || !row.answers || (row.state !== "submitted" && row.state !== "submitting" && row.state !== "graded")) return unavailable();
+                    // Do not replace questions or available options during grading.
+                    const grade: QuestionnaireData = {
+                        title: row.title, submitted: true, summaryText: data.summaryText,
+                        questions: row.questions.map(q => ({ ...q, result: data.questions.find(item => item.id === q.id)?.result ?? "" })),
                     };
+                    try {
+                        await api.commit(async tx => {
+                            await tx.appendEntry(api.conversationId, { kind: GRADE, data: JSON.parse(JSON.stringify({ id: row.id, grade, answers: row.answers })) });
+                        }, context);
+                        row.grade = grade; row.state = "graded";
+                        ctx.events.broadcast({ sessionId, event: "ext.questionnaire_state", refreshMessages: "always", data: { id: row.id } });
+                    } catch (error) { ctx.log.warn(`[questionnaire] grade append failed: ${String(error)}`); return unavailable(); }
+                    return { output: [{ type: "text" as const, text: "Questionnaire graded and updated in place. Do not wait for another submission; continue normally." }], details: { queued: false, graded: true, title } };
                 }
-                return {
-                    output: [{ type: "text" as const, text: "Questionnaire queued. Wait for the user's questionnaire.submit event before continuing." }],
-                    details: { queued: true, graded: false, title },
-                    control: { terminate: true },
-                };
+                const panel: QuestionnairePanel = { ...data, id: randomUUID(), sessionId };
+                const row: Pending = { ...panel, owner, branch: String(api.conversationId), state: "pending" };
+                try {
+                    await api.commit(async tx => { await tx.appendEntry(api.conversationId, { kind: KIND, data: JSON.parse(JSON.stringify(panel)) }); }, context);
+                    panels.delete(sessionId); panels.set(sessionId, row);
+                    if (panels.size > 2048) panels.delete(panels.keys().next().value!);
+                } catch (error) { ctx.log.warn(`[questionnaire] panel append failed: ${String(error)}`); return unavailable(); }
+                return { output: [{type:"text" as const,text:"Questionnaire queued. Wait for the user's submission before continuing."}], details:{queued:true,graded:false,title}, control:{terminate:true} };
             },
         }],
     });
-
+    ctx.onDispose(() => panels.clear());
     return {
         extension,
         contributions: {
-            displayableKinds: ["questionnaire-render"],
+            displayableKinds: [KIND],
+            eventNames: ["ext.questionnaire_state"],
             interactiveTools: { [SHOW_QUESTIONNAIRE_TOOL_NAME]: "问卷" },
         },
-        hooks: {
-            "session.delete": ({ sessionId }) => {
-                surfaces.delete(sessionId);
-                ctx.events.clearA2uiActionsBySession(sessionId);
-            },
-        },
+        server: { mountRoutes(app, basePath) { app.route(basePath, routes); } },
+        hooks: { "session.delete": ({ sessionId }) => { panels.delete(sessionId); } },
     };
 }

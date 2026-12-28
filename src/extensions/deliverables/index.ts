@@ -25,7 +25,7 @@
  *   mode=commit；deleted 候选同样过 pre-state 门）。
  *
  * 汇报通道：active.postCustomMessage("deliverables", {files, summary})
- * （notify/question-render 先例；前端 DeliverablesPanel 点击 openDiff/openFile）。
+ * （notify/question:panel 先例；前端 DeliverablesPanel 点击 openDiff/openFile）。
  *
  * 已知边界（readme 详述）：.gitignore 区域只报不打 diff；轮内改回原样不报；
  * 脚本间接产出（拼接文件名/深链写盘/nohup 延迟写盘）不再反向兜底 → 漏报

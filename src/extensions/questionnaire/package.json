@@ -16,6 +16,7 @@
     ],
     "extensions": [
       "./index.ts"
-    ]
+    ],
+    "views": [{"id":"questionnaire-panel","slot":"message-block","mode":"bundle","match":{"customTypes":["questionnaire:panel"]},"src":"./ui-src/panel.ts","entry":"./ui/panel.mjs"}]
   }
 }
