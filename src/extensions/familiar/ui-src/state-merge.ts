@@ -1,9 +1,9 @@
 import type { FamiliarStatePayload } from "../types.js";
 
-/** Existing healthy session only: pending retirement must run through ensure() to retry cleanup. */
+/** Only an existing healthy dedicated session may be opened directly. */
 export function getExistingFamiliarRoute(data: FamiliarStatePayload | null): string | undefined {
-    if (!data?.initialized || data.boundAgentMissing || !data.sessionExists
-        || !data.config.sessionId || data.config.pendingRetirement) return undefined;
+    if (!data?.initialized || data.boundAgentMissing || data.needsModel || !data.sessionExists
+        || !data.config.sessionId || data.legacyBinding) return undefined;
     return `/chat/${encodeURIComponent(data.config.sessionId)}`;
 }
 
@@ -23,8 +23,8 @@ export function mergeFamiliarState(previous: FamiliarStatePayload | null, incomi
             initialized: previous.initialized,
             sessionExists: previous.sessionExists,
             boundAgentMissing: previous.boundAgentMissing,
-            agents: previous.agents,
-            rebound: undefined,
+            needsModel: previous.needsModel,
+            legacyBinding: previous.legacyBinding,
         } : {}),
         ...(oldActivities ? {
             rev: previous.rev,

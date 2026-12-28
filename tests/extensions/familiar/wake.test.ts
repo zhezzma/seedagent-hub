@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +8,7 @@ import { fauxProvider, fauxAssistantMessage, fauxText } from "@earendil-works/pi
 import { defineExtension, createRegistry, Harness, type ConversationId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { decodeSessionId, encodeSessionId, SessionBusyError, type ExtensionContext } from "@seedagent/sdk";
+import { rebuildFamiliarSession } from "@/extensions/familiar/session-manager.js";
 import { writeFamiliarConfig } from "@/extensions/familiar/config.js";
 import { setFamiliarContext } from "@/extensions/familiar/ctx.js";
 import { manageFamiliarWake } from "@/extensions/familiar/activity-integration.js";
@@ -52,7 +53,7 @@ describe("familiar native durable wake", () => {
         }, CTX);
         harnessClosed = false;
         rootId = (await harness.root(CTX, { agent: { model: { provider: "faux", modelId: "faux-1" } } })).id;
-        sid = encodeSessionId("agent", rootId);
+        sid = encodeSessionId("familiar", rootId);
         harness.resume();
     }
     beforeEach(async () => {
@@ -67,7 +68,7 @@ describe("familiar native durable wake", () => {
             return { sessionId, submission: await submitted.wait(CTX) };
         });
         info = vi.fn(async () => ({ busy: false }));
-        origin = vi.fn(async () => ({ familiar: { mode: "companion", agentId: "agent" } }));
+        origin = vi.fn(async () => ({ "familiar-dedicated": { mode: "companion", agentId: "familiar" } }));
         hang = vi.fn(() => false);
         changed = vi.fn();
         const testReceipts = new Map<string, any>();
@@ -80,7 +81,7 @@ describe("familiar native durable wake", () => {
         };
         ctx = {
             id: "familiar",
-            agents: { isExtensionDisabled: () => false },
+            agents: { has:()=>true,load:()=>({internal:false,managedBy:"familiar"}),isExtensionDisabled: () => false },
             paths: { dataDir: dir },
             config: { get: () => ({}), update: () => {} },
             sessions: {
@@ -108,7 +109,7 @@ describe("familiar native durable wake", () => {
             log: { warn: vi.fn() },
         } as unknown as ExtensionContext;
         setFamiliarContext(ctx);
-        writeFamiliarConfig({ boundAgentId: "agent", sessionId: sid }, ctx);
+        writeFamiliarConfig({ boundAgentId: "familiar", sessionId: sid }, ctx);
         await startFamiliarWakes(ctx, changed);
     });
     afterEach(async () => {
@@ -127,6 +128,24 @@ describe("familiar native durable wake", () => {
         return (await manageFamiliarWake({ action: "create", title: "Review", prompt: "Review only",
             runAt: new Date(now + 60_000).toISOString(), everyMinutes }, ctx)).at(-1)!;
     }
+    it("does not recover, schedule or execute a stored legacy Agent wake before explicit dedicated start",async()=>{
+        const legacySid=encodeSessionId("legacy",rootId);
+        writeFamiliarConfig({boundAgentId:"legacy",sessionId:legacySid},ctx);
+        const plan={id:"legacy-plan",title:"Previous plan",prompt:"Existing instructions",agentId:"legacy",nextRunAt:now-1,status:"active",createdAt:now-1000,scheduleId:"legacy-schedule",lastRun:{at:now-100,status:"running"}};
+        const path=join(dir,"wake-plans.json");
+        const original=JSON.stringify([plan]);
+        writeFileSync(path,original);
+        await startFamiliarWakes(ctx,changed);
+        await reconcileFamiliarWakes(ctx);
+        expect(await tasks()).toHaveLength(0);
+        expect(()=>applyFamiliarWakeAction({action:"create",title:"New",prompt:"New",runAt:new Date(now+60000).toISOString()},ctx)).toThrow(/dedicated/);
+        const conversation=(await harness.conversation(rootId,CTX))!;
+        await conversation.commit(tx=>tx.createTask(FamiliarWakeTask,{planId:plan.id,scheduleId:plan.scheduleId,sessionId:legacySid},{ownership:{kind:"conversation"},background:true}),CTX);
+        await waitUntil(async()=> (await tasks()).every(t=>t.state.status==="terminal"));
+        expect(prompt).not.toHaveBeenCalled();
+        expect(readFileSync(path,"utf8")).toBe(original);
+    });
+
     it("creates durable background sleeping deadline through plan management and wakes real faux conversation once", async () => {
         const plan = await add();
         await waitUntil(async () => (await tasks()).some(t => t.state.status === "sleeping" && t.state.until === plan.nextRunAt));
@@ -144,6 +163,33 @@ describe("familiar native durable wake", () => {
         expect(readFamiliarWakePlans(ctx)[0]!.status).toBe("completed");
         await waitUntil(async () => (await tasks()).every(t => t.state.status === "terminal"));
     });
+    it("rebuilds the owned root, retires its old durable wake and runs the unchanged plan only on the new root",async()=>{
+        const plan=await add();
+        await waitUntil(async()=> (await tasks()).some(t=>t.state.status==="sleeping"));
+        const oldSid=sid;
+        const originalRoot=rootId;
+        ctx.agents.load = (()=>({internal:false,managedBy:"familiar",defaultProvider:"faux",defaultModel:"faux-1"})) as typeof ctx.agents.load;
+        ctx.sessions.info = async ()=>({origin:{"familiar-dedicated":{mode:"companion",agentId:"familiar"}},busy:false});
+        ctx.sessions.new = async ()=>encodeSessionId("familiar",(await harness.createConversation({ownership:{kind:"ownerless"},agent:{model:{provider:"faux",modelId:"faux-1"}}},CTX)).id);
+        ctx.sessions.setOrigin = async()=>{};
+        ctx.sessions.updateMeta = async()=>undefined;
+        ctx.sessions.delete=vi.fn(async()=>true);
+        const result=await rebuildFamiliarSession(oldSid,ctx);
+        expect(result.previousSessionDeleted).toBe(true);
+        expect(result.sessionId).not.toBe(oldSid);
+        expect(ctx.sessions.delete).toHaveBeenCalledExactlyOnceWith(oldSid);
+        expect(readFamiliarWakePlans(ctx)[0]).toMatchObject({id:plan.id,scheduleId:plan.scheduleId,nextRunAt:plan.nextRunAt,status:"active"});
+        const newId=decodeSessionId(result.sessionId)!.conversationId;
+        await waitUntil(async()=>{
+            const records=await tasks();
+            return records.some(t=>t.conversationId===originalRoot&&t.state.status==="terminal")&&records.some(t=>t.conversationId===newId&&t.state.status==="sleeping");
+        });
+        now=plan.nextRunAt;
+        await waitUntil(()=>readFamiliarWakePlans(ctx)[0]?.lastRun?.status==="triggered");
+        expect(prompt).toHaveBeenCalledTimes(1);
+        expect(prompt.mock.calls[0]?.[0]).toBe(result.sessionId);
+    });
+
     it("keeps a due one-shot wake pending during credential maintenance, then triggers once", async () => {
         const plan = await add();
         await waitUntil(async () => (await tasks()).some(t => t.state.status === "sleeping"));
@@ -292,7 +338,7 @@ describe("familiar native durable wake", () => {
         const plan = await add(10);
         await cancelFamiliarSessionWakeTasks(sid, ctx);
         const replacement = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: "faux", modelId: "faux-1" } } }, CTX);
-        const nextSid = encodeSessionId("agent", replacement.id);
+        const nextSid = encodeSessionId("familiar", replacement.id);
         writeFamiliarConfig({ sessionId: nextSid }, ctx);
         await reconcileFamiliarWakes(ctx);
         now = plan.nextRunAt + 30 * 60_000;
@@ -307,14 +353,14 @@ describe("familiar native durable wake", () => {
         now = plan.nextRunAt;
         await waitUntil(async () => (await tasks()).some(t => t.state.status === "sleeping" && t.state.until > now));
         info.mockResolvedValue({ busy: false });
-        origin.mockResolvedValue({ familiar: { mode: "companion", agentId: "wrong-agent" } });
+        origin.mockResolvedValue({ "familiar-dedicated": { mode: "companion", agentId: "wrong-agent" } });
         now += 60_000;
         await waitUntil(async () => (await tasks()).some(t => t.state.status === "sleeping" && t.state.until > now));
-        origin.mockResolvedValue({ familiar: { mode: "other", agentId: "agent" } });
+        origin.mockResolvedValue({ "familiar-dedicated": { mode: "other", agentId: "familiar" } });
         now += 60_000;
         await waitUntil(async () => (await tasks()).some(t => t.state.status === "sleeping" && t.state.until > now));
         expect(prompt).not.toHaveBeenCalled();
-        origin.mockResolvedValue({ familiar: { mode: "companion", agentId: "agent" } });
+        origin.mockResolvedValue({ "familiar-dedicated": { mode: "companion", agentId: "familiar" } });
         hang.mockReturnValue(true);
         now += 60_000;
         await waitUntil(async () => (await tasks()).some(t => t.state.status === "sleeping" && t.state.until > now));
@@ -353,7 +399,7 @@ describe("familiar native durable wake", () => {
         writeFileSync(join(dir, "wake-plans.json"), JSON.stringify(plans));
         await startFamiliarWakes(ctx);
         expect(readFamiliarWakePlans(ctx)[0]!.lastRun?.status).toBe("failed");
-        pauseFamiliarWakesForAgent("agent", ctx);
+        pauseFamiliarWakesForAgent("familiar", ctx);
         await cancelFamiliarSessionWakeTasks(sid, ctx);
         writeFamiliarConfig({ boundAgentId: "other", sessionId: encodeSessionId("other", rootId) }, ctx);
         now = plan.nextRunAt;

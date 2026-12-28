@@ -2,13 +2,13 @@
  * index.ts — familiar（陪伴精灵）扩展入口（SeedAgent Extension Hub v16 `@seedagent/sdk` 契约）。
  *
  * 架构要点：
- * - 挂靠在用户选定的宿主 Agent 下，作为一条 `hiddenFromListings: true` 的原生隐藏会话，
- *   原生复用该 Agent 的模型、工具、工作区、后台子代理、定时任务、图片附件与语音通话；
+ * - Familiar owns its dedicated Agent and one hidden native session.
+ *   It uses native steering, selected model, tools, background tasks and attachments.
  * - 陪伴精灵的全部自持资产（独立长期记忆、活动进度时间线、文件账本）均落盘在扩展专属目录
  *   `<DATA_DIR>/extension-data/familiar/`，完全脱离会话库与 Agent 生命周期；
  * - GenerationTask.beforeRequest 仅对陪伴精灵隐藏会话生效，按轮无污染注入人设、活跃活动与独立记忆；
  * - GenerationTask.onRunEnd 按已答复轮次的 durable 边界自动沉淀独立对话流水（episodes.jsonl）；
- * - 换绑宿主 Agent 时中止并清空旧隐藏聊天会话，保留独立记忆、活动进度与形象设定。
+ * - Explicitly starting the dedicated Agent preserves prior ordinary Agent chat and extension-owned data.
  */
 import type { Context } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
@@ -31,8 +31,8 @@ import {
     type SessionObserverHandle,
 } from "@seedagent/sdk";
 import { readFamiliarConfig, writeFamiliarConfig } from "./config.js";
-import { peekFamiliarContext, setFamiliarContext } from "./ctx.js";
-import { extractLatestFamiliarEpisode, isFamiliarHumanUserEntry, recordFamiliarEpisode, stopFamiliarMemoryStorage } from "./memory-store.js";
+import { isDedicatedFamiliarBinding, peekFamiliarContext, setFamiliarContext } from "./ctx.js";
+import { extractLatestFamiliarEpisode, recordFamiliarEpisode, stopFamiliarMemoryStorage } from "./memory-store.js";
 import { scheduleFamiliarMemoryOrganization, stopFamiliarMemoryOrganization } from "./memory-organizer.js";
 import { enqueueSceneFromEpisode, stopFamiliarSceneOrganization } from "./scene-organizer.js";
 import { createFamiliarRoutes } from "./server-routes.js";
@@ -42,7 +42,6 @@ import {
     buildFamiliarStatePayload,
     injectFamiliarContextIntoMessages,
     resolveCurrentSessionId,
-    recoverFamiliarRetirement,
     refreshFamiliarIdentity,
 } from "./session-manager.js";
 import { buildFamiliarWakeTool } from "./wake-tool.js";
@@ -52,7 +51,7 @@ import { readBackgroundWorkEvent } from "../../shared/background-work-state.js";
 import { FAMILIAR_EVENT_INBOX_CHANGED, pauseEventSourcesForAgent } from "./event-inbox.js";
 import { readActivitiesStateSync } from "./activity-store.js";
 import { buildFamiliarActivityTool, buildFamiliarMemoryTool } from "./tools.js";
-import { FAMILIAR_EXTENSION_ID, FAMILIAR_ORIGIN_KEY, FAMILIAR_STATE_EVENT, hasFamiliarOrigin } from "./types.js";
+import { FAMILIAR_AGENT_ID, FAMILIAR_EXTENSION_ID, FAMILIAR_ORIGIN_KEY, FAMILIAR_STATE_EVENT, hasFamiliarOrigin } from "./types.js";
 
 /** Read only the answered run's committed interval, never the mutable active branch tail. */
 export async function captureFamiliarRunEnd(end: RunEnd, api: RunEndApi, context: Context): Promise<void> {
@@ -60,7 +59,7 @@ export async function captureFamiliarRunEnd(end: RunEnd, api: RunEndApi, context
     if (!ctx || end.kind !== "answered" || end.cut || end.reason !== "answer") return;
     try {
         const cfg = readFamiliarConfig(ctx);
-        if (!cfg.memorySyncEnabled || !cfg.sessionId || !cfg.boundAgentId) return;
+        if (!cfg.memorySyncEnabled || !isDedicatedFamiliarBinding(cfg,ctx)) return;
         const sessionId = await resolveCurrentSessionId(api, context, ctx);
         if (sessionId !== cfg.sessionId || peekFamiliarContext() !== ctx) return;
         const agentId = cfg.boundAgentId;
@@ -76,18 +75,11 @@ export async function captureFamiliarRunEnd(end: RunEnd, api: RunEndApi, context
             } while (cursor);
             const first = entries[0];
             const answer = entries[entries.length - 1];
-            if (first?.id !== end.first || answer?.id !== end.answer || !isFamiliarHumanUserEntry(first)) return;
+            if (first?.id !== end.first || answer?.id !== end.answer) return;
             const message = answer.model?.[0];
             if (message?.role !== "assistant" || message.stopReason === "aborted" || message.stopReason === "error") return;
-            // Exclude the entire run if it includes a synthetic user or a scheduled wake, even if a human steered it later.
-            for (const entry of entries) {
-                for (const user of entry.model ?? []) {
-                    if (user.role !== "user") continue;
-                    if (!isFamiliarHumanUserEntry(entry)) return;
-                }
-            }
             const current = readFamiliarConfig(ctx);
-            if (peekFamiliarContext() !== ctx || !current.memorySyncEnabled || current.sessionId !== sessionId || current.boundAgentId !== agentId) return;
+            if (peekFamiliarContext() !== ctx || !current.memorySyncEnabled || !isDedicatedFamiliarBinding(current,ctx) || current.sessionId !== sessionId || current.boundAgentId !== agentId) return;
             const ep = extractLatestFamiliarEpisode(entries);
             if (!ep) return;
             const stored = await recordFamiliarEpisode({ agentId, sessionId, ...ep }, ctx);
@@ -136,7 +128,7 @@ const familiarPromptHook = hook(GenerationTask, {
         // Broken Familiar assets must not block ordinary conversations.
         let cfg: ReturnType<typeof readFamiliarConfig>;
         try { cfg = readFamiliarConfig(ctx); } catch { return undefined; }
-        if (!cfg.sessionId || !cfg.boundAgentId) return undefined;
+        if (!cfg.sessionId || cfg.boundAgentId !== FAMILIAR_AGENT_ID) return undefined;
 
         return (async () => {
             try {
@@ -244,7 +236,7 @@ export const activate = definePlugin((ctx: ExtensionContext): ExtensionActivatio
                     pauseFamiliarWakesForAgent(agentId, ctx);
                     pauseEventSourcesForAgent(ctx, agentId);
                     writeFamiliarConfig({ boundAgentId: "", sessionId: "" }, ctx);
-                    await broadcastFamiliarState(ctx, { rebound: true });
+                    await broadcastFamiliarState(ctx);
                 }
             },
             "session.delete": async ({ sessionId }) => {
@@ -267,9 +259,9 @@ export const activate = definePlugin((ctx: ExtensionContext): ExtensionActivatio
                 kind: "bound",
                 originKey: FAMILIAR_ORIGIN_KEY,
                 isBound(sessionId, marker) {
-                    const { sessionId: boundSession, boundAgentId } = readFamiliarConfig(ctx);
-                    return boundSession === sessionId && decodeSessionId(sessionId)?.agentId === boundAgentId
-                        && marker.agentId === boundAgentId && marker.mode === "companion";
+                    const cfg = readFamiliarConfig(ctx);
+                    return isDedicatedFamiliarBinding(cfg,ctx) && cfg.sessionId === sessionId
+                        && marker.agentId === cfg.boundAgentId && marker.mode === "companion";
                 },
             },
             noSubsession: true,
@@ -278,8 +270,6 @@ export const activate = definePlugin((ctx: ExtensionContext): ExtensionActivatio
         },
         server: {
             onStart: async () => {
-                try { await recoverFamiliarRetirement(ctx); }
-                catch (err) { ctx.log.warn(`[familiar] retirement recovery failed: ${String(err)}`); }
                 try { await refreshFamiliarIdentity(ctx, true); }
                 catch (err) { ctx.log.warn(`[familiar] identity projection failed: ${String(err)}`); }
                 try {

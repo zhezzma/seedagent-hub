@@ -126,7 +126,7 @@ async function createSource() {
 }
 
 async function toggleSource(source: EventSource) {
-    if (busy.value || (!source.enabled && isOldBinding(source))) return;
+    if (busy.value || (!source.enabled && (!props.boundAgentId || isOldBinding(source)))) return;
     busy.value = true;
     try {
         if (!source.enabled && !await ctx.ui.confirm({
@@ -191,8 +191,8 @@ async function copySourceId(id: string) {
                 <p class="mt-2 leading-relaxed">{{ tr("宿主令牌仅用于受信任的本地程序或由你控制的中转服务。不要将令牌交给外部服务；只发送不含敏感信息的摘要，不上传原始私密正文。", "Use the host token only in a trusted local client or a relay you control. Never share it with external services; send non-sensitive summaries, not raw private content.") }}</p>
                 <p class="mt-2 leading-relaxed">{{ tr("同一来源每分钟最多通知一次，每五分钟最多唤醒一次。外部事件保留30天去重凭据（每来源1000条、总10000条），达到容量时拒绝新事件，不会重放。", "Each source can notify at most once per minute and wake at most once every five minutes. Replay receipts expire after 30 days (1000 per source, 10000 total); when full, new events are rejected rather than replayed.") }}</p>
             </details>
-            <p v-if="!boundAgentId" class="text-xs text-base-content/65">{{ tr("请先绑定陪伴精灵的执行宿主。", "Bind Familiar to an agent first.") }}</p>
-            <form v-if="drafting" class="flex flex-col gap-3" @submit.prevent="createSource">
+            <p v-if="!boundAgentId" class="text-xs text-base-content/65">{{ tr("请先启动陪伴精灵专属对话。", "Start the dedicated Familiar chat first.") }}</p>
+            <form v-if="drafting && boundAgentId" class="flex flex-col gap-3" @submit.prevent="createSource">
                 <label class="flex flex-col gap-1">{{ tr("接入名称", "Integration name") }}
                     <input v-model="draft.title" class="input input-bordered input-sm w-full" required maxlength="120" />
                 </label>

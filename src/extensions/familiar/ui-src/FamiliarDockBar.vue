@@ -18,7 +18,7 @@ const panelDrawerView = defineVueExtensionView(FamiliarPanel);
 const currentSessionKey = ref<string | undefined>(ctx.session.key);
 const isFamiliarSession = computed(() => {
     const sid = store.state.value?.config?.sessionId;
-    return Boolean(sid && currentSessionKey.value && currentSessionKey.value === sid);
+    return Boolean(store.state.value?.initialized && store.state.value.sessionExists && sid && currentSessionKey.value && currentSessionKey.value === sid);
 });
 const counts = computed(() => store.state.value?.counts ?? { inProgress: 0, needsAttention: 0, completed: 0, paused: 0 });
 const highlightActivity = computed(() => {

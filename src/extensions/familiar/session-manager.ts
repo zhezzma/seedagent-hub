@@ -1,28 +1,23 @@
-/**
- * session-manager.ts — 陪伴精灵隐藏原生会话管理、换绑清空聊天记录、文件聚合与运行时上下文拼装。
- *
- * 架构边界：
- * - 隐藏会话仅承担「当前聊天流与底层 Agent 执行上下文」（工具、模型、子代理、定时任务、语音通话）；
- * - 陪伴精灵的活动时间线、独立记忆与文件账本全部持久化在扩展专属目录 <DATA_DIR>/extension-data/familiar/，
- *   彻底脱离具体会话与 Agent：换绑 Agent 会销毁旧聊天会话并开启全新对话，但独立资产完整保留。
- */
+/** Dedicated Familiar session lifecycle; profile, memory, activities and files remain in extension data. */
 import type { Message } from "@earendil-works/pi-ai";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { decodeSessionId, encodeSessionId, type ExtensionContext } from "@seedagent/sdk";
+import { listAuthorizedModelGroups } from "../../shared/model-selection.js";
 import { countActivities, readActivitiesStateSync, sortActivities } from "./activity-store.js";
 import { canSetInitialFamiliarName, readFamiliarConfig, writeFamiliarConfig } from "./config.js";
 import { readFamiliarDocument } from "./document-store.js";
-import { getFamiliarContext } from "./ctx.js";
+import { dedicatedAgentExists, getFamiliarContext } from "./ctx.js";
 import { readFileLedgerSync } from "./file-store.js";
 import { cancelFamiliarSessionWakeTasks, pauseFamiliarWakesForAgent, reconcileFamiliarWakes } from "./wake.js";
 import { pauseEventSourcesForAgent } from "./event-inbox.js";
 import { buildFamiliarActivityPromptBlock, buildFamiliarCuratedPromptBlock, buildFamiliarMemoryPromptBlock, readMemoryOverview } from "./memory-store.js";
 import {
     FAMILIAR_ORIGIN_KEY,
+    FAMILIAR_AGENT_ID,
+    FAMILIAR_EXTENSION_ID,
     hasFamiliarOrigin,
     FAMILIAR_STATE_EVENT,
     type FamiliarActivity,
-    type FamiliarAgentOption,
     type FamiliarCapabilitiesSummary,
     type FamiliarConfig,
     type FamiliarFileItem,
@@ -38,41 +33,29 @@ function serializeSessionOp<T>(fn: () => Promise<T>): Promise<T> {
     return next;
 }
 
-/** 列出所有面向用户的可用 Agent（排除 internal:true 托管宿主）。 */
-export function listUserFacingAgents(ctx: ExtensionContext = getFamiliarContext()): FamiliarAgentOption[] {
-    const out: FamiliarAgentOption[] = [];
-    for (const id of ctx.agents.list()) {
-        try {
-            const cfg = ctx.agents.load(id) as {
-                internal?: boolean;
-                name?: string;
-                avatar?: string;
-                description?: string;
-            };
-            if (cfg?.internal) continue;
-            out.push({
-                id,
-                name: (typeof cfg?.name === "string" && cfg.name.trim()) || ctx.agents.getDisplayName(id) || id,
-                ...(typeof cfg?.avatar === "string" && cfg.avatar.trim() ? { avatar: cfg.avatar.trim() } : {}),
-                ...(typeof cfg?.description === "string" && cfg.description.trim()
-                    ? { description: cfg.description.trim() }
-                    : {}),
-                workspaceDir: ctx.paths.resolveWorkspaceDir(cfg as Record<string, unknown>),
-            });
-        } catch {
-            // ignore broken agent entry
-        }
+async function ensureDedicatedAgent(selection: string | undefined, needsModel: boolean, ctx: ExtensionContext): Promise<void> {
+    if (ctx.agents.has(FAMILIAR_AGENT_ID) && !dedicatedAgentExists(ctx)) throw new Error("Familiar Agent ID is already in use by another Agent");
+    let model: { defaultProvider: string; defaultModel: string } | undefined;
+    if (selection !== undefined) {
+        const groups = await listAuthorizedModelGroups(ctx.models, { type: "chat" });
+        model = groups.flatMap(group => group.models.map(item => ({ defaultProvider: group.provider, defaultModel: item.id })))
+            .find(item => selection === `${item.defaultProvider}/${item.defaultModel}`);
+        if (!model) throw new Error("Select an authorized chat model");
     }
-    return out;
+    if (needsModel && !model) throw new Error("Select a chat model before starting Familiar");
+    if (!ctx.agents.has(FAMILIAR_AGENT_ID)) {
+        await ctx.agents.create(FAMILIAR_AGENT_ID, { name: "陪伴精灵", internal:false, managedBy:FAMILIAR_EXTENSION_ID, steeringMode:"all", ...model });
+        return;
+    }
+    if (!dedicatedAgentExists(ctx)) throw new Error("Familiar Agent ID is already in use by another Agent");
+    const config = ctx.agents.load(FAMILIAR_AGENT_ID);
+    if (config.internal === true || model) {
+        ctx.agents.save(FAMILIAR_AGENT_ID, { ...config, ...(config.internal === true ? { internal:false } : {}), ...model });
+        await ctx.agents.reload(FAMILIAR_AGENT_ID);
+    }
 }
 
-export function pickDefaultAgentId(agents: readonly FamiliarAgentOption[]): string {
-    const main = agents.find((a) => a.id === "main");
-    if (main) return main.id;
-    return agents[0]?.id ?? "";
-}
-
-type FamiliarSessionInfo = { name?: string; titleSet?: boolean; deleted?: boolean; origin?: unknown };
+type FamiliarSessionInfo = { name?: string; titleSet?: boolean; deleted?: boolean; origin?: unknown; provider?: string; model?: string };
 
 async function readFamiliarSessionInfo(sessionId: string, expectedAgentId: string, ctx: ExtensionContext): Promise<FamiliarSessionInfo | undefined> {
     if (!sessionId || !expectedAgentId || decodeSessionId(sessionId)?.agentId !== expectedAgentId) return;
@@ -129,55 +112,7 @@ async function createBoundHiddenSession(
     return sessionId;
 }
 
-/**
- * 确保陪伴精灵隐藏会话就绪：
- * - 若未配置 boundAgentId，可传 targetAgentId 或回落默认 agent（main / 首个可用）；
- * - 若已有存活会话直接复用并同步名称；
- * - 若会话不存在或已被删除，自动重建新隐藏会话。
- */
-/** Complete a previous, already committed binding change. Never erase an ordinary session. */
-async function finishPendingRetirement(ctx: ExtensionContext): Promise<boolean> {
-    const config = readFamiliarConfig(ctx);
-    const pending = config.pendingRetirement;
-    if (!pending) return false;
-    if (pending.sessionId && pending.sessionId === config.sessionId) throw new Error("Invalid familiar retirement target");
-    if (pending.agentId !== config.boundAgentId) {
-        pauseFamiliarWakesForAgent(pending.agentId, ctx);
-        pauseEventSourcesForAgent(ctx, pending.agentId);
-    }
-    if (pending.sessionId && ctx.agents.has(pending.agentId)) {
-        const info = await ctx.sessions.info(pending.sessionId) as { deleted?: boolean } | undefined;
-        if (info && !info.deleted) {
-            if (decodeSessionId(pending.sessionId)?.agentId !== pending.agentId ||
-                !hasFamiliarOrigin(await ctx.sessions.getOrigin(pending.sessionId), pending.agentId)) {
-                throw new Error("Previous session origin cannot be verified; it was preserved");
-            }
-            // Stop the old native run and pending messaging first. A later wake
-            // cancellation failure must preserve the transcript and retirement marker.
-            await ctx.sessions.abort(pending.sessionId);
-            await cancelFamiliarSessionWakeTasks(pending.sessionId, ctx);
-            if (!await ctx.sessions.delete(pending.sessionId)) throw new Error("Previous chat deletion failed");
-        }
-    }
-    writeFamiliarConfig({ pendingRetirement: undefined }, ctx);
-    return true;
-}
-
-/** Restore pending cleanup on startup without creating or switching any session. */
-export function recoverFamiliarRetirement(ctx: ExtensionContext): Promise<void> {
-    return serializeSessionOp(async () => { await finishPendingRetirement(ctx); });
-}
-
-async function finishCommittedRetirement(ctx: ExtensionContext): Promise<boolean> {
-    try { return await finishPendingRetirement(ctx); }
-    catch (err) {
-        // Profile already points to the new session; clients must not mistake cleanup
-        // failure for a rollback. Keep the durable pending marker for the next retry.
-        await broadcastFamiliarState(ctx, { rebound: true }).catch(() => {});
-        throw new Error("新会话已切换，旧会话收尾待重试或确认：" + String(err));
-    }
-}
-/** Identity is authoritative; serialize title projection with ensure/rebind/clear. */
+/** Project the extension-owned identity to its dedicated chat title. */
 async function syncFamiliarTitle(config: FamiliarConfig, info: FamiliarSessionInfo, ctx: ExtensionContext): Promise<void> {
     if (info.name !== config.name || info.titleSet !== true) {
         await ctx.sessions.updateMeta(config.sessionId, { title: config.name, titleSet: true });
@@ -187,7 +122,7 @@ async function syncFamiliarTitle(config: FamiliarConfig, info: FamiliarSessionIn
 export async function refreshFamiliarIdentity(ctx: ExtensionContext = getFamiliarContext(), projectionOnly = false): Promise<void> {
     return serializeSessionOp(async () => {
         const cfg = projectionOnly ? readFamiliarConfig(ctx) : writeFamiliarConfig({}, ctx);
-        const info = await readFamiliarSessionInfo(cfg.sessionId, cfg.boundAgentId, ctx);
+        const info = cfg.boundAgentId === FAMILIAR_AGENT_ID && dedicatedAgentExists(ctx) ? await readFamiliarSessionInfo(cfg.sessionId, cfg.boundAgentId, ctx) : undefined;
         if (info) {
             const latest = readFamiliarConfig(ctx);
             if (latest.sessionId === cfg.sessionId && latest.boundAgentId === cfg.boundAgentId) {
@@ -199,7 +134,8 @@ export async function refreshFamiliarIdentity(ctx: ExtensionContext = getFamilia
 }
 export async function ensureFamiliarSession(
     opts?: {
-        agentId?: string;
+        confirmDedicated?: boolean;
+        model?: string;
         name?: string;
         avatarId?: FamiliarConfig["avatarId"];
         customAvatar?: string;
@@ -208,109 +144,115 @@ export async function ensureFamiliarSession(
     ctx: ExtensionContext = getFamiliarContext(),
 ): Promise<{ sessionId: string; config: FamiliarConfig; created: boolean }> {
     return serializeSessionOp(async () => {
-        if (await finishCommittedRetirement(ctx)) await reconcileFamiliarWakes(ctx);
         let cfg = readFamiliarConfig(ctx);
-        const agents = listUserFacingAgents(ctx);
-        const requestedAgent = opts?.agentId?.trim();
-        if (cfg.boundAgentId && requestedAgent && requestedAgent !== cfg.boundAgentId) {
-            throw new Error("更换绑定智能体需要确认，请使用换绑功能。");
+        const legacy = Boolean(cfg.boundAgentId && cfg.boundAgentId !== FAMILIAR_AGENT_ID);
+        if (legacy && opts?.confirmDedicated !== true) {
+            throw new Error("Confirm starting a dedicated Familiar Agent; previous chat will be preserved");
         }
-        let targetAgentId = cfg.boundAgentId || requestedAgent || pickDefaultAgentId(agents);
-        if (targetAgentId && !agents.some((a) => a.id === targetAgentId)) {
-            throw new Error("绑定智能体不存在，请显式选择并确认新的智能体。");
-        }
-        if (!targetAgentId) {
-            throw new Error("当前没有可用的智能体，请先创建一个智能体后再唤醒陪伴精灵。");
-        }
-
         const patch: Partial<FamiliarConfig> = {};
         if (opts?.name !== undefined && canSetInitialFamiliarName(ctx)) patch.name = opts.name;
         if (opts?.avatarId !== undefined) patch.avatarId = opts.avatarId;
         if (opts?.customAvatar !== undefined) patch.customAvatar = opts.customAvatar;
         if (opts?.instructions !== undefined) patch.instructions = opts.instructions;
-        if (targetAgentId !== cfg.boundAgentId) {
-            if (cfg.boundAgentId) pauseEventSourcesForAgent(ctx, cfg.boundAgentId);
-            patch.boundAgentId = targetAgentId;
-        }
-        if (Object.keys(patch).length > 0) {
-            cfg = writeFamiliarConfig(patch, ctx);
-        }
-
-        const info = await readFamiliarSessionInfo(cfg.sessionId, targetAgentId, ctx);
+        const info = !legacy && cfg.boundAgentId === FAMILIAR_AGENT_ID
+            ? await readFamiliarSessionInfo(cfg.sessionId, FAMILIAR_AGENT_ID, ctx) : undefined;
+        const agent = dedicatedAgentExists(ctx) ? ctx.agents.load(FAMILIAR_AGENT_ID) : undefined;
+        const needsModel = info ? !info.provider || !info.model : !agent?.defaultProvider || !agent?.defaultModel;
+        await ensureDedicatedAgent(opts?.model, needsModel, ctx);
         if (info) {
-            try {
-                await syncFamiliarTitle(cfg, info, ctx);
-            } catch {
-                // ignore best-effort metadata sync
-            }
+            if (Object.keys(patch).length) cfg = writeFamiliarConfig(patch, ctx);
+            await syncFamiliarTitle(cfg, info, ctx);
             return { sessionId: cfg.sessionId, config: cfg, created: false };
         }
-
-        const newSessionId = await createBoundHiddenSession(targetAgentId, cfg.name, ctx);
-        cfg = writeFamiliarConfig({ boundAgentId: targetAgentId, sessionId: newSessionId }, ctx);
+        const previousAgentId = cfg.boundAgentId;
+        const previousSessionId = cfg.sessionId;
+        const newSessionId = await createBoundHiddenSession(FAMILIAR_AGENT_ID, patch.name ?? cfg.name, ctx);
+        try {
+            cfg = writeFamiliarConfig({ ...patch, boundAgentId:FAMILIAR_AGENT_ID, sessionId:newSessionId }, ctx);
+        } catch (err) {
+            await teardownSession(newSessionId,FAMILIAR_AGENT_ID,ctx).catch(()=>{});
+            throw err;
+        }
+        if (legacy) {
+            pauseFamiliarWakesForAgent(previousAgentId,ctx);
+            pauseEventSourcesForAgent(ctx,previousAgentId);
+            if (await isFamiliarSessionAlive(previousSessionId, previousAgentId, ctx)) {
+                await cancelFamiliarSessionWakeTasks(previousSessionId,ctx).catch(err=>ctx.log.warn(`[familiar] obsolete wake cleanup: ${String(err)}`));
+            }
+        }
         await reconcileFamiliarWakes(ctx);
-        await broadcastFamiliarState(ctx, { rebound: false });
+        await broadcastFamiliarState(ctx);
         return { sessionId: newSessionId, config: cfg, created: true };
     });
 }
 
-/**
- * 换绑宿主 Agent：销毁旧隐藏会话（清空聊天对话记录），在新 Agent 下建立全新隐藏会话；
- * 扩展数据目录中的独立记忆、活动时间线与文件账本完整保留。
- */
-export async function rebindFamiliarAgent(
-    newAgentId: string,
-    extraPatch?: Partial<FamiliarConfig>,
-    ctx: ExtensionContext = getFamiliarContext(),
-): Promise<{ sessionId: string; config: FamiliarConfig; oldSessionId: string }> {
-    return serializeSessionOp(async () => {
-        if (await finishCommittedRetirement(ctx)) await reconcileFamiliarWakes(ctx);
-        const target = newAgentId.trim();
-        const agents = listUserFacingAgents(ctx);
-        if (!target || !agents.some((a) => a.id === target)) {
-            throw new Error(`目标智能体不存在或不可绑定：${newAgentId}`);
-        }
-
-        const prevCfg = readFamiliarConfig(ctx);
-        const oldSessionId = prevCfg.sessionId;
-        const oldOwned = await isFamiliarSessionAlive(oldSessionId, prevCfg.boundAgentId, ctx);
-        // Do not destroy the existing transcript if provisioning the replacement fails.
-        const nextName = extraPatch?.name !== undefined ? extraPatch.name : prevCfg.name;
-        const nextSessionId = await createBoundHiddenSession(target, nextName, ctx);
-        const pendingRetirement = prevCfg.boundAgentId && (oldOwned || prevCfg.boundAgentId !== target)
-            ? { agentId: prevCfg.boundAgentId, sessionId: oldOwned ? oldSessionId : "" } : undefined;
-        try {
-            // The profile is the commit point. Before it succeeds no old plan, source
-            // or native task is changed. The marker persists through restarts.
-            writeFamiliarConfig({ ...extraPatch, boundAgentId: target, sessionId: nextSessionId, pendingRetirement }, ctx);
-        } catch (err) {
-            await teardownSession(nextSessionId, target, ctx).catch(() => {});
-            throw err;
-        }
-        await finishCommittedRetirement(ctx);
-        const nextCfg = readFamiliarConfig(ctx);
-
-        await reconcileFamiliarWakes(ctx);
-        await broadcastFamiliarState(ctx, { rebound: true, extraSessionIds: oldOwned ? [oldSessionId] : [] });
-        return { sessionId: nextSessionId, config: nextCfg, oldSessionId };
-    });
-}
-
-/**
- * 清空当前陪伴精灵聊天记录（保留绑定 Agent 与扩展目录内的独立记忆、活动进度、文件账本与人设）。
- */
 export async function clearFamiliarSessionHistory(
+    expectedSessionId: string,
     ctx: ExtensionContext = getFamiliarContext(),
 ): Promise<{ sessionId: string; config: FamiliarConfig }> {
     return serializeSessionOp(async () => {
-        if (await finishCommittedRetirement(ctx)) await reconcileFamiliarWakes(ctx);
         const config = readFamiliarConfig(ctx);
-        if (!await isFamiliarSessionAlive(config.sessionId, config.boundAgentId, ctx)) {
-            throw new Error("Familiar chat is unavailable");
+        if (expectedSessionId !== config.sessionId || config.boundAgentId !== FAMILIAR_AGENT_ID || !dedicatedAgentExists(ctx) || !await isFamiliarSessionAlive(config.sessionId, config.boundAgentId, ctx)) {
+            throw new Error("Familiar chat changed or is unavailable");
         }
         await ctx.sessions.reset(config.sessionId);
-        await broadcastFamiliarState(ctx, { refreshMessages: "always" });
+        try {
+            await broadcastFamiliarState(ctx, { refreshMessages: "always" });
+        } catch (err) {
+            ctx.log.warn(`[familiar] clear state broadcast failed: ${String(err)}`);
+        }
         return { sessionId: config.sessionId, config };
+    });
+}
+
+/** Explicitly replace only the current owned root; keep the dedicated Agent and its assets. */
+export async function rebuildFamiliarSession(
+    expectedSessionId: string,
+    ctx: ExtensionContext = getFamiliarContext(),
+): Promise<{ sessionId: string; config: FamiliarConfig; previousSessionDeleted: boolean; wakePlansRestored: boolean }> {
+    return serializeSessionOp(async () => {
+        let config = readFamiliarConfig(ctx);
+        const previousSessionId = config.sessionId;
+        if (expectedSessionId !== previousSessionId || config.boundAgentId !== FAMILIAR_AGENT_ID
+            || !dedicatedAgentExists(ctx) || !await isFamiliarSessionAlive(previousSessionId, FAMILIAR_AGENT_ID, ctx)) {
+            throw new Error("Familiar chat changed or is unavailable");
+        }
+        const agent = ctx.agents.load(FAMILIAR_AGENT_ID);
+        if (!agent.defaultProvider || !agent.defaultModel) throw new Error("Select a chat model before rebuilding Familiar");
+        const sessionId = await createBoundHiddenSession(FAMILIAR_AGENT_ID, config.name, ctx);
+        try {
+            config = writeFamiliarConfig({ sessionId }, ctx);
+        } catch (err) {
+            await teardownSession(sessionId,FAMILIAR_AGENT_ID,ctx);
+            throw err;
+        }
+        // The old root is no longer authorized for wake input. Use standard soft deletion
+        // (including native abort/cleanup) rather than touching the conversation database.
+        let previousSessionDeleted = false;
+        try {
+            previousSessionDeleted = await ctx.sessions.delete(previousSessionId);
+        } catch (err) {
+            ctx.log.warn(`[familiar] old session deletion failed: ${String(err)}`);
+        }
+        let wakePlansRestored = true;
+        try {
+            await cancelFamiliarSessionWakeTasks(previousSessionId, ctx);
+        } catch (err) {
+            wakePlansRestored = false;
+            ctx.log.warn(`[familiar] old wake cleanup failed: ${String(err)}`);
+        }
+        try {
+            await reconcileFamiliarWakes(ctx);
+        } catch (err) {
+            wakePlansRestored = false;
+            ctx.log.warn(`[familiar] wake restoration failed: ${String(err)}`);
+        }
+        try {
+            await broadcastFamiliarState(ctx);
+        } catch (err) {
+            ctx.log.warn(`[familiar] rebuild state broadcast failed: ${String(err)}`);
+        }
+        return { sessionId, config, previousSessionDeleted, wakePlansRestored };
     });
 }
 
@@ -345,51 +287,49 @@ export async function buildCapabilitiesSummary(
 }
 
 export async function buildFamiliarStatePayload(
-    opts?: { includeMemory?: boolean; includeCapabilities?: boolean; rebound?: boolean },
+    opts?: { includeMemory?: boolean; includeCapabilities?: boolean },
     ctx: ExtensionContext = getFamiliarContext(),
 ): Promise<FamiliarStatePayload> {
     const config = readFamiliarConfig(ctx);
-    const agents = listUserFacingAgents(ctx);
-    const boundAgentMissing = Boolean(config.boundAgentId) && !agents.some((a) => a.id === config.boundAgentId);
-    const sessionExists = !boundAgentMissing && Boolean(config.sessionId)
-        ? await isFamiliarSessionAlive(config.sessionId, config.boundAgentId, ctx)
-        : false;
+    const legacyBinding = Boolean(config.boundAgentId && config.boundAgentId !== FAMILIAR_AGENT_ID);
+    const boundAgentMissing = config.boundAgentId === FAMILIAR_AGENT_ID && !dedicatedAgentExists(ctx);
+    const info = !legacyBinding && !boundAgentMissing && config.sessionId
+        ? await readFamiliarSessionInfo(config.sessionId, config.boundAgentId, ctx) : undefined;
+    const sessionExists = Boolean(info);
+    const agent = dedicatedAgentExists(ctx) ? ctx.agents.load(FAMILIAR_AGENT_ID) : undefined;
+    const needsModel = info ? !info.provider || !info.model : !agent?.defaultProvider || !agent?.defaultModel;
     const { activities, rev } = readFamiliarActivities(ctx);
 
     const memory = opts?.includeMemory ? readMemoryOverview(ctx) : undefined;
 
     const capabilities =
-        opts?.includeCapabilities && config.boundAgentId && !boundAgentMissing
+        opts?.includeCapabilities && config.boundAgentId && !legacyBinding && !boundAgentMissing
             ? await buildCapabilitiesSummary(config.boundAgentId, ctx)
             : undefined;
 
     return {
-        initialized: Boolean(config.boundAgentId && !boundAgentMissing),
+        initialized: Boolean(config.boundAgentId && !legacyBinding && !boundAgentMissing),
         canSetInitialName: canSetInitialFamiliarName(ctx),
         config,
         sessionExists,
+        needsModel,
         boundAgentMissing,
-        agents,
+        legacyBinding,
         activities,
         counts: countActivities(activities),
         ...(memory ? { memory } : {}),
         ...(capabilities ? { capabilities } : {}),
         rev,
-        ...(opts?.rebound ? { rebound: true } : {}),
     };
 }
 
 export async function broadcastFamiliarState(
     ctx: ExtensionContext = getFamiliarContext(),
-    opts?: { rebound?: boolean; extraSessionIds?: string[]; includeMemory?: boolean; refreshMessages?: "always" },
+    opts?: { includeMemory?: boolean; refreshMessages?: "always" },
 ): Promise<FamiliarStatePayload> {
-    const payload = await buildFamiliarStatePayload({ rebound: opts?.rebound, includeMemory: opts?.includeMemory }, ctx);
-    const targetSessionIds = new Set<string>();
-    if (payload.config.sessionId) targetSessionIds.add(payload.config.sessionId);
-    for (const extra of opts?.extraSessionIds ?? []) {
-        if (extra) targetSessionIds.add(extra);
-    }
-    for (const sid of targetSessionIds) {
+    const payload = await buildFamiliarStatePayload({ includeMemory: opts?.includeMemory }, ctx);
+    const sid = payload.config.sessionId;
+    if (sid) {
         try {
             ctx.events.emit(sid, FAMILIAR_STATE_EVENT, payload, { agentId: payload.config.boundAgentId || undefined });
         } catch {
@@ -425,9 +365,10 @@ export async function buildFamiliarRuntimeInstruction(
     query = "",
 ): Promise<string | undefined> {
     const cfg = readFamiliarConfig(ctx);
-    if (!cfg.sessionId || cfg.sessionId !== sessionId || !cfg.boundAgentId) return undefined;
+    if (!cfg.sessionId || cfg.sessionId !== sessionId || cfg.boundAgentId !== FAMILIAR_AGENT_ID || !dedicatedAgentExists(ctx)) return undefined;
 
     const lines: string[] = [
+        "Reply naturally and briefly. Delegate complex tasks to background subagents when available: acknowledge briefly in the main conversation, do not wait for them to finish before responding or continuing the conversation, and proactively report completed results.",
         `你是用户的常驻陪伴精灵「${cfg.name}」（单线持续协作模式）。`,
         "工作方式：",
         "- 保持像长期默契搭档一样自然、直白、有上下文连贯性的沟通，不官僚不废话；",

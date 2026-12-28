@@ -54,11 +54,9 @@ import {
     broadcastFamiliarState,
     buildFamiliarStatePayload,
     clearFamiliarSessionHistory,
+    rebuildFamiliarSession,
     collectFamiliarFiles,
     ensureFamiliarSession,
-    isFamiliarSessionAlive,
-    listUserFacingAgents,
-    rebindFamiliarAgent,
     refreshFamiliarIdentity,
 } from "./session-manager.js";
 import type { ActivityStatus, ActivityStepKind, ActivityTaskStatus, ActivityTaskSource, FamiliarActivity, FamiliarConfig } from "./types.js";
@@ -123,9 +121,10 @@ export function createFamiliarRoutes(): Hono {
         try {
             const body = await readJsonBody(c);
             const patch = buildProfilePatch(body);
-            const agentId = typeof body.agentId === "string" ? body.agentId.trim() : undefined;
+            if ("agentId" in body) return fail(c,"Familiar uses its own Agent",400);
             const ensured = await ensureFamiliarSession({
-                ...(agentId ? { agentId } : {}),
+                confirmDedicated: body.confirmDedicated === true,
+                ...(typeof body.model === "string" ? { model: body.model } : {}),
                 ...(typeof body.name === "string" ? { name: normalizeFamiliarName(body.name) } : {}),
                 ...(patch.avatarId !== undefined ? { avatarId: patch.avatarId } : {}),
                 ...(patch.customAvatar !== undefined ? { customAvatar: patch.customAvatar } : {}),
@@ -159,152 +158,61 @@ export function createFamiliarRoutes(): Hono {
         }
     });
 
-    /** POST /rebind — 显式换绑宿主 Agent（清空旧聊天会话并新建；独立记忆与活动保留）。 */
-    app.post("/rebind", async (c) => {
-        try {
-            const body = await readJsonBody(c);
-            const agentId = typeof body.agentId === "string" ? body.agentId.trim() : "";
-            if (!agentId) {
-                return fail(c, "请选择要绑定的目标智能体。", 400);
-            }
-            if (body.confirmClear !== true) {
-                return fail(c, "切换绑定智能体会清空当前陪伴精灵聊天记录，请确认后再操作。", 400);
-            }
-            const extraPatch = buildProfilePatch(body);
-            const result = await rebindFamiliarAgent(agentId, extraPatch);
-            const state = await buildFamiliarStatePayload({
-                includeMemory: true,
-                includeCapabilities: true,
-                rebound: true,
-            });
-            return reply(c, {
-                sessionId: result.sessionId,
-                oldSessionId: result.oldSessionId,
-                config: result.config,
-                state,
-            });
-        } catch (err) {
-            return fail(c, err instanceof Error ? err.message : String(err), 400);
-        }
-    });
-
     /** POST /clear — 清空当前陪伴精灵聊天记录（保留绑定 Agent 及独立记忆与活动）。 */
     app.post("/clear", async (c) => {
         try {
             const body = await readJsonBody(c);
-            if (body.confirmClear !== true) {
+            if (body.confirmClear !== true || typeof body.expectedSessionId !== "string" || !body.expectedSessionId) {
                 return fail(c, "清空陪伴精灵聊天记录需要显式确认。", 400);
             }
-            const result = await clearFamiliarSessionHistory();
-            const state = await buildFamiliarStatePayload({ includeMemory: true, includeCapabilities: true });
-            return reply(c, { sessionId: result.sessionId, config: result.config, state });
+            const ctx = getFamiliarContext();
+            const result = await clearFamiliarSessionHistory(body.expectedSessionId,ctx);
+            const state = await buildFamiliarStatePayload({ includeMemory: true, includeCapabilities: true },ctx)
+                .catch(err => { ctx.log.warn(`[familiar] clear state projection failed: ${String(err)}`); return undefined; });
+            return reply(c, { ...result, state });
         } catch (err) {
             return fail(c, err instanceof Error ? err.message : String(err), 400);
         }
     });
 
-    /** GET /settings — 扩展设置弹窗读取。 */
-    app.get("/settings", async (c) => {
+    app.post("/rebuild", async c => {
         try {
+            const body = await readJsonBody(c);
+            if (body.confirmRebuild !== true || typeof body.expectedSessionId !== "string" || !body.expectedSessionId) {
+                return fail(c, "Confirm rebuilding the current Familiar session", 400);
+            }
             const ctx = getFamiliarContext();
-            const config = readFamiliarConfig(ctx);
-            const agents = listUserFacingAgents(ctx);
-            const sessionExists = Boolean(config.boundAgentId && config.sessionId)
-                ? await isFamiliarSessionAlive(config.sessionId, config.boundAgentId, ctx)
-                : false;
-            const memory = readMemoryOverview(ctx);
-            const modelGroups = await listAuthorizedModelGroups(ctx.models, { type: "chat" });
-            return reply(c, {
-                config,
-                agents,
-                sessionExists,
-                memory,
-                modelGroups,
-            });
+            const result = await rebuildFamiliarSession(body.expectedSessionId,ctx);
+            // The profile is already committed. A failed projection must not hide the new ID.
+            const state = await buildFamiliarStatePayload({ includeMemory: true, includeCapabilities: true },ctx)
+                .catch(err => { ctx.log.warn(`[familiar] rebuild state projection failed: ${String(err)}`); return undefined; });
+            return reply(c,{ ...result, state });
         } catch (err) {
-            return fail(c, err instanceof Error ? err.message : String(err), 500);
+            return fail(c,err instanceof Error ? err.message : String(err),400);
         }
     });
 
-    /** PUT /settings — 扩展设置弹窗保存（若修改 boundAgentId，强制确认后清空旧聊天记录并换绑）。 */
-    app.put("/settings", async (c) => {
+    /** Extension settings are independent from the dedicated Agent lifecycle. */
+    async function settings(c: Context) {
+        const ctx = getFamiliarContext();
+        const state = await buildFamiliarStatePayload({ includeMemory: true, includeCapabilities: true },ctx);
+        const modelGroups = await listAuthorizedModelGroups(ctx.models, { type: "chat" });
+        return reply(c, { config: state.config, sessionExists: state.sessionExists, memory: state.memory, modelGroups });
+    }
+    app.get("/settings", async c => {
+        try { return await settings(c); }
+        catch (err) { return fail(c,err instanceof Error ? err.message : String(err),500); }
+    });
+    app.put("/settings", async c => {
         try {
             const ctx = getFamiliarContext();
             const body = await readJsonBody(c);
-            const prev = readFamiliarConfig(ctx);
-            const patch = buildProfilePatch(body);
-            const requestedAgentId = typeof body.boundAgentId === "string" ? body.boundAgentId.trim() : prev.boundAgentId;
-
-            const isSwitchingAgent = Boolean(requestedAgentId && prev.boundAgentId && requestedAgentId !== prev.boundAgentId);
-            const isFirstBind = Boolean(requestedAgentId && !prev.boundAgentId);
-
-            if (isSwitchingAgent) {
-                if (body.confirmRebind !== true) {
-                    return fail(c, "切换绑定智能体将清空陪伴精灵当前的聊天记录，请先确认。", 400);
-                }
-                const rebound = await rebindFamiliarAgent(requestedAgentId, patch, ctx);
-                const state = await buildFamiliarStatePayload({ includeMemory: true, includeCapabilities: true, rebound: true }, ctx);
-                const modelGroups = await listAuthorizedModelGroups(ctx.models, { type: "chat" });
-                return reply(c, {
-                    rebound: true,
-                    sessionId: rebound.sessionId,
-                    oldSessionId: rebound.oldSessionId,
-                    config: rebound.config,
-                    agents: state.agents,
-                    sessionExists: state.sessionExists,
-                    memory: state.memory,
-                    modelGroups,
-                });
-            }
-
-            if (isFirstBind) {
-                const ensured = await ensureFamiliarSession(
-                    {
-                        agentId: requestedAgentId,
-                        ...(patch.avatarId !== undefined ? { avatarId: patch.avatarId } : {}),
-                        ...(patch.customAvatar !== undefined ? { customAvatar: patch.customAvatar } : {}),
-                    },
-                    ctx,
-                );
-                const extraConfigPatch: Partial<FamiliarConfig> = {};
-                if (patch.memorySyncEnabled !== undefined) extraConfigPatch.memorySyncEnabled = patch.memorySyncEnabled;
-                if ("memoryModel" in patch) extraConfigPatch.memoryModel = patch.memoryModel;
-                if (Object.keys(extraConfigPatch).length > 0) {
-                    writeFamiliarConfig(extraConfigPatch, ctx);
-                }
-                await broadcastFamiliarState(ctx);
-                const full = await buildFamiliarStatePayload({ includeMemory: true, includeCapabilities: true }, ctx);
-                const modelGroups = await listAuthorizedModelGroups(ctx.models, { type: "chat" });
-                return reply(c, {
-                    rebound: false,
-                    sessionId: ensured.sessionId,
-                    config: full.config,
-                    agents: full.agents,
-                    sessionExists: full.sessionExists,
-                    memory: full.memory,
-                    modelGroups,
-                });
-            }
-
-            const updated = writeFamiliarConfig(patch, ctx);
+            if ("boundAgentId" in body || "agentId" in body) return fail(c,"Familiar uses its own Agent",400);
+            writeFamiliarConfig(buildProfilePatch(body),ctx);
             await broadcastFamiliarState(ctx);
-            const full = await buildFamiliarStatePayload({ includeMemory: true, includeCapabilities: true }, ctx);
-            const modelGroups = await listAuthorizedModelGroups(ctx.models, { type: "chat" });
-            return reply(c, {
-                rebound: false,
-                sessionId: updated.sessionId,
-                config: full.config,
-                agents: full.agents,
-                sessionExists: full.sessionExists,
-                memory: full.memory,
-                modelGroups,
-            });
-        } catch (err) {
-            return fail(c, err instanceof Error ? err.message : String(err), 400);
-        }
+            return await settings(c);
+        } catch(err) { return fail(c,err instanceof Error ? err.message : String(err),400); }
     });
-
-    // ─── 独立活动面板 REST CRUD（脱离具体会话，随时可读写）────────────────────
 
     app.get("/activities", async (c) => {
         try {

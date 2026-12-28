@@ -32,21 +32,39 @@ describe("Familiar event inbox", () => {
         notifyEnabled = true;
         ctx = {
             paths: { dataDir: dir, resolveWorkspaceDir: () => dir },
-            agents: { list: () => ["Agent"], load: () => ({ name: "Agent" }) },
+            agents: { has:()=>true,list: () => ["familiar"], load: () => ({ name: "familiar",internal:false,managedBy:"familiar" }) },
             events: { broadcast: vi.fn(), dispatchNotification: deliver, shouldAutoNotify: async () => notifyEnabled, collect: async () => [] },
             sessions: {
                 prompt, withSessionDocs: async () => undefined,
-                info: async (id: string) => ({ id, agentId: "Agent", origin: { familiar: { agentId: "Agent", mode: "companion" } } }),
+                info: async (id: string) => ({ id, agentId: "familiar", origin: { "familiar-dedicated": { agentId: "familiar", mode: "companion" } } }),
                 get: () => ({ isBusy: true }),
             },
             log: { warn: vi.fn() },
         } as unknown as ExtensionContext;
         setFamiliarContext(ctx);
-        writeFamiliarConfig({ boundAgentId: "Agent", sessionId: "Agent-4" }, ctx);
+        writeFamiliarConfig({ boundAgentId: "familiar", sessionId: "familiar-4" }, ctx);
     });
     afterEach(() => {
         setFamiliarContext(undefined);
         rmSync(dir, { recursive: true, force: true });
+    });
+
+    it("rejects legacy and foreign-owned bindings before touching stored sources or dispatching actions",async()=>{
+        const source=createFamiliarEventSource(ctx,{title:"Legacy source",kind:"message",policy:"notify"});
+        const stored=JSON.parse(readFileSync(join(dir,"events.json"),"utf8"));
+        stored.sources[0].agentId="legacy";
+        const before=JSON.stringify(stored);
+        writeFileSync(join(dir,"events.json"),before);
+        writeFamiliarConfig({boundAgentId:"legacy",sessionId:"legacy-4"},ctx);
+        expect(()=>createFamiliarEventSource(ctx,{title:"new",kind:"message",policy:"notify"})).toThrow(/dedicated/);
+        await expect(handleExternalFamiliarEvent(ctx,{sourceId:source.id,eventId:"legacy",occurredAt:Date.now(),kind:"message",summary:"Event"})).rejects.toThrow(/authorized/);
+        expect(readFileSync(join(dir,"events.json"),"utf8")).toBe(before);
+        expect(deliver).not.toHaveBeenCalled();
+        expect(prompt).not.toHaveBeenCalled();
+        writeFamiliarConfig({boundAgentId:"familiar",sessionId:"familiar-4"},ctx);
+        ctx.agents.load=()=>({internal:false,managedBy:"other"});
+        expect(()=>createFamiliarEventSource(ctx,{title:"new",kind:"message",policy:"notify"})).toThrow(/dedicated/);
+        expect(readFileSync(join(dir,"events.json"),"utf8")).toBe(before);
     });
 
     it("rejects unknown source, unapproved kind, target overrides and secrets", () => {
@@ -169,10 +187,10 @@ describe("Familiar event inbox", () => {
 
     it("freeze/rebind requires explicit reauthorization and never accepts an old disabled source", () => {
         const source = createFamiliarEventSource(ctx, { title: "Old relay", kind: "message", policy: "record" });
-        pauseEventSourcesForAgent(ctx, "Agent");
+        pauseEventSourcesForAgent(ctx, "familiar");
         writeFamiliarConfig({ boundAgentId: "Other", sessionId: "Other-2" }, ctx);
         expect(() => setFamiliarEventSourceEnabled(ctx, source.id, true)).toThrow(/previous/);
-        writeFamiliarConfig({ boundAgentId: "Agent", sessionId: "Agent-9" }, ctx);
+        writeFamiliarConfig({ boundAgentId: "familiar", sessionId: "familiar-9" }, ctx);
         expect(() => acceptExternalFamiliarEvent(ctx, { sourceId: source.id, eventId: "late", kind: "message", summary: "Late" })).toThrow(/authorized/);
     });
 
@@ -182,12 +200,12 @@ describe("Familiar event inbox", () => {
             return { nextState: created.nextState, result: created.activity };
         }, ctx);
         await mutateActivitiesState(state => {
-            const task = applyUpsertActivityTask(state, { activityId: activity.id, taskId: "work", title: "Work", source: { kind: "session", id: "Agent-4" } });
+            const task = applyUpsertActivityTask(state, { activityId: activity.id, taskId: "work", title: "Work", source: { kind: "session", id: "familiar-4" } });
             return { ...task, result: task.task };
         }, ctx);
         expect(await refreshActivityTaskObservations(ctx, false, "Other-1")).toBe(false);
-        expect(await refreshActivityTaskObservations(ctx, false, "Agent-4")).toBe(true);
-        expect(await refreshActivityTaskObservations(ctx, false, "Agent-4")).toBe(false);
+        expect(await refreshActivityTaskObservations(ctx, false, "familiar-4")).toBe(true);
+        expect(await refreshActivityTaskObservations(ctx, false, "familiar-4")).toBe(false);
         expect(listFamiliarEvents(ctx).events).toHaveLength(0);
         expect(existsSync(join(dir, "events.json"))).toBe(false);
         expect(readActivitiesStateSync(ctx).activities[0]?.tasks?.[0]?.hostObserved?.state).toBe("working");
@@ -239,7 +257,7 @@ describe("Familiar event inbox", () => {
             return { nextState: created.nextState, result: created.activity };
         }, ctx);
         await mutateActivitiesState(state => {
-            const task = applyUpsertActivityTask(state, { activityId: activity.id, taskId: "child", title: "Child", source: { kind: "subagent", agentId: "Agent", parentSessionId: "Agent-4", id: "5" } });
+            const task = applyUpsertActivityTask(state, { activityId: activity.id, taskId: "child", title: "Child", source: { kind: "subagent", agentId: "familiar", parentSessionId: "familiar-4", id: "5" } });
             return { ...task, result: task.task };
         }, ctx);
         const event = { event: "ext.another_provider", data: { backgroundWork: [{ conversationId: "5", status: "completed" }, { conversationId: "98", status: "error" }] } };
@@ -247,8 +265,8 @@ describe("Familiar event inbox", () => {
         await refreshActivityTaskObservations(ctx, false, "Other-4", data);
         expect(listFamiliarEvents(ctx).events).toHaveLength(0);
         let emit!: (event: { event: string; data: unknown }) => void;
-        const dispose = createFamiliarSessionObserver(ctx)("Agent", {
-            id: "Agent-4",
+        const dispose = createFamiliarSessionObserver(ctx)("familiar", {
+            id: "familiar-4",
             subscribe: (fn: typeof emit) => { emit = fn; return () => {}; },
             observe: () => () => {},
         } as any);
@@ -262,7 +280,7 @@ describe("Familiar event inbox", () => {
                 id: activity.id, tasks: [expect.objectContaining({ id: "child", hostObserved: expect.objectContaining({ state: "completed" }) })],
             })] }),
         })));
-        expect(await refreshActivityTaskObservations(ctx, false, "Agent-4", data)).toBe(false);
+        expect(await refreshActivityTaskObservations(ctx, false, "familiar-4", data)).toBe(false);
         dispose();
         expect(ctx.events.broadcast).toHaveBeenCalledTimes(1);
         expect(readActivitiesStateSync(ctx).activities[0]?.tasks?.[0]?.hostObserved?.state).toBe("completed");

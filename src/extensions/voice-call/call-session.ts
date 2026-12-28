@@ -925,7 +925,7 @@ class ActiveVoiceCall {
         if (needAbort) {
             // 立即封锁被中止 run 的迟到流式片段，并记录 pendingAbort 防止下一句话被 steer 进垂死 run
             this.suppressCurrentRun = true;
-            const abortPromise: Promise<void> = Promise.resolve(this.ctx.sessions.abort(this.sessionId, { preservePendingMessages: true }))
+            const abortPromise: Promise<void> = Promise.resolve(this.ctx.sessions.abort(this.sessionId))
                 .then(() => undefined, () => undefined)
                 .finally(() => {
                     if (this.pendingAbort === abortPromise) this.pendingAbort = null;

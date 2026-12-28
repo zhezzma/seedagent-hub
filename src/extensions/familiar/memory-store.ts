@@ -329,14 +329,15 @@ export function extractLatestFamiliarEpisode(
             const text = stripRuntimeContextBlock(extractTextContent(message.content));
             if (!text) continue;
             if (isUnsafeMemoryText(text)) return undefined;
-            assistantParts.push(text);
+            // Assistant output before the first genuine user input belongs to an unrelated wake/report.
+            if (users.length) assistantParts.push(text);
             continue;
         }
         if (message.role !== "user") continue;
         const rawText = humanUserEntryText(entry, true);
-        // A synthetic user entry (scheduled wake, subagent report, reset,
-        // compaction, extension-attributed display entry) invalidates the run.
-        if (rawText === undefined) return undefined;
+        // Native steering can mix genuine input into a scheduled or synthetic run.
+        // Ignore those non-human entries rather than throwing away the human turn.
+        if (rawText === undefined) continue;
         const text = stripRuntimeContextBlock(rawText);
         const trimmed = text.trim();
         if (!trimmed) {

@@ -10,7 +10,7 @@ import type { ExtensionContext } from "@seedagent/sdk";
 import { writeFileAtomicSync } from "../../shared/atomic-write.js";
 import { parseModelRef } from "../../shared/model-ref.js";
 import { getFamiliarContext } from "./ctx.js";
-import { DEFAULT_IDENTITY, identityName, initializeFamiliarDocuments, readFamiliarDocument, replaceIdentityName, writeFamiliarDocument } from "./document-store.js";
+import { DEFAULT_IDENTITIES, identityName, initializeFamiliarDocuments, readFamiliarDocument, replaceIdentityName, writeFamiliarDocument } from "./document-store.js";
 import {
     AVATAR_PRESET_IDS,
     FAMILIAR_CUSTOM_AVATAR_MAX_CHARS,
@@ -39,7 +39,6 @@ export const DEFAULT_FAMILIAR_CONFIG: FamiliarConfig = {
 interface StoredProfileFile {
     boundAgentId: string;
     sessionId: string;
-    pendingRetirement?: FamiliarConfig["pendingRetirement"];
     documentsVersion: 1;
     avatarId: FamiliarAvatarId;
     /** 若上传了自定义头像，实际图片文件存放在 extension-data/familiar/avatar.<ext> */
@@ -228,10 +227,6 @@ export function normalizeFamiliarConfig(raw: Record<string, unknown> | undefined
     const obj = raw && typeof raw === "object" ? raw : {};
     const boundAgentId = typeof obj.boundAgentId === "string" ? obj.boundAgentId.trim() : "";
     const sessionId = typeof obj.sessionId === "string" ? obj.sessionId.trim() : "";
-    const retiring = obj.pendingRetirement as FamiliarConfig["pendingRetirement"] | undefined;
-    if (retiring !== undefined && (!retiring || typeof retiring.sessionId !== "string" || typeof retiring.agentId !== "string" || !retiring.agentId)) {
-        throw new Error("Invalid familiar pending retirement");
-    }
     const name = normalizeFamiliarName(obj.name);
     const customAvatar = sanitizeCustomAvatar(obj.customAvatar);
     let avatarId = normalizeAvatarId(obj.avatarId);
@@ -246,7 +241,6 @@ export function normalizeFamiliarConfig(raw: Record<string, unknown> | undefined
     return {
         boundAgentId,
         sessionId,
-        ...(retiring ? { pendingRetirement: { sessionId: retiring.sessionId, agentId: retiring.agentId } } : {}),
         name,
         avatarId,
         ...(customAvatar ? { customAvatar } : {}),
@@ -348,7 +342,6 @@ function writeProfileToDisk(cfg: FamiliarConfig, ctx: ExtensionContext): void {
     const record: StoredProfileFile = {
         boundAgentId: cfg.boundAgentId,
         sessionId: cfg.sessionId,
-        ...(cfg.pendingRetirement ? { pendingRetirement: cfg.pendingRetirement } : {}),
         documentsVersion: 1,
         avatarId: cfg.avatarId,
         memorySyncEnabled: cfg.memorySyncEnabled,
@@ -427,5 +420,5 @@ export function writeFamiliarConfig(
 
 export function canSetInitialFamiliarName(ctx: ExtensionContext = getFamiliarContext()): boolean {
     const config = readFamiliarConfig(ctx);
-    return !existsSync(familiarProfilePath(ctx)) && !config.boundAgentId && readFamiliarDocument("identity",ctx).content === DEFAULT_IDENTITY;
+    return !existsSync(familiarProfilePath(ctx)) && !config.boundAgentId && DEFAULT_IDENTITIES.includes(readFamiliarDocument("identity",ctx).content);
 }

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { ExtensionContext } from "@seedagent/sdk";
 import { writeFileAtomicSync } from "../../shared/atomic-write.js";
 import { readFamiliarConfig } from "./config.js";
+import { isDedicatedFamiliarBinding } from "./ctx.js";
 import { readActivitiesStateSync } from "./activity-store.js";
 import { isUnsafeMemoryText } from "./memory-records.js";
 
@@ -80,7 +81,7 @@ export function listFamiliarEvents(ctx: ExtensionContext) {
 }
 export function createFamiliarEventSource(ctx: ExtensionContext, body: Record<string, unknown>): FamiliarEventSource {
     const cfg = readFamiliarConfig(ctx);
-    if (!cfg.boundAgentId || !cfg.sessionId) throw new Error("Familiar is not bound");
+    if (!isDedicatedFamiliarBinding(cfg,ctx)) throw new Error("Familiar dedicated Agent is not ready");
     const kind = body.kind as ExternalKind;
     if (!EXTERNAL_KINDS.includes(kind)) throw new Error("Unknown event kind");
     const policy = body.policy as EventPolicy;
@@ -104,7 +105,7 @@ export function setFamiliarEventSourceEnabled(ctx: ExtensionContext, id: string,
     const source = state.sources.find(s => s.id === id);
     if (!source) throw new Error("Event source not found");
     const cfg = readFamiliarConfig(ctx);
-    if (enabled && (!cfg.sessionId || cfg.boundAgentId !== source.agentId)) throw new Error("Source belongs to a previous agent binding");
+    if (enabled && (!isDedicatedFamiliarBinding(cfg,ctx) || cfg.boundAgentId !== source.agentId)) throw new Error("Source belongs to a previous agent binding");
     if (enabled && !source.enabled) source.authorizationId = randomUUID();
     source.enabled = enabled;
     save(ctx, state);
@@ -112,7 +113,7 @@ export function setFamiliarEventSourceEnabled(ctx: ExtensionContext, id: string,
 }
 export function isEventWakeAuthorized(ctx: ExtensionContext, sourceId: string, authorizationId?: string): boolean {
     const cfg = readFamiliarConfig(ctx);
-    return Boolean(cfg.sessionId && read(ctx).sources.some(s => s.id === sourceId && s.agentId === cfg.boundAgentId &&
+    return Boolean(isDedicatedFamiliarBinding(cfg,ctx) && read(ctx).sources.some(s => s.id === sourceId && s.agentId === cfg.boundAgentId &&
         s.enabled && s.policy === "wake" && s.wakePrompt && (authorizationId === undefined || s.authorizationId === authorizationId) &&
         (!s.activityId || readActivitiesStateSync(ctx).activities.some(a => a.id === s.activityId))));
 }
@@ -127,7 +128,7 @@ export function acceptExternalFamiliarEvent(ctx: ExtensionContext, body: Record<
     const externalId = text(body.eventId, "event ID", 256);
     const state = read(ctx);
     const source = state.sources.find(s => s.id === sourceId);
-    if (!source || !source.enabled || !cfg.sessionId || source.agentId !== cfg.boundAgentId) throw new Error("Event source is not authorized");
+    if (!isDedicatedFamiliarBinding(cfg,ctx) || !source || !source.enabled || source.agentId !== cfg.boundAgentId) throw new Error("Event source is not authorized");
     if (body.kind !== source.kind) throw new Error("Event kind not authorized by source");
     if (["agentId", "sessionId", "activityId", "prompt", "policy", "wakePrompt"].some(k => k in body)) throw new Error("Event cannot override authorization");
     if (source.activityId && !readActivitiesStateSync(ctx).activities.some(a => a.id === source.activityId)) throw new Error("Linked activity no longer exists");
@@ -183,7 +184,7 @@ export function readAuthorizedFamiliarEvent(ctx: ExtensionContext, id: string) {
     const state = read(ctx);
     const event = state.events.find(e => e.id === id);
     const source = state.sources.find(s => s.id === event?.sourceId);
-    if (!event || !source || !cfg.sessionId || cfg.boundAgentId !== source.agentId || !source.enabled ||
+    if (!isDedicatedFamiliarBinding(cfg,ctx) || !event || !source || cfg.boundAgentId !== source.agentId || !source.enabled ||
         !source.authorizationId || event.authorizationId !== source.authorizationId ||
         (source.activityId && !readActivitiesStateSync(ctx).activities.some(a => a.id === source.activityId))) return undefined;
     return {

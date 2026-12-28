@@ -8,7 +8,7 @@ import { decodeSessionId, type ExtensionContext, type ScheduledInputIdentity } f
 import { writeFileAtomicSync } from "../../shared/atomic-write.js";
 import { readFamiliarConfig } from "./config.js";
 import { isEventWakeAuthorized, readAuthorizedFamiliarEvent } from "./event-inbox.js";
-import { getFamiliarContext } from "./ctx.js";
+import { getFamiliarContext, isDedicatedFamiliarBinding } from "./ctx.js";
 import { hasFamiliarOrigin } from "./types.js";
 
 const MIN_INTERVAL_MS = 5 * 60_000;
@@ -81,7 +81,7 @@ export function applyFamiliarWakeAction(input: FamiliarWakeInput, ctx: Extension
     if (input.action === "list") return plans;
     const cfg = readFamiliarConfig(ctx);
     if (input.action === "create") {
-        if (!cfg.boundAgentId || !cfg.sessionId) throw new Error("Familiar is not bound to an agent");
+        if (!isDedicatedFamiliarBinding(cfg,ctx)) throw new Error("Familiar dedicated Agent is not ready");
         if (plans.filter(p => p.status === "active" || p.status === "paused").length >= MAX_PLANS) throw new Error("Too many active wake plans");
         const interval = input.everyMinutes;
         if (eventSourceId && (interval !== undefined || eventWakeProblem({ eventSourceId, eventAuthorizationId, eventId }, ctx))) throw new Error("Event wake is not authorized or event is unavailable");
@@ -111,7 +111,7 @@ export function applyFamiliarWakeAction(input: FamiliarWakeInput, ctx: Extension
     if (input.action === "cancel") plan.status = "cancelled";
     else if (input.action === "pause" && plan.status === "active") plan.status = "paused";
     else if (input.action === "resume" && plan.status === "paused") {
-        if (!cfg.boundAgentId || !cfg.sessionId) throw new Error("Familiar is not bound to an agent");
+        if (!isDedicatedFamiliarBinding(cfg,ctx)) throw new Error("Familiar dedicated Agent is not ready");
         if (eventWakeProblem(plan, ctx)) throw new Error("Event source or reference is no longer authorized");
         plan.agentId = cfg.boundAgentId;
         if (plan.nextRunAt <= now || input.runAt !== undefined) {
@@ -178,9 +178,10 @@ export function isFamiliarWakeRunning(sessionId: string, ctx: ExtensionContext =
 export function recoverFamiliarWakes(ctx: ExtensionContext): Promise<void> | undefined {
     const state = runner(ctx);
     if (state.delivery) return state.delivery;
-    if (state.wakingSessionId || state.stopped || ctx.host.isShuttingDown()) return;
+    const cfg = readFamiliarConfig(ctx);
+    if (state.wakingSessionId || state.stopped || ctx.host.isShuttingDown() || !isDedicatedFamiliarBinding(cfg,ctx)) return;
     const plans = readFamiliarWakePlans(ctx);
-    const pending = plans.find(p => p.lastRun?.status === "running");
+    const pending = plans.find(p => p.agentId === cfg.boundAgentId && p.lastRun?.status === "running" && (!p.claim || p.claim.sessionId === cfg.sessionId));
     if (!pending) return;
     if (!pending.claim) {
         // A pre-upgrade claim has no exact branch/receipt identity and cannot be replayed.
@@ -208,7 +209,7 @@ function cancelUnavailableEvent(plan: FamiliarWakePlan, reason: string): void {
 
 function currentPlan(input: WakeTaskInput, ctx: ExtensionContext): FamiliarWakePlan | undefined {
     const cfg = readFamiliarConfig(ctx);
-    if (runner(ctx).retiringSessionId === input.sessionId || cfg.sessionId !== input.sessionId || !cfg.boundAgentId ||
+    if (runner(ctx).retiringSessionId === input.sessionId || cfg.sessionId !== input.sessionId || !isDedicatedFamiliarBinding(cfg,ctx) ||
         decodeSessionId(input.sessionId)?.agentId !== cfg.boundAgentId) return undefined;
     const plans = readFamiliarWakePlans(ctx);
     const plan = plans.find(p =>
@@ -284,7 +285,8 @@ function deliverClaim(plan: FamiliarWakePlan, ctx: ExtensionContext, signal?: Ab
     const state = runner(ctx);
     const claim = plan.claim;
     const at = plan.lastRun?.at;
-    if (!claim || at === undefined || state.wakingSessionId || state.stopped) return Promise.resolve();
+    const binding = readFamiliarConfig(ctx);
+    if (!claim || at === undefined || state.wakingSessionId || state.stopped || !isDedicatedFamiliarBinding(binding,ctx) || plan.agentId !== binding.boundAgentId || claim.sessionId !== binding.sessionId) return Promise.resolve();
     state.wakingSessionId = claim.sessionId;
     const getCurrent = () => readFamiliarWakePlans(ctx).find(p => p.id === plan.id &&
         p.lastRun?.at === at && p.lastRun.status === "running" &&
@@ -292,7 +294,7 @@ function deliverClaim(plan: FamiliarWakePlan, ctx: ExtensionContext, signal?: Ab
     const authorized = () => {
         const latest = getCurrent();
         const cfg = readFamiliarConfig(ctx);
-        return Boolean(latest && latest.scheduleId === claim.scheduleId &&
+        return Boolean(isDedicatedFamiliarBinding(cfg,ctx) && latest && latest.scheduleId === claim.scheduleId &&
             (latest.status === "active" || latest.status === "completed") &&
             cfg.sessionId === claim.sessionId && cfg.boundAgentId === latest.agentId &&
             !eventWakeProblem(latest, ctx) && state.retiringSessionId !== claim.sessionId &&
@@ -412,7 +414,7 @@ function serializeReconcile(ctx: ExtensionContext, job: () => Promise<void>): Pr
 }
 
 async function syncSessionWakeTasks(sessionId: string, ctx: ExtensionContext, cancelAll = false): Promise<void> {
-    if (!sessionId) return;
+    if (!sessionId || (!cancelAll && !isDedicatedFamiliarBinding(readFamiliarConfig(ctx),ctx))) return;
     const reconciliation = await ctx.sessions.withSessionDocs(sessionId, async (harness, conversationId) => {
         const conversation = await harness.conversation(conversationId, BACKGROUND_CONTEXT);
         if (!conversation) return;
@@ -428,6 +430,7 @@ async function syncSessionWakeTasks(sessionId: string, ctx: ExtensionContext, ca
                 } while (cursor);
             }
             const cfg = readFamiliarConfig(ctx);
+            if (!cancelAll && !isDedicatedFamiliarBinding(cfg,ctx)) return [];
             const wanted = cancelAll || runner(ctx).retiringSessionId === sessionId || cfg.sessionId !== sessionId ? [] :
                 readFamiliarWakePlans(ctx).filter(p => (p.status === "active" || p.status === "completed" && p.lastRun?.status === "running") && p.agentId === cfg.boundAgentId && p.scheduleId && (!p.eventSourceId || Boolean(p.eventAuthorizationId && isEventWakeAuthorized(ctx, p.eventSourceId, p.eventAuthorizationId))));
             const known = new Set<string>();
@@ -459,6 +462,7 @@ async function syncSessionWakeTasks(sessionId: string, ctx: ExtensionContext, ca
 export function reconcileFamiliarWakes(ctx: ExtensionContext): Promise<void> {
     return serializeReconcile(ctx, async () => {
         const cfg = readFamiliarConfig(ctx);
+        if (!isDedicatedFamiliarBinding(cfg,ctx)) return;
         const plans = readFamiliarWakePlans(ctx);
         let changed = false;
         for (const p of plans) {
@@ -487,6 +491,7 @@ export async function startFamiliarWakes(ctx: ExtensionContext, onChanged?: () =
     state.onChanged = onChanged;
     state.stopped = false;
     state.retiringSessionId = undefined;
+    if (!isDedicatedFamiliarBinding(readFamiliarConfig(ctx),ctx)) return;
     recoverFamiliarWakes(ctx);
     await reconcileFamiliarWakes(ctx);
 }

@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@seedagent/sdk";
 import { readFamiliarConfig } from "./config.js";
+import { isDedicatedFamiliarBinding } from "./ctx.js";
 import { readActivitiesStateSync } from "./activity-store.js";
 import { acceptExternalFamiliarEvent, finishFamiliarEvent, isEventWakeAuthorized, listFamiliarEvents, setFamiliarEventSourceEnabled } from "./event-inbox.js";
 import { manageFamiliarWake } from "./activity-integration.js";
@@ -7,6 +8,7 @@ import { applyFamiliarWakeAction, readFamiliarWakePlans, reconcileFamiliarWakes 
 
 function currentSource(ctx: ExtensionContext, sourceId: string) {
     const cfg = readFamiliarConfig(ctx);
+    if (!isDedicatedFamiliarBinding(cfg,ctx)) return undefined;
     return listFamiliarEvents(ctx).sources.find(s => s.id === sourceId && s.enabled && cfg.sessionId && s.agentId === cfg.boundAgentId &&
         (!s.activityId || readActivitiesStateSync(ctx).activities.some(a => a.id === s.activityId)));
 }

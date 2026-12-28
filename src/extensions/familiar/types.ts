@@ -3,7 +3,8 @@
  */
 
 export const FAMILIAR_EXTENSION_ID = "familiar";
-export const FAMILIAR_ORIGIN_KEY = "familiar";
+export const FAMILIAR_AGENT_ID = "familiar";
+export const FAMILIAR_ORIGIN_KEY = "familiar-dedicated";
 /** A truthy marker alone cannot establish the hidden companion's identity. */
 export function hasFamiliarOrigin(origin: unknown, agentId: string): boolean {
     const marker = origin && typeof origin === "object" ? (origin as Record<string, unknown>)[FAMILIAR_ORIGIN_KEY] : undefined;
@@ -48,12 +49,10 @@ export interface FamiliarMemoryModelConfig {
 }
 
 export interface FamiliarConfig {
-    /** 绑定的宿主 Agent ID（空串表示尚未初始化，待引导或默认挑选） */
+    /** Dedicated Agent ID; empty before setup. */
     boundAgentId: string;
     /** 当前活跃的陪伴精灵隐藏原生会话 ID */
     sessionId: string;
-    /** A committed replacement whose previous authorized session still needs retirement. */
-    pendingRetirement?: { sessionId: string; agentId: string };
     /** 陪伴精灵显示名称 */
     name: string;
     /** 形象预设 ID 或 custom */
@@ -130,14 +129,6 @@ export type FamiliarActivitiesState = {
     nextSeq: number;
     rev: number;
 };
-
-export interface FamiliarAgentOption {
-    id: string;
-    name: string;
-    avatar?: string;
-    description?: string;
-    workspaceDir?: string;
-}
 
 export type FamiliarSceneOrigin = "auto" | "manual";
 
@@ -283,8 +274,9 @@ export interface FamiliarStatePayload {
     canSetInitialName?: boolean;
     config: FamiliarConfig;
     sessionExists: boolean;
+    needsModel: boolean;
     boundAgentMissing: boolean;
-    agents: FamiliarAgentOption[];
+    legacyBinding: boolean;
     activities: FamiliarActivity[];
     counts: {
         inProgress: number;
@@ -295,5 +287,4 @@ export interface FamiliarStatePayload {
     memory?: FamiliarMemoryOverview;
     capabilities?: FamiliarCapabilitiesSummary;
     rev: number;
-    rebound?: boolean;
 }

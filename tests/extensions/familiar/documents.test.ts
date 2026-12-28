@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ExtensionContext } from "@seedagent/sdk";
 import { canSetInitialFamiliarName, readFamiliarConfig, writeFamiliarConfig } from "@/extensions/familiar/config.js";
-import { FamiliarDocumentConflict, initializeFamiliarDocuments, readFamiliarDocument, writeFamiliarDocument } from "@/extensions/familiar/document-store.js";
+import { DEFAULT_IDENTITIES, FamiliarDocumentConflict, initializeFamiliarDocuments, readFamiliarDocument, writeFamiliarDocument } from "@/extensions/familiar/document-store.js";
 import { buildFamiliarRuntimeInstruction } from "@/extensions/familiar/session-manager.js";
 import { searchFamiliarMemory,upsertFamiliarMemoryRecord,recordFamiliarEpisode } from "@/extensions/familiar/memory-store.js";
 
@@ -12,7 +12,7 @@ const roots: string[] = [];
 function context(): ExtensionContext {
     const dataDir=mkdtempSync(join(tmpdir(),"familiar-documents-"));
     roots.push(dataDir);
-    return {paths:{dataDir},config:{get:()=>({})}} as unknown as ExtensionContext;
+    return {paths:{dataDir},config:{get:()=>({})},agents:{has:()=>true,load:()=>({internal:false,managedBy:"familiar"})}} as unknown as ExtensionContext;
 }
 afterEach(()=>{for(const root of roots.splice(0))rmSync(root,{recursive:true,force:true});});
 const edit=(id: "identity"|"soul"|"user"|"memory",content:string,ctx:ExtensionContext)=>writeFamiliarDocument(id,content,readFamiliarDocument(id,ctx).revision,ctx);
@@ -38,8 +38,8 @@ describe("Familiar curated documents",()=>{
         mkdirSync(join(root,"memory","scene_blocks"),{recursive:true});
         writeFileSync(join(root,"memory","persona.md"),"Old user portrait");
         writeFileSync(join(root,"memory","scene_blocks","notes.md"),"# notes\n\n- [2026-12-24] original note\n");
-        expect(readFamiliarConfig(ctx).name).toBe("Dot");
-        expect(readFamiliarDocument("identity",ctx).content).toBe("Name: Dot\n");
+        const nickname=readFamiliarConfig(ctx).name;
+        expect(DEFAULT_IDENTITIES).toContain(`Name: ${nickname}\n`); expect(readFamiliarDocument("identity",ctx).content).toBe(`Name: ${nickname}\n`); initializeFamiliarDocuments(ctx); expect(readFamiliarConfig(ctx).name).toBe(nickname); expect(canSetInitialFamiliarName(ctx)).toBe(true);
         for(const id of ["soul","user","memory"] as const) expect(readFamiliarDocument(id,ctx).content).toBe("");
         expect(existsSync(join(root,"profile.json"))).toBe(false);
         writeFamiliarConfig({name:"Companion",instructions:"New SOUL phrase"},ctx);
@@ -142,7 +142,7 @@ describe("Familiar curated documents",()=>{
     it("keeps manual documents independent of automatic-memory toggle and isolates hidden session",async()=>{
         const ctx=context();
         expect(canSetInitialFamiliarName(ctx)).toBe(true);
-        writeFamiliarConfig({name:"Dot",boundAgentId:"a",sessionId:"s"},ctx);
+        writeFamiliarConfig({name:"Dot",boundAgentId:"familiar",sessionId:"s"},ctx);
         edit("identity","Name: Dot\nIDENTITY_MARK",ctx);
         edit("soul","SOUL_MARK",ctx);
         edit("user","USER_MARK",ctx);

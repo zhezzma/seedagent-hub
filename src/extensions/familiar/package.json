@@ -2,7 +2,7 @@
   "name": "familiar",
   "version": "1.0.1",
   "type": "module",
-  "description": "陪伴精灵（Familiar）：挂靠在指定 Agent 下的单线常驻隐藏原生会话，独立存储人设头像、长期记忆、活动进度时间线与文件账本（脱离会话与 Agent，换绑仍保留），支持像素形象、自定义行为准则与全原生宿主能力。",
+  "description": "陪伴精灵，拥有独立专属 Agent 和原生会话；支持头像、长期记忆、活动、计划与文件记录。",
   "engines": {
     "seedagent": "^1.0.0"
   },
@@ -19,7 +19,7 @@
       "./index.ts"
     ],
     "sessionOrigins": {
-      "familiar": {
+      "familiar-dedicated": {
         "requiredField": "mode",
         "category": "familiar",
         "identitySource": "session",
@@ -27,11 +27,11 @@
         "groupLabel": "陪伴精灵",
         "machineCreated": true,
         "hiddenFromListings": true,
-        "defaultInteractionMode": "messaging",
         "capabilities": {
           "branching": false,
           "messageRewrite": true,
           "steer": true,
+          "sendAsSteer": true,
           "modelConfig": true,
           "compaction": true,
           "builtinCommands": true,

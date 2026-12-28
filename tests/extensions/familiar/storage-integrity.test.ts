@@ -80,8 +80,8 @@ describe("familiar persistent assets and stale snapshots", () => {
     it("merges out-of-order config and activity revisions independently", () => {
         const base = {
             initialized: true, config: { name: "New", boundAgentId: "b", updatedAt: 15, sessionId: "b-2" },
-            sessionExists: true, boundAgentMissing: false, agents: [], activities: [{ id: "5" }], counts: {},
-            rev: 6, rebound: true,
+            sessionExists: true, boundAgentMissing: false, legacyBinding: false, activities: [{ id: "5" }], counts: {},
+            rev: 6,
         } as unknown as FamiliarStatePayload;
         const late = {
             ...base, config: { ...base.config, name: "Old", boundAgentId: "a", updatedAt: 14, sessionId: "a-1" },
@@ -91,7 +91,6 @@ describe("familiar persistent assets and stale snapshots", () => {
         expect(merged.config).toBe(base.config);
         expect(merged.activities).toBe(late.activities);
         expect(merged.sessionExists).toBe(true);
-        expect(merged.rebound).toBeUndefined();
         const freshConfig = { ...base, config: { ...base.config, name: "Newest", updatedAt: 16 }, rev: 5 };
         const newer = mergeFamiliarState(merged, freshConfig);
         expect(newer.config.name).toBe("Newest");

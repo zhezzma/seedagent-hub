@@ -122,6 +122,7 @@ const avatarDraft = reactive({ avatarId: "owl" as FamiliarAvatarId, customAvatar
 const savedAvatar = ref<typeof avatarDraft | null>(null);
 const savingAvatar = ref(false);
 const clearingHistory = ref(false);
+const rebuildingSession = ref(false);
 const avatarFileInputRef = ref<HTMLInputElement | null>(null);
 
 const state = computed(() => store.state.value);
@@ -488,29 +489,65 @@ async function saveAvatar() {
     } finally { savingAvatar.value = false; }
 }
 
+async function rebuildConversation() {
+    const expectedSessionId = config.value?.sessionId;
+    if (clearingHistory.value || rebuildingSession.value || !state.value?.sessionExists || !expectedSessionId) return;
+    rebuildingSession.value = true;
+    try {
+        const ok = await ctx.ui.confirm({
+            title: tr("重建会话", "Rebuild session"),
+            message: tr("旧聊天会话将移入回收站，并创建新的会话。保留陪伴精灵、记忆、活动、文件、计划及个人设置。", "Move the old chat to the recycle bin and create a new session. Familiar, memory, activities, files, plans and personal settings stay unchanged."),
+            confirmText: tr("重建", "Rebuild"),
+            danger: true,
+        });
+        if (!ok || memoryEditorDisposed) return;
+        const result = await ctx.api.ext<{ sessionId: string; previousSessionDeleted: boolean; wakePlansRestored: boolean; state?: unknown }>("/rebuild", {
+            method: "POST",
+            body: { confirmRebuild: true, expectedSessionId },
+        });
+        store.applyIncomingState(result.state);
+        if (!result.state) await store.refreshState(ctx, { silent: true });
+        if (memoryEditorDisposed) return;
+        if (result.previousSessionDeleted && result.wakePlansRestored) ctx.ui.toast.success(tr("陪伴精灵会话已重建", "Familiar session rebuilt"));
+        else {
+            if (!result.previousSessionDeleted) ctx.ui.toast.warning(tr("新会话已建立，但旧会话删除失败。", "New session created, but the previous session could not be deleted."));
+            if (!result.wakePlansRestored) ctx.ui.toast.warning(tr("新会话已建立，但计划清理或恢复未完成。", "New session created, but wake cleanup or restoration did not complete."));
+        }
+        ctx.ui.closeSelf?.();
+        ctx.ui.navigate(`/chat/${encodeURIComponent(result.sessionId)}`);
+    } catch (err) {
+        if (!memoryEditorDisposed) ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+        rebuildingSession.value = false;
+    }
+}
+
 async function clearConversationRecords() {
-    if (clearingHistory.value) return;
+    const expectedSessionId = config.value?.sessionId;
+    if (clearingHistory.value || rebuildingSession.value || !state.value?.sessionExists || !expectedSessionId) return;
     clearingHistory.value = true;
     try {
-    const ok = await ctx.ui.confirm({
-        title: tr("清空聊天记录", "Clear Chat History"),
-        message: tr(
-            "清空当前陪伴精灵的聊天记录，保留原有会话、独立记忆、活动、文件、唤醒计划和人格设定。确定继续吗？",
-            "This resets the current Familiar chat in place, preserving its session, memory, activities, files, wake plans, and persona. Continue?",
-        ),
-        confirmText: tr("确认清空聊天记录", "Clear Chat"),
-        danger: true,
-    });
-    if (!ok) return;
-        await ctx.api.ext<{ sessionId: string }>("/clear", {
-            method: "POST",
-            body: { confirmClear: true },
+        const ok = await ctx.ui.confirm({
+            title: tr("清空聊天记录", "Clear Chat History"),
+            message: tr(
+                "清空当前陪伴精灵的聊天记录，保留原有会话、独立记忆、活动、文件、唤醒计划和人格设定。确定继续吗？",
+                "This resets the current Familiar chat in place, preserving its session, memory, activities, files, wake plans, and persona. Continue?",
+            ),
+            confirmText: tr("确认清空聊天记录", "Clear Chat"),
+            danger: true,
         });
-        await store.refreshState(ctx, { silent: true });
-        ctx.ui.toast.success(tr("已清空陪伴精灵聊天记录", "Familiar chat history cleared"));
-        ctx.ui.closeSelf?.();
+        if (!ok || memoryEditorDisposed || config.value?.sessionId !== expectedSessionId) return;
+        const result = await ctx.api.ext<{ sessionId: string; state?: unknown }>("/clear", {
+            method: "POST",
+            body: { confirmClear: true, expectedSessionId },
+        });
+        store.applyIncomingState(result.state);
+        if (!memoryEditorDisposed) {
+            ctx.ui.attachToSession(result.sessionId);
+            ctx.ui.toast.success(tr("已清空陪伴精灵聊天记录", "Familiar chat history cleared"));
+        }
     } catch (err) {
-        ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
+        if (!memoryEditorDisposed) ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
     } finally {
         clearingHistory.value = false;
     }
@@ -860,7 +897,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-else-if="activeTab === 'events'" class="flex-1 min-h-0 overflow-y-auto px-4 py-3">
-            <FamiliarEvents :activities="activities" :bound-agent-id="config?.boundAgentId" />
+            <FamiliarEvents :activities="activities" :bound-agent-id="state?.initialized && state.sessionExists ? config?.boundAgentId : undefined" />
         </div>
 
         <div v-else-if="activeTab === 'plans'" class="flex-1 min-h-0 overflow-y-auto px-4 py-3">
@@ -926,8 +963,13 @@ onBeforeUnmount(() => {
             </div>
             <p class="py-2.5 text-xs leading-relaxed text-base-content/55">{{ tr("记忆独立保存，清空聊天和更换智能体都不会丢失。", "Memory persists across chat resets and agent changes.") }}</p>
             <button type="button" class="w-full min-h-9 flex items-center gap-2 border-t border-base-300/60 py-2.5 text-left text-sm text-error cursor-pointer"
-                :disabled="clearingHistory || savingAvatar || !!editingMem" @click="clearConversationRecords">
+                :disabled="clearingHistory || rebuildingSession || savingAvatar || !!editingMem || !state?.sessionExists" @click="clearConversationRecords">
                 <span class="flex-1">{{ clearingHistory ? tr("清空中…", "Clearing…") : tr("清空聊天记录", "Clear chat history") }}</span>
+                <ChevronRightIcon class="w-4 h-4 shrink-0" />
+            </button>
+            <button type="button" class="w-full min-h-9 flex items-center gap-2 border-t border-base-300/60 py-2.5 text-left text-sm text-error cursor-pointer"
+                :disabled="clearingHistory || rebuildingSession || savingAvatar || !!editingMem || !state?.sessionExists" @click="rebuildConversation">
+                <span class="flex-1">{{ rebuildingSession ? tr("重建中…", "Rebuilding…") : tr("重建会话", "Rebuild session") }}</span>
                 <ChevronRightIcon class="w-4 h-4 shrink-0" />
             </button>
         </div>

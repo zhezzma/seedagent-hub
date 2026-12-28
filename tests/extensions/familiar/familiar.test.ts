@@ -15,6 +15,7 @@ import {
 } from "@/extensions/familiar/config.js";
 import {
     activate,
+    captureFamiliarRunEnd,
     createFamiliarSessionObserver,
     extension as familiarExtension,
 } from "@/extensions/familiar/index.js";
@@ -41,14 +42,15 @@ import {
     buildFamiliarRuntimeInstruction,
     ensureFamiliarSession,
     injectFamiliarContextIntoMessages,
-    rebindFamiliarAgent,
 } from "@/extensions/familiar/session-manager.js";
 import { createFamiliarRoutes } from "@/extensions/familiar/server-routes.js";
 import { setFamiliarContext } from "@/extensions/familiar/ctx.js";
 import * as familiarConfigModule from "@/extensions/familiar/config.js";
+import * as familiarWakeModule from "@/extensions/familiar/wake.js";
+import * as familiarActivityModule from "@/extensions/familiar/activity-store.js";
 import { applyFamiliarWakeAction, readFamiliarWakePlans, FAMILIAR_WAKE_PREFIX } from "@/extensions/familiar/wake.js";
 import { createFamiliarEventSource, listFamiliarEvents } from "@/extensions/familiar/event-inbox.js";
-import { recoverFamiliarRetirement } from "@/extensions/familiar/session-manager.js";
+import { FAMILIAR_AGENT_ID, FAMILIAR_ORIGIN_KEY, hasFamiliarOrigin } from "@/extensions/familiar/types.js";
 import { getExistingFamiliarRoute } from "@/extensions/familiar/ui-src/state-merge.js";
 
 interface HarnessState {
@@ -134,16 +136,20 @@ function createTestHarness(): HarnessState {
             save: (agentId: string, cfg: Record<string, unknown>) => {
                 agentsMap.set(agentId, { ...cfg });
             },
+            create: vi.fn(async (agentId: string, cfg: Record<string, unknown>) => { const agent={ id:agentId, ...cfg }; agentsMap.set(agentId,agent); return agent; }),
+            reload: vi.fn(async (agentId: string) => ({ ...agentsMap.get(agentId) })),
             getDisplayName: (agentId: string) => String(agentsMap.get(agentId)?.name ?? agentId),
             isExtensionDisabled: () => false,
             getSkills: async () => [{ name: "s1", description: "d", filePath: "/s1", content: "" }],
             getTools: async () => [{ name: "bash" }, { name: "read" }],
         },
+        models: { listAuthorizedCatalog: async () => [{ provider: "test", models: [{ id: "custom/model", name: "Custom model" }] }] },
         sessions: {
             new: async (agentId: string) => {
                 const seq = state.nextSeq++;
                 const sid = encodeSessionId(agentId, seq);
-                sessions.set(sid, { agentId, origin: {}, meta: {} });
+                const agent = agentsMap.get(agentId);
+                sessions.set(sid, { agentId, origin: {}, meta: { provider: agent?.defaultProvider, model: agent?.defaultModel } });
                 return sid;
             },
             exists: async (sid: string) => sessions.has(sid),
@@ -175,6 +181,7 @@ function createTestHarness(): HarnessState {
             resolveSessionScopeId: async (_api: unknown, convId: number) => convId,
             readMeta: async (api: { __agentId?: string }, convId: number) => ({ origin: sessions.get(encodeSessionId(api.__agentId ?? '', convId))?.origin }),
             trackRunEndWork: vi.fn(),
+            withSessionDocs: async () => undefined,
         },
         events: {
             emit: (sessionId: string, event: string, data: unknown) => {
@@ -202,7 +209,7 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         setFamiliarContext(undefined);
     });
     it("repairs only the existing bound identity on startup without rewriting its profile", async () => {
-        const first = await ensureFamiliarSession({ agentId: "main", name: "XiaoSong" }, h.ctx);
+        const first = await ensureFamiliarSession({ model: "test/custom/model", name: "XiaoSong" }, h.ctx);
         const bound = h.sessions.get(first.sessionId)!;
         bound.meta.title = "Previous chat title";
         bound.meta.titleSet = false;
@@ -226,9 +233,9 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
     });
 
     it("clears the bound chat through the native reset without replacing the hidden root", async () => {
-        const first = await ensureFamiliarSession({ agentId: "main", name: "Dot" }, h.ctx);
+        const first = await ensureFamiliarSession({ model: "test/custom/model", name: "Dot" }, h.ctx);
         const broadcast = vi.spyOn(h.ctx.events, "broadcast");
-        const result = await familiarSessionModule.clearFamiliarSessionHistory(h.ctx);
+        const result = await familiarSessionModule.clearFamiliarSessionHistory(first.sessionId,h.ctx);
         expect(result.sessionId).toBe(first.sessionId);
         expect(readFamiliarConfig(h.ctx).sessionId).toBe(first.sessionId);
         expect(h.ctx.sessions.reset).toHaveBeenCalledExactlyOnceWith(first.sessionId);
@@ -238,13 +245,131 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({ sessionId: first.sessionId, refreshMessages: "always" }));
     });
 
+    it("returns the cleared session ID even when post-reset state broadcast and projection fail", async()=>{
+        const first=await ensureFamiliarSession({model:"test/custom/model"},h.ctx);
+        const read=vi.spyOn(familiarActivityModule,"readActivitiesStateSync")
+            .mockImplementationOnce(()=>{throw new Error("broadcast projection failed");})
+            .mockImplementationOnce(()=>{throw new Error("REST projection failed");});
+        try {
+            const response=await createFamiliarRoutes().request("/clear",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({confirmClear:true,expectedSessionId:first.sessionId})});
+            expect(response.status).toBe(200);
+            const {payload}=await response.json();
+            expect(payload.sessionId).toBe(first.sessionId);
+            expect(payload.state).toBeUndefined();
+            expect(h.ctx.sessions.reset).toHaveBeenCalledExactlyOnceWith(first.sessionId);
+            expect(h.ctx.log.warn).toHaveBeenCalledWith(expect.stringContaining("clear state broadcast failed"));
+            expect(h.ctx.log.warn).toHaveBeenCalledWith(expect.stringContaining("clear state projection failed"));
+        } finally { read.mockRestore(); }
+    });
+
+    it("rebuilds only the confirmed owned chat, keeps the dedicated Agent and extension assets, and rejects stale repeats", async()=>{
+        const first = await ensureFamiliarSession({name:"Dot",model:"test/custom/model"},h.ctx);
+        const previousAgent = h.ctx.agents.load(FAMILIAR_AGENT_ID);
+        const ordinary = await h.ctx.sessions.new("main");
+        await mutateActivitiesState(cur=>applyCreateActivity(cur,{title:"Keep activity"}),h.ctx);
+        await recordFamiliarEpisode({agentId:FAMILIAR_AGENT_ID,sessionId:first.sessionId,user:"Keep memory",assistant:"Sure"},h.ctx);
+        writeFamiliarConfig({avatarId:"sprout",memorySyncEnabled:false},h.ctx);
+        const configBefore=readFamiliarConfig(h.ctx);
+        const activityBefore=readFileSync(activitiesFilePath(h.ctx),"utf8");
+        const memoryBefore=readFileSync(familiarEpisodesPath(h.ctx),"utf8");
+        const app=createFamiliarRoutes();
+        const request=(body:unknown)=>app.request("/rebuild",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+        expect((await request({expectedSessionId:first.sessionId})).status).toBe(400);
+        expect(h.deleted).toEqual([]);
+        const response=await request({confirmRebuild:true,expectedSessionId:first.sessionId});
+        expect(response.status).toBe(200);
+        const {payload}=await response.json();
+        expect(payload.previousSessionDeleted).toBe(true);
+        expect(payload.wakePlansRestored).toBe(true);
+        expect(payload.sessionId).not.toBe(first.sessionId);
+        expect(h.deleted).toEqual([first.sessionId]);
+        expect(h.sessions.get(first.sessionId)?.deleted).toBe(true);
+        expect(h.sessions.get(ordinary)?.deleted).not.toBe(true);
+        expect(h.ctx.agents.load(FAMILIAR_AGENT_ID)).toEqual(previousAgent);
+        expect(readFamiliarConfig(h.ctx)).toMatchObject({...configBefore,sessionId:payload.sessionId,updatedAt:expect.any(Number)});
+        expect(readFileSync(activitiesFilePath(h.ctx),"utf8")).toBe(activityBefore);
+        expect(readFileSync(familiarEpisodesPath(h.ctx),"utf8")).toBe(memoryBefore);
+        expect(h.sessions.get(payload.sessionId)?.meta).toMatchObject({provider:"test",model:"custom/model"});
+        expect((await request({confirmRebuild:true,expectedSessionId:first.sessionId})).status).toBe(400);
+        expect(h.deleted).toEqual([first.sessionId]);
+        const clear=(body:unknown)=>app.request("/clear",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+        expect((await clear({confirmClear:true})).status).toBe(400);
+        expect((await clear({confirmClear:true,expectedSessionId:first.sessionId})).status).toBe(400);
+        expect(h.ctx.sessions.reset).not.toHaveBeenCalled();
+        expect((await clear({confirmClear:true,expectedSessionId:payload.sessionId})).status).toBe(200);
+        expect(h.ctx.sessions.reset).toHaveBeenCalledExactlyOnceWith(payload.sessionId);
+    });
+
+    it("does not delete before successful creation and reports a native delete failure without deleting the new root", async()=>{
+        const first=await ensureFamiliarSession({model:"test/custom/model"},h.ctx);
+        const create=vi.spyOn(h.ctx.sessions,"new").mockRejectedValueOnce(new Error("create failed"));
+        try { await expect(familiarSessionModule.rebuildFamiliarSession(first.sessionId,h.ctx)).rejects.toThrow("create failed"); }
+        finally { create.mockRestore(); }
+        expect(readFamiliarConfig(h.ctx).sessionId).toBe(first.sessionId);
+        expect(h.deleted).toEqual([]);
+        const remove=vi.spyOn(h.ctx.sessions,"delete").mockResolvedValueOnce(false);
+        const cancel=vi.spyOn(familiarWakeModule,"cancelFamiliarSessionWakeTasks");
+        try {
+            const next=await familiarSessionModule.rebuildFamiliarSession(first.sessionId,h.ctx);
+            expect(next.previousSessionDeleted).toBe(false);
+            expect(next.wakePlansRestored).toBe(true);
+            expect(cancel).toHaveBeenCalledExactlyOnceWith(first.sessionId,h.ctx);
+            expect(next.sessionId).not.toBe(first.sessionId);
+            expect(readFamiliarConfig(h.ctx).sessionId).toBe(next.sessionId);
+            expect(remove).toHaveBeenCalledExactlyOnceWith(first.sessionId);
+            expect(h.sessions.get(next.sessionId)?.deleted).not.toBe(true);
+            await expect(familiarSessionModule.rebuildFamiliarSession(first.sessionId,h.ctx)).rejects.toThrow("changed");
+            expect(remove).toHaveBeenCalledTimes(1);
+        } finally { remove.mockRestore(); cancel.mockRestore(); }
+    });
+
+    it("returns the committed new session with a wake failure flag and still tries both cleanup and restoration", async()=>{
+        const first=await ensureFamiliarSession({model:"test/custom/model"},h.ctx);
+        const cleanup=vi.spyOn(familiarWakeModule,"cancelFamiliarSessionWakeTasks").mockRejectedValueOnce(new Error("old cleanup failed"));
+        const restore=vi.spyOn(familiarWakeModule,"reconcileFamiliarWakes").mockRejectedValueOnce(new Error("plan restore failed"));
+        const app=createFamiliarRoutes();
+        const body={confirmRebuild:true,expectedSessionId:first.sessionId};
+        const request=()=>app.request("/rebuild",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+        try {
+            const response=await request();
+            expect(response.status).toBe(200);
+            const {payload}=await response.json();
+            expect(payload).toMatchObject({previousSessionDeleted:true,wakePlansRestored:false,sessionId:readFamiliarConfig(h.ctx).sessionId});
+            expect(payload.sessionId).not.toBe(first.sessionId);
+            expect(payload.state.config.sessionId).toBe(payload.sessionId);
+            expect(h.deleted).toEqual([first.sessionId]);
+            expect(cleanup).toHaveBeenCalledExactlyOnceWith(first.sessionId,h.ctx);
+            expect(restore).toHaveBeenCalledExactlyOnceWith(h.ctx);
+            expect((await request()).status).toBe(400);
+            expect(h.deleted).toEqual([first.sessionId]);
+        } finally { cleanup.mockRestore(); restore.mockRestore(); }
+    });
+
+    it("returns the committed ID even when broadcast and REST state projection fail", async()=>{
+        const first=await ensureFamiliarSession({model:"test/custom/model"},h.ctx);
+        const read=vi.spyOn(familiarActivityModule,"readActivitiesStateSync")
+            .mockImplementationOnce(()=>{throw new Error("broadcast projection failed");})
+            .mockImplementationOnce(()=>{throw new Error("REST projection failed");});
+        try {
+            const response=await createFamiliarRoutes().request("/rebuild",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({confirmRebuild:true,expectedSessionId:first.sessionId})});
+            expect(response.status).toBe(200);
+            const {payload}=await response.json();
+            expect(payload).toMatchObject({previousSessionDeleted:true,wakePlansRestored:true,sessionId:readFamiliarConfig(h.ctx).sessionId});
+            expect(payload.sessionId).not.toBe(first.sessionId);
+            expect(payload.state).toBeUndefined();
+            expect(h.deleted).toEqual([first.sessionId]);
+            expect(h.ctx.log.warn).toHaveBeenCalledWith(expect.stringContaining("rebuild state broadcast failed"));
+            expect(h.ctx.log.warn).toHaveBeenCalledWith(expect.stringContaining("rebuild state projection failed"));
+        } finally { read.mockRestore(); }
+    });
+
     it("only resolves registered file references for the current familiar session, without altering activities", async () => {
-        const { sessionId } = await ensureFamiliarSession({ agentId: "main", name: "Dot" }, h.ctx);
-        const workspace = h.ctx.paths.resolveWorkspaceDir(h.ctx.agents.load("main"));
+        const { sessionId } = await ensureFamiliarSession({ model: "test/custom/model", name: "Dot" }, h.ctx);
+        const workspace = h.ctx.paths.resolveWorkspaceDir(h.ctx.agents.load(FAMILIAR_AGENT_ID));
         mkdirSync(join(workspace, "familiar"), { recursive: true });
         // The bound workspace differs from the agent default data directory.
-        mkdirSync(h.ctx.paths.agentWorkspaceDir("main"), { recursive: true });
-        writeFileSync(join(h.ctx.paths.agentWorkspaceDir("main"), "note.md"), "wrong root");
+        mkdirSync(h.ctx.paths.agentWorkspaceDir(FAMILIAR_AGENT_ID), { recursive: true });
+        writeFileSync(join(h.ctx.paths.agentWorkspaceDir(FAMILIAR_AGENT_ID), "note.md"), "wrong root");
         writeFileSync(join(workspace, "note.md"), "note");
         writeFileSync(join(workspace, "unregistered.md"), "not registered");
         const absolute = join(h.root, "artifact.txt");
@@ -288,10 +413,10 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
 
     it("独立存储于 extension-data/familiar：换绑智能体会清空旧聊天会话，但独立记忆、活动进度与文件账本完整保留", async () => {
         // 1. 首次唤醒绑定到 main
-        const first = await ensureFamiliarSession({ agentId: "main", name: "小鸮", instructions: "验收后再汇报" }, h.ctx);
+        const first = await ensureFamiliarSession({ model: "test/custom/model", name: "小鸮", instructions: "验收后再汇报" }, h.ctx);
         expect(first.created).toBe(true);
-        expect(first.config.boundAgentId).toBe("main");
-        expect(h.sessions.get(first.sessionId)?.origin?.familiar).toMatchObject({ mode: "companion", agentId: "main" });
+        expect(first.config.boundAgentId).toBe(FAMILIAR_AGENT_ID);
+        expect(h.sessions.get(first.sessionId)?.origin?.[FAMILIAR_ORIGIN_KEY]).toMatchObject({ mode: "companion", agentId: FAMILIAR_AGENT_ID });
 
         // 2. 写入独立活动、独立记忆、独立文件账本
         await mutateActivitiesState((cur) => {
@@ -308,7 +433,7 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         writeFileSync(join(familiarMemoryDir(h.ctx),"scene_blocks","workflow.md"),"# workflow\n\n- 项目采用 TypeScript 严格模式");
         await recordFamiliarEpisode(
             {
-                agentId: "main",
+                agentId: FAMILIAR_AGENT_ID,
                 sessionId: first.sessionId,
                 user: "记住不要把半成品发给我",
                 assistant: "明白，先让独立子代理截图验收通过再汇报。",
@@ -342,12 +467,11 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         expect(readFileSync(join(h.dataDir, "avatar.png"))).toEqual(avatarBytes);
 
         // 3. 换绑到 coder：旧隐藏会话被中止并删除，开启全新会话
-        const rebound = await rebindFamiliarAgent("coder", undefined, h.ctx);
-        expect(rebound.oldSessionId).toBe(first.sessionId);
-        expect(rebound.sessionId).not.toBe(first.sessionId);
-        expect(rebound.config.boundAgentId).toBe("coder");
-        expect(h.aborted).toContain(first.sessionId);
-        expect(h.deleted).toContain(first.sessionId);
+        const rebound = await familiarSessionModule.clearFamiliarSessionHistory(first.sessionId,h.ctx);
+        expect(rebound.sessionId).toBe(first.sessionId);
+        expect(rebound.config.boundAgentId).toBe(FAMILIAR_AGENT_ID);
+        expect(h.aborted).not.toContain(first.sessionId);
+        expect(h.deleted).not.toContain(first.sessionId);
 
         // 4. 换绑后：独立活动、独立记忆（画像/场景块/对话流水）与文件账本全部保留！
         const acts = readActivitiesStateSync(h.ctx).activities;
@@ -373,6 +497,9 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         expect(promptForFamiliar).toContain("偏好先自测再交付");
         expect(promptForFamiliar).toContain("workflow.md");
         expect(promptForFamiliar).not.toContain("mode=background");
+        expect(promptForFamiliar).toContain("Delegate complex tasks to background subagents when available");
+        expect(promptForFamiliar).toContain("do not wait for them to finish");
+        expect(promptForFamiliar).toContain("proactively report completed results");
 
         const promptForRegular = await buildFamiliarRuntimeInstruction(encodeSessionId("coder", 999), h.ctx);
         expect(promptForRegular).toBeUndefined();
@@ -386,7 +513,7 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
     });
 
     it("工具面严格隔离普通会话，且在陪伴精灵会话中完整支持活动与独立记忆读写检索", async () => {
-        const ensured = await ensureFamiliarSession({ agentId: "main", name: "Dot" }, h.ctx);
+        const ensured = await ensureFamiliarSession({ model: "test/custom/model", name: "Dot" }, h.ctx);
         const convId = Number(ensured.sessionId.split("-").pop());
 
         const actTool = familiarExtension.tools!.find((t) => t.name === "familiar_activity")!;
@@ -400,7 +527,7 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         expect((deniedMem.details as { error?: string }).error).toBe("not_familiar_session");
 
         // 陪伴精灵会话正常执行
-        const famApi = { conversationId: convId, __agentId: "main" } as never;
+        const famApi = { conversationId: convId, __agentId: FAMILIAR_AGENT_ID } as never;
         writeFamiliarDocument("memory","Curated manual fact",readFamiliarDocument("memory",h.ctx).revision,h.ctx);
         writeFamiliarConfig({memorySyncEnabled:false},h.ctx);
         const curated=await memTool.execute({action:"read_document",document:"memory"},famApi,BACKGROUND_CONTEXT);
@@ -477,6 +604,25 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         expect((searchRes.output[0] as { text: string }).text).toContain("art_rules");
     });
 
+    it("captures the human portion of an answered wake-started run with a native steer",async()=>{
+        const {sessionId}=await ensureFamiliarSession({model:"test/custom/model"},h.ctx);
+        const conversationId=Number(sessionId.split("-").at(-1));
+        const entries=[
+            {id:11,kind:"seed.message",data:{role:"user",content:"Scheduled task",meta:{seedScheduled:{extensionId:"familiar",kind:"schedule"}}},model:[{role:"user",content:"Scheduled task",timestamp:1}]},
+            {id:12,kind:"pi.assistant",model:[{role:"assistant",content:"Earlier wake text",timestamp:2}]},
+            {id:13,kind:"pi.user",model:[{role:"user",content:"Actual human interruption",timestamp:3}]},
+            {id:14,kind:"pi.assistant",model:[{role:"assistant",content:"Reply to human",timestamp:4,stopReason:"stop"}]},
+        ];
+        const read=vi.fn(async()=>({items:entries,next:undefined}));
+        await captureFamiliarRunEnd({kind:"answered",reason:"answer",first:11,answer:14} as never,{
+            conversationId,__agentId:FAMILIAR_AGENT_ID,entries:read,
+        } as never,BACKGROUND_CONTEXT);
+        expect(read).toHaveBeenCalledWith({minEntryId:11,maxEntryId:14,order:"ascending"},128,undefined,BACKGROUND_CONTEXT);
+        const stored=readMemoryOverview(h.ctx).recentEpisodes;
+        expect(stored).toHaveLength(1);
+        expect(stored[0]).toMatchObject({user:"Actual human interruption",assistant:"Reply to human",ts:3});
+    });
+
     it("captures two answered durable runs even when the previous capture reads after its queued successor completed", async () => {
         const models = createModels();
         const faux = fauxProvider();
@@ -499,10 +645,11 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         const captureGate = new Promise<void>(resolve => { releaseCapture = resolve; });
         try {
             const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model: { provider: "faux", modelId: "faux-1" } } });
-            const sid = encodeSessionId("main", root.id);
-            h.sessions.set(sid, { agentId: "main", origin: { familiar: { mode: "companion", agentId: "main" } }, meta: {} });
-            writeFamiliarConfig({ boundAgentId: "main", sessionId: sid, memorySyncEnabled: true }, h.ctx);
-            vi.spyOn(h.ctx.sessions, "readAgentId").mockResolvedValue("main");
+            await h.ctx.agents.create(FAMILIAR_AGENT_ID,{internal:false,managedBy:"familiar",steeringMode:"all"});
+            const sid = encodeSessionId(FAMILIAR_AGENT_ID, root.id);
+            h.sessions.set(sid, { agentId: FAMILIAR_AGENT_ID, origin: { [FAMILIAR_ORIGIN_KEY]: { mode: "companion", agentId: FAMILIAR_AGENT_ID } }, meta: {} });
+            writeFamiliarConfig({ boundAgentId: FAMILIAR_AGENT_ID, sessionId: sid, memorySyncEnabled: true }, h.ctx);
+            vi.spyOn(h.ctx.sessions, "readAgentId").mockResolvedValue(FAMILIAR_AGENT_ID);
             vi.spyOn(h.ctx.sessions, "readMeta").mockResolvedValue({ origin: h.sessions.get(sid)!.origin } as never);
             const origin = vi.spyOn(h.ctx.sessions, "getOrigin");
             origin.mockImplementationOnce(async () => { await captureGate; return h.sessions.get(sid)?.origin; });
@@ -546,7 +693,7 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         const app = new Hono();
         app.route("/api/extensions/familiar", createFamiliarRoutes());
         const path="/api/extensions/familiar";
-        await ensureFamiliarSession({agentId:"main",name:"Dot"},h.ctx);
+        await ensureFamiliarSession({ model: "test/custom/model", name:"Dot"},h.ctx);
         const identity=await app.request(path+"/documents/identity");
         expect(identity.status).toBe(200);
         const {payload:doc}=await identity.json() as {payload:{content:string;revision:string}};
@@ -569,16 +716,16 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
             expect(readFamiliarConfig(h.ctx)).toMatchObject({avatarId:"sprout",memorySyncEnabled:false,name:"Changed"});
             expect(updateMeta).not.toHaveBeenCalled();
         } finally { updateMeta.mockRestore(); }
-        await ensureFamiliarSession({agentId:"main",name:"Ignored"},h.ctx);
+        await ensureFamiliarSession({ model: "test/custom/model", name:"Ignored"},h.ctx);
         expect(readFamiliarConfig(h.ctx).name).toBe("Changed");
     });
 
     it("does not inject retired context when a rebind occurs after request assembly", async () => {
-        const current = await ensureFamiliarSession({agentId:"main"},h.ctx);
+        const current = await ensureFamiliarSession({model:"test/custom/model"},h.ctx);
         const conversationId=Number(current.sessionId.split("-").pop());
         const handler=familiarExtension.hooks!.find(reg=>reg.task==="pi.generation")!.handlers.beforeRequest!;
         const request={messages:[{role:"user",content:"question"}]};
-        const fire=()=>handler(request as never,{conversationId,__agentId:"main"} as never,BACKGROUND_CONTEXT);
+        const fire=()=>handler(request as never,{conversationId,__agentId:FAMILIAR_AGENT_ID} as never,BACKGROUND_CONTEXT);
         expect(JSON.stringify(await fire())).toContain("familiar_runtime_context");
         expect(JSON.stringify(request)).not.toContain("familiar_runtime_context");
         let entered!:()=>void, release!:()=>void;
@@ -609,7 +756,7 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         const ensureRes = await app.request("/api/extensions/familiar/ensure", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ agentId: "main", name: "Dot" }),
+            body: JSON.stringify({ name: "Dot", model: "test/custom/model" }),
         });
         expect(ensureRes.status).toBe(200);
 
@@ -623,14 +770,12 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
 
         // 3. 带 confirmRebind: true 换绑成功
         const okRes = await app.request("/api/extensions/familiar/settings", {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ boundAgentId: "coder", name: "Dot", confirmRebind: true }),
+            method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({memorySyncEnabled:false}),
         });
         expect(okRes.status).toBe(200);
-        const okJson = ((await okRes.json()) as { payload: { rebound: boolean; config: { boundAgentId: string } } }).payload;
-        expect(okJson.rebound).toBe(true);
-        expect(okJson.config.boundAgentId).toBe("coder");
+        expect((await okRes.json()).payload.config.boundAgentId).toBe(FAMILIAR_AGENT_ID);
+        const rebind=await app.request("/api/extensions/familiar/rebind",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({agentId:"coder",confirmClear:true})});
+        expect(rebind.status).toBe(404);
 
         // 4. 独立记忆写入与搜索接口
         const remRes = await app.request("/api/extensions/familiar/memory/remember", {
@@ -681,9 +826,9 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         };
 
         expect(pkg.pi.id).toBe("familiar");
-        expect(pkg.pi.sessionOrigins.familiar?.hiddenFromListings).toBe(true);
+        expect(pkg.pi.sessionOrigins[FAMILIAR_ORIGIN_KEY]?.hiddenFromListings).toBe(true);
         // 严禁设置 bindOwner: true（陪伴精灵使用原生隐藏会话，无 SessionDriver；设 bindOwner 会触发 503 missingDriver）
-        expect(pkg.pi.sessionOrigins.familiar?.bindOwner).not.toBe(true);
+        expect(pkg.pi.sessionOrigins[FAMILIAR_ORIGIN_KEY]?.bindOwner).not.toBe(true);
 
         const slots = pkg.pi.views.map((v) => v.slot);
         expect(slots).toContain("sidebar-page");
@@ -700,9 +845,12 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
             join(repoRoot, "src", "extensions", "familiar", "ui-src", "FamiliarSettingsPanel.vue"),
             "utf-8",
         );
-        expect(settingsSrc).toContain("换绑会清空聊天记录");
-        expect(settingsSrc).toContain("confirmRebind: true");
-        expect(settingsSrc).toContain("ctx.ui.confirm");
+        expect(settingsSrc).not.toContain("confirmRebind");
+        expect(settingsSrc).not.toContain("boundAgentId");
+        const entrySrc=readFileSync(join(repoRoot,"src","extensions","familiar","ui-src","FamiliarEntryPage.vue"),"utf8");
+        expect(entrySrc).toContain("confirmDedicated: legacyBinding.value");
+        expect(entrySrc).not.toContain("selectedAgentId");
+        expect(entrySrc).toContain("previous chat and Agent remain unchanged");
     });
 
     it("does not read or migrate legacy application.json configuration on activation or read", () => {
@@ -716,7 +864,7 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         const update = vi.spyOn(legacyHarness.ctx.config, "update");
         activate(legacyHarness.ctx);
         expect(readFamiliarConfig(legacyHarness.ctx)).toMatchObject({
-            boundAgentId: "", sessionId: "", name: "Dot", avatarId: "owl",
+            boundAgentId: "", sessionId: "", name: expect.any(String), avatarId: "owl",
             instructions: "", memorySyncEnabled: true,
         });
         expect(get).not.toHaveBeenCalled();
@@ -734,85 +882,122 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         expect(readFileSync(path, "utf8")).toBe(old);
         expect(existsSync(join(h.dataDir, "avatar.png"))).toBe(false);
     });
-    it("ensure cannot bypass a change of host Agent or relabel an ordinary native session", async () => {
-        const first = await ensureFamiliarSession({ agentId: "main" }, h.ctx);
-        await expect(ensureFamiliarSession({ agentId: "coder" }, h.ctx)).rejects.toThrow(/换绑/);
-        expect(readFamiliarConfig(h.ctx).sessionId).toBe(first.sessionId);
-        const ordinary = encodeSessionId("main", 999);
-        h.sessions.set(ordinary, { agentId: "main", origin: {}, meta: { title: "Ordinary" } });
-        writeFamiliarConfig({ sessionId: ordinary }, h.ctx);
-        const repaired = await ensureFamiliarSession(undefined, h.ctx);
+    async function oldBinding() {
+        const old = await h.ctx.sessions.new("main");
+        await h.ctx.sessions.setOrigin(old,"familiar",{ mode:"companion",agentId:"main" });
+        writeFamiliarConfig({boundAgentId:"main",sessionId:old},h.ctx);
+        return old;
+    }
+
+    function seedLegacyAutomation() {
+        const plan={id:"old-plan",title:"Later",prompt:"Review",agentId:"main",nextRunAt:Date.now()+60000,status:"active",createdAt:Date.now(),scheduleId:"old-scheduler"};
+        const source={id:"old-source",title:"Relay",kind:"message",policy:"record",enabled:true,agentId:"main",authorizationId:"old-auth"};
+        writeFileSync(join(h.dataDir,"wake-plans.json"),JSON.stringify([plan]));
+        writeFileSync(join(h.dataDir,"events.json"),JSON.stringify({sources:[source],events:[],seen:[]}));
+        return {plan,source};
+    }
+
+    it("new dedicated Agent is isolated and created only once; a normal session is never adopted",async()=>{
+        const oldAgent=h.ctx.agents.load("main");
+        const first=await ensureFamiliarSession({model:"test/custom/model",name:"Dot"},h.ctx);
+        expect(h.ctx.agents.create).toHaveBeenCalledExactlyOnceWith(FAMILIAR_AGENT_ID,{name:"陪伴精灵",internal:false,managedBy:"familiar",steeringMode:"all",defaultProvider:"test",defaultModel:"custom/model"});
+        expect(readFamiliarConfig(h.ctx).name).toBe("Dot");
+        expect(h.ctx.agents.load("main")).toEqual(oldAgent);
+        expect((await ensureFamiliarSession(undefined,h.ctx)).sessionId).toBe(first.sessionId);
+        const ordinary=await h.ctx.sessions.new(FAMILIAR_AGENT_ID);
+        writeFamiliarConfig({sessionId:ordinary},h.ctx);
+        const repaired=await ensureFamiliarSession(undefined,h.ctx);
         expect(repaired.sessionId).not.toBe(ordinary);
         expect(h.sessions.get(ordinary)?.origin).toEqual({});
-        expect(h.sessions.get(ordinary)?.meta.title).toBe("Ordinary");
-        writeFamiliarConfig({ sessionId: ordinary }, h.ctx);
-        await rebindFamiliarAgent("coder", undefined, h.ctx);
-        expect(h.aborted).not.toContain(ordinary);
         expect(h.deleted).not.toContain(ordinary);
+        expect(h.ctx.agents.create).toHaveBeenCalledTimes(1);
     });
 
-    it("failed replacement keeps existing familiar conversation intact", async () => {
-        const first = await ensureFamiliarSession({ agentId: "main" }, h.ctx);
-        const create = vi.spyOn(h.ctx.sessions, "new").mockRejectedValueOnce(new Error("cannot provision"));
-        try {
-            await expect(rebindFamiliarAgent("coder", undefined, h.ctx)).rejects.toThrow("cannot provision");
-            expect(readFamiliarConfig(h.ctx).sessionId).toBe(first.sessionId);
-            expect(h.deleted).not.toContain(first.sessionId);
-            expect(h.aborted).not.toContain(first.sessionId);
-        } finally { create.mockRestore(); }
+    it("requires an explicit authorized chat model before creating a dedicated Agent or session", async()=>{
+        await expect(ensureFamiliarSession(undefined,h.ctx)).rejects.toThrow("Select a chat model");
+        await expect(ensureFamiliarSession({model:"test/unknown"},h.ctx)).rejects.toThrow("authorized chat model");
+        expect(h.ctx.agents.has(FAMILIAR_AGENT_ID)).toBe(false);
+        expect(h.sessions.size).toBe(0);
+        const established = await ensureFamiliarSession({model:"test/custom/model"},h.ctx);
+        const info = await h.ctx.sessions.info(established.sessionId);
+        expect(info).toMatchObject({provider:"test",model:"custom/model"});
+        expect((await familiarSessionModule.buildFamiliarStatePayload(undefined,h.ctx)).needsModel).toBe(false);
     });
 
-    it("profile commit failure preserves old chat, plans and authorization", async () => {
-        const first = await ensureFamiliarSession({ agentId: "main" }, h.ctx);
-        const source = createFamiliarEventSource(h.ctx, { title: "Relay", kind: "message", policy: "record" });
-        const [plan] = applyFamiliarWakeAction({ action: "create", title: "Later", prompt: "Review", runAt: new Date(Date.now() + 60_000).toISOString() }, h.ctx);
-        const write = vi.spyOn(familiarConfigModule, "writeFamiliarConfig").mockImplementationOnce(() => { throw new Error("profile commit failed"); });
-        try {
-            await expect(rebindFamiliarAgent("coder", undefined, h.ctx)).rejects.toThrow("profile commit failed");
-            expect(readFamiliarConfig(h.ctx).sessionId).toBe(first.sessionId);
-            expect(readFamiliarConfig(h.ctx).pendingRetirement).toBeUndefined();
-            expect(h.deleted).not.toContain(first.sessionId);
-            expect(h.aborted).not.toContain(first.sessionId);
-            expect(readFamiliarWakePlans(h.ctx).find(p => p.id === plan!.id)?.status).toBe("active");
-            expect(listFamiliarEvents(h.ctx).sources.find(s => s.id === source.id)?.enabled).toBe(true);
-        } finally { write.mockRestore(); }
+    it("does not claim a pre-existing Agent with the same identifier",async()=>{
+        await h.ctx.agents.create(FAMILIAR_AGENT_ID,{name:"Ordinary"});
+        const before=h.ctx.agents.load(FAMILIAR_AGENT_ID);
+        await expect(ensureFamiliarSession(undefined,h.ctx)).rejects.toThrow("already in use");
+        expect(h.ctx.agents.load(FAMILIAR_AGENT_ID)).toEqual(before);
+        expect(h.sessions.size).toBe(0);
     });
 
-    it("retirement failure after profile commit preserves old chat and durable retry marker", async () => {
-        const first = await ensureFamiliarSession({ agentId: "main" }, h.ctx);
-        const [plan] = applyFamiliarWakeAction({ action: "create", title: "Old plan", prompt: "Review", runAt: new Date(Date.now() + 60_000).toISOString() }, h.ctx);
-        const source = createFamiliarEventSource(h.ctx, { title: "Relay", kind: "message", policy: "record" });
-        const cancel = vi.fn().mockImplementationOnce(async () => {
-            expect(h.aborted).toContain(first.sessionId);
-            throw new Error("cancel failed");
-        }).mockResolvedValue(undefined);
-        Object.defineProperty(h.ctx.sessions, "withSessionDocs", { value: cancel, configurable: true });
-        await expect(rebindFamiliarAgent("coder", undefined, h.ctx)).rejects.toThrow(/cancel failed/);
-        const config = readFamiliarConfig(h.ctx);
-        expect(config.boundAgentId).toBe("coder");
-        expect(config.sessionId).not.toBe(first.sessionId);
-        expect(config.pendingRetirement).toEqual({ agentId: "main", sessionId: first.sessionId });
-        const pendingState = await familiarSessionModule.buildFamiliarStatePayload(undefined, h.ctx);
-        expect(pendingState.sessionExists).toBe(true);
-        expect(getExistingFamiliarRoute(pendingState)).toBeUndefined();
-        expect(h.deleted).not.toContain(first.sessionId);
-        expect(h.aborted).toContain(first.sessionId);
-        expect(readFamiliarWakePlans(h.ctx).find(p => p.id === plan!.id)?.status).toBe("paused");
-        expect(listFamiliarEvents(h.ctx).sources.find(s => s.id === source.id)?.enabled).toBe(false);
-        await recoverFamiliarRetirement(h.ctx);
-        expect(h.deleted).toContain(first.sessionId);
-        expect(readFamiliarConfig(h.ctx).pendingRetirement).toBeUndefined();
-        expect(readFamiliarConfig(h.ctx).sessionId).toBe(config.sessionId);
-        const settledState = await familiarSessionModule.buildFamiliarStatePayload(undefined, h.ctx);
-        expect(getExistingFamiliarRoute(settledState)).toBe(`/chat/${encodeURIComponent(config.sessionId)}`);
-        expect(getExistingFamiliarRoute({ ...settledState, sessionExists: false })).toBeUndefined();
+    it("does not recognize the old ordinary-Agent origin as a dedicated Familiar", async()=>{
+        const old=await oldBinding();
+        const original = h.sessions.get(old)?.origin;
+        expect(hasFamiliarOrigin(original,"main")).toBe(false);
+        expect(hasFamiliarOrigin({familiar:{mode:"companion",agentId:FAMILIAR_AGENT_ID}},FAMILIAR_AGENT_ID)).toBe(false);
+        const manifest=JSON.parse(readFileSync(new URL("../../../src/extensions/familiar/package.json",import.meta.url),"utf8"));
+        expect(manifest.pi.sessionOrigins).not.toHaveProperty("familiar");
+        expect(manifest.pi.sessionOrigins[FAMILIAR_ORIGIN_KEY].capabilities.sendAsSteer).toBe(true);
+        const next=await ensureFamiliarSession({confirmDedicated:true,model:"test/custom/model"},h.ctx);
+        expect(h.sessions.get(old)?.origin).toEqual(original);
+        expect(h.deleted).not.toContain(old);
+        expect(hasFamiliarOrigin(h.sessions.get(next.sessionId)?.origin,FAMILIAR_AGENT_ID)).toBe(true);
+    });
+
+    it("requires explicit dedicated start; preserves previous chat, original Agent and other profile assets",async()=>{
+        const old=await oldBinding();
+        const before=h.ctx.agents.load("main");
+        const {plan,source}=seedLegacyAutomation();
+        const state=await familiarSessionModule.buildFamiliarStatePayload(undefined,h.ctx);
+        expect(state.legacyBinding).toBe(true);
+        expect(getExistingFamiliarRoute(state)).toBeUndefined();
+        await expect(ensureFamiliarSession(undefined,h.ctx)).rejects.toThrow("Confirm");
+        expect(readFamiliarConfig(h.ctx).sessionId).toBe(old);
+        expect(h.ctx.agents.has(FAMILIAR_AGENT_ID)).toBe(false);
+        const next=await ensureFamiliarSession({confirmDedicated:true,model:"test/custom/model"},h.ctx);
+        expect(next.config.boundAgentId).toBe(FAMILIAR_AGENT_ID);
+        expect(next.sessionId).not.toBe(old);
+        expect(h.deleted).not.toContain(old);
+        expect(h.aborted).not.toContain(old);
+        expect(h.ctx.agents.load("main")).toEqual(before);
+        expect(readFamiliarWakePlans(h.ctx).find(p=>p.id===plan!.id)?.status).toBe("paused");
+        expect(listFamiliarEvents(h.ctx).sources.find(s=>s.id===source.id)?.enabled).toBe(false);
+        expect(getExistingFamiliarRoute(await familiarSessionModule.buildFamiliarStatePayload(undefined,h.ctx))).toBe("/chat/"+encodeURIComponent(next.sessionId));
+    });
+
+    it("failed dedicated provisioning or profile commit leaves old chat and plan authorization intact",async()=>{
+        const old=await oldBinding();
+        const {plan,source}=seedLegacyAutomation();
+        const create=vi.spyOn(h.ctx.sessions,"new").mockRejectedValueOnce(new Error("cannot provision"));
+        try{await expect(ensureFamiliarSession({confirmDedicated:true,model:"test/custom/model"},h.ctx)).rejects.toThrow("cannot provision");}
+        finally{create.mockRestore();}
+        const write=vi.spyOn(familiarConfigModule,"writeFamiliarConfig").mockImplementationOnce(()=>{throw new Error("profile commit failed");});
+        try{await expect(ensureFamiliarSession({confirmDedicated:true,model:"test/custom/model"},h.ctx)).rejects.toThrow("profile commit failed");}
+        finally{write.mockRestore();}
+        expect(readFamiliarConfig(h.ctx).sessionId).toBe(old);
+        expect(h.deleted).not.toContain(old);
+        expect(h.aborted).not.toContain(old);
+        expect(readFamiliarWakePlans(h.ctx).find(p=>p.id===plan!.id)?.status).toBe("active");
+        expect(listFamiliarEvents(h.ctx).sources.find(s=>s.id===source.id)?.enabled).toBe(true);
+    });
+
+    it("makes its own existing Agent visible without overwriting its custom name or settings",async()=>{
+        await h.ctx.agents.create(FAMILIAR_AGENT_ID,{name:"My own Agent name",internal:true,managedBy:"familiar",steeringMode:"one-at-a-time",defaultProvider:"test",defaultModel:"chosen",defaultThinkingLevel:"low"});
+        const original=h.ctx.agents.load(FAMILIAR_AGENT_ID);
+        await ensureFamiliarSession(undefined,h.ctx);
+        expect(h.ctx.agents.load(FAMILIAR_AGENT_ID)).toEqual({...original,internal:false});
+        await ensureFamiliarSession(undefined,h.ctx);
+        expect(h.ctx.agents.load(FAMILIAR_AGENT_ID)).toEqual({...original,internal:false});
+        expect(h.ctx.agents.reload).toHaveBeenCalledExactlyOnceWith(FAMILIAR_AGENT_ID);
     });
 
     it("supports optional memoryModel config with backward compatibility, validation, clearing, and settings modelGroups", async () => {
         const app = new Hono();
         app.route("/api/extensions/familiar", createFamiliarRoutes());
         const path = "/api/extensions/familiar";
-        await ensureFamiliarSession({ agentId: "main", name: "Dot" }, h.ctx);
+        await ensureFamiliarSession({ model: "test/custom/model", name: "Dot" }, h.ctx);
 
         // 向后兼容：旧 profile.json 无 memoryModel 字段 → 视为跟随会话模型 (undefined)
         expect(readFamiliarConfig(h.ctx).memoryModel).toBeUndefined();
@@ -861,8 +1046,8 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         const state = (await stateRes.json()).payload;
         expect(state.config.memoryModel).toEqual({ provider: "alpha", modelId: "a-mini" });
         expect(state.capabilities).toEqual({
-            agentId: "main", agentName: h.ctx.agents.getDisplayName("main"),
-            workspaceDir: h.ctx.paths.resolveWorkspaceDir(h.ctx.agents.load("main")),
+            agentId: FAMILIAR_AGENT_ID, agentName: h.ctx.agents.getDisplayName(FAMILIAR_AGENT_ID),
+            workspaceDir: h.ctx.paths.resolveWorkspaceDir(h.ctx.agents.load(FAMILIAR_AGENT_ID)),
             skillsCount: 1, toolsCount: 2,
         });
 
@@ -917,14 +1102,15 @@ describe("familiar native interaction mode and memory", () => {
 
     it("declares messaging as the origin's default without providing a private receiver or flush task", () => {
         const manifest = JSON.parse(readFileSync(new URL("../../../src/extensions/familiar/package.json", import.meta.url), "utf8"));
-        const origin = manifest.pi.sessionOrigins.familiar;
-        expect(origin.defaultInteractionMode).toBe("messaging");
+        const origin = manifest.pi.sessionOrigins[FAMILIAR_ORIGIN_KEY];
+        expect(origin).not.toHaveProperty("defaultInteractionMode");
+        expect(origin.capabilities.sendAsSteer).toBe(true);
         expect(origin.capabilities).not.toHaveProperty("messaging");
         expect((familiarExtension.tasks ?? []).map(task => task.definition.name)).toEqual(["seed.familiar.wake"]);
         expect(activate(h.ctx).contributions).not.toHaveProperty("messaging");
     });
     it("queries memory with the whole trailing user batch, not only the last message", async () => {
-        const ensured = await ensureFamiliarSession({ agentId: "main", name: "Dot" }, h.ctx);
+        const ensured = await ensureFamiliarSession({ model: "test/custom/model", name: "Dot" }, h.ctx);
         const convId = Number(ensured.sessionId.split("-").pop());
         const handler = familiarExtension.hooks!.find(reg => reg.task === "pi.generation")!.handlers.beforeRequest!;
         const spy = vi.spyOn(familiarSessionModule, "buildFamiliarRuntimeInstruction");
@@ -938,7 +1124,7 @@ describe("familiar native interaction mode and memory", () => {
                     { role: "user", content: "第三句" },
                     { role: "user", content: "第四句" },
                 ],
-            } as never, { conversationId: convId, __agentId: "main" } as never, BACKGROUND_CONTEXT);
+            } as never, { conversationId: convId, __agentId: FAMILIAR_AGENT_ID } as never, BACKGROUND_CONTEXT);
             expect(spy).toHaveBeenCalledWith(ensured.sessionId, h.ctx, "第三句\n第四句");
         } finally { spy.mockRestore(); }
     });

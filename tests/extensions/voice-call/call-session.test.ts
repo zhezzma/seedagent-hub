@@ -473,7 +473,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         await handler.onMessage?.(JSON.stringify({ type: "playback_progress", playedMs: 1200 }), client.ws);
         sttWs.emitMessage(JSON.stringify({ type: "TurnInfo", event: "StartOfTurn", transcript: "等一下" }));
         await Promise.resolve();
-        expect(abortSpy).toHaveBeenCalledWith("coder-1", { preservePendingMessages: true });
+        expect(abortSpy).toHaveBeenCalledWith("coder-1");
         const interruptFrame = ttsWs.sent.find((s): s is string => typeof s === "string" && s.includes('"type":"Interrupt"'));
         expect(interruptFrame).toContain('"value":1200');
 
@@ -664,7 +664,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
 
         await handler.onMessage?.(JSON.stringify({ type: "interrupt", playedMs: 0 }), client.ws);
         await Promise.resolve();
-        expect(abortSpy).toHaveBeenCalledWith("coder-1", { preservePendingMessages: true });
+        expect(abortSpy).toHaveBeenCalledWith("coder-1");
 
         const sentBeforeRunEnd = client.sent.length;
         emitAgentEvent({ type: "run_end" });

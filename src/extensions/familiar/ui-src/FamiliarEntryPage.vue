@@ -1,14 +1,11 @@
 <script setup lang="ts">
-/**
- * FamiliarEntryPage.vue — 左侧导航「陪伴精灵」入口页（sidebar-page 插槽）：
- * - 已初始化且存在可用 Agent：自动唤醒并无缝跳转至隐藏原生会话 `/chat/:sessionId`；
- * - 首次使用或原绑定 Agent 被删：呈现清爽的初始化引导页（起名 / 选像素形象 / 选绑定 Agent / 立即开启）。
- */
+/** Dedicated Familiar launch and first-time name/avatar setup. */
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { SparklesIcon, ArrowPathIcon, ExclamationTriangleIcon } from "@heroicons/vue/24/outline";
-import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
+import { pickLocaleText, useHostContext, type HostModelGroup } from "@seedagent/sdk/ui";
 import type { FamiliarAvatarId } from "../types.js";
 import { FAMILIAR_AVATAR_PRESETS } from "./avatars.js";
+import SessionModelOverrideField from "../../../shared/ui/SessionModelOverrideField.vue";
 import FamiliarAvatar from "./FamiliarAvatar.vue";
 import { useFamiliarStore } from "./familiar-store.js";
 import { getExistingFamiliarRoute } from "./state-merge.js";
@@ -21,11 +18,13 @@ const store = useFamiliarStore(ctx);
 const stage = ref<"checking" | "setup" | "opening" | "error">("checking");
 const errMsg = ref("");
 const nameInput = ref("Dot");
+const model = ref("");
+const modelGroups = ref<HostModelGroup[]>([]);
+const needsModel = computed(() => store.state.value?.needsModel === true);
 const avatarId = ref<FamiliarAvatarId>("owl");
-const selectedAgentId = ref("");
 const canSetInitialName = computed(() => store.state.value?.canSetInitialName === true);
 
-const agents = computed(() => store.state.value?.agents ?? []);
+const legacyBinding = computed(() => Boolean(store.state.value?.legacyBinding));
 const boundAgentMissing = computed(() => Boolean(store.state.value?.boundAgentMissing));
 let disposed = false;
 onBeforeUnmount(() => { disposed = true; });
@@ -45,44 +44,55 @@ async function openExistingOrGuide() {
     avatarId.value = data.config.avatarId || "owl";
     props.setTitle?.(data.config.name || tr("陪伴精灵", "Familiar"));
 
-    if (data.initialized && !data.boundAgentMissing) {
+    if (data.initialized && !data.boundAgentMissing && !data.needsModel) {
         const existingRoute = getExistingFamiliarRoute(data);
         if (existingRoute) {
             ctx.ui.navigate(existingRoute);
             return;
         }
-        await launchFamiliar(data.config.boundAgentId, false);
+        await launchFamiliar(false);
         return;
     }
 
-    const defaultAgent = data.agents.find((a) => a.id === "main")?.id ?? data.agents[0]?.id ?? "";
-    selectedAgentId.value = defaultAgent;
+    if (data.needsModel) {
+        try {
+            const settings = await ctx.api.ext<{ modelGroups: HostModelGroup[] }>("/settings");
+            modelGroups.value = settings.modelGroups;
+        } catch (err) {
+            errMsg.value = err instanceof Error ? err.message : String(err);
+            stage.value = "error";
+            return;
+        }
+    }
     stage.value = "setup";
 }
 
-async function launchFamiliar(agentId: string, withFormProfile = true) {
-    if (!agentId) {
-        ctx.ui.toast.warning(tr("请先选择一个要绑定的智能体", "Please select an agent to bind"));
-        return;
-    }
+async function launchFamiliar(withFormProfile = true) {
     stage.value = "opening";
     errMsg.value = "";
     try {
-        const res = await ctx.api.ext<{ sessionId: string; state: unknown }>("/ensure", {
+        const res = await ctx.api.ext<{ sessionId: string; state: unknown; created: boolean }>("/ensure", {
             method: "POST",
             body: withFormProfile
                 ? {
-                    agentId,
+                    confirmDedicated: legacyBinding.value,
                     ...(canSetInitialName.value && nameInput.value.trim() ? { name: nameInput.value.trim() } : {}),
                     avatarId: avatarId.value,
+                    ...(model.value ? { model: model.value } : {}),
                 }
-                : { agentId },
+                : {},
         });
         if (!res?.sessionId) {
             throw new Error(tr("未能创建陪伴精灵会话", "Failed to create Familiar session"));
         }
+        if (model.value && !res.created) {
+            const slash = model.value.indexOf("/");
+            await ctx.api.post(`/api/chat/${encodeURIComponent(res.sessionId)}/model`, { provider: model.value.slice(0, slash), model: model.value.slice(slash + 1) });
+        }
         if (disposed) return;
         store.applyIncomingState(res.state);
+        if (model.value && !res.created) await store.refreshState(ctx);
+        if (disposed) return;
         ctx.ui.navigate(`/chat/${encodeURIComponent(res.sessionId)}`);
     } catch (err) {
         errMsg.value = err instanceof Error ? err.message : String(err);
@@ -139,26 +149,17 @@ onMounted(() => {
                 <p class="text-xs text-base-content/65 leading-relaxed max-w-sm">
                     {{
                         tr(
-                            "一条始终在线的专属单线对话，挂靠在你指定的智能体之下执行任务，同时拥有完全独立的长期记忆库与活动进度时间线。",
-                            "One always-on private thread powered by your chosen agent, with its own independent memory vault and activity timeline.",
+                            "一条始终在线的专属单线对话，由自己的专属智能体执行任务，同时拥有独立的长期记忆库与活动进度时间线。",
+                            "One always-on private thread with its own dedicated Agent, memory and activity timeline.",
                         )
                     }}
                 </p>
             </div>
 
-            <div
-                v-if="boundAgentMissing"
-                class="alert alert-warning alert-soft text-xs py-2.5"
-            >
+            <div v-if="legacyBinding || boundAgentMissing" class="alert alert-warning alert-soft text-xs py-2.5">
                 <ExclamationTriangleIcon class="w-4 h-4 shrink-0" />
-                <span>
-                    {{
-                        tr(
-                            "原先绑定的智能体已不存在，请重新选择一个智能体绑定。",
-                            "The previously bound agent no longer exists. Please select a new agent.",
-                        )
-                    }}
-                </span>
+                <span v-if="legacyBinding">{{ tr("开始专属智能体的新对话。旧会话和原智能体保持原样，独立记忆和活动继续保留。","Start a new conversation with the dedicated Agent. The previous chat and Agent remain unchanged; independent memory and activities are preserved.") }}</span>
+                <span v-else>{{ tr("专属智能体不存在。点击下方重新创建。","The dedicated Agent is missing. Recreate it below.") }}</span>
             </div>
 
             <div class="flex flex-col gap-3">
@@ -194,38 +195,19 @@ onMounted(() => {
                     </div>
                 </div>
 
-                <label class="flex flex-col gap-1.5">
-                    <span class="text-xs font-medium text-base-content/75">{{ tr("绑定宿主智能体", "Bind Host Agent") }}</span>
-                    <select
-                        v-model="selectedAgentId"
-                        class="select select-bordered select-sm w-full"
-                        :disabled="agents.length === 0"
-                    >
-                        <option v-if="agents.length === 0" value="">
-                            {{ tr("暂无可用智能体", "No agents available") }}
-                        </option>
-                        <option v-for="ag in agents" :key="ag.id" :value="ag.id">
-                            {{ ag.name }} ({{ ag.id }})
-                        </option>
-                    </select>
-                    <span class="text-[11px] text-base-content/55">
-                        {{
-                            tr(
-                                "将复用该智能体的工作区、模型、技能、子代理与语音通话；记忆与活动独立保存，后续可在「扩展管理 → 陪伴精灵 → 设置」中随时换绑。",
-                                "Reuses this agent's workspace, model, skills, subagents, and MCP. Familiar's memory stays independent. You can rebind later in Extension Settings.",
-                            )
-                        }}
-                    </span>
-                </label>
+
 
 
             </div>
 
+            <div v-if="needsModel" data-testid="familiar-chat-model">
+                <SessionModelOverrideField v-model="model" :models="modelGroups" :allow-empty="false" :label="tr('对话模型', 'Chat model')" />
+            </div>
             <button
                 type="button"
+                :disabled="needsModel && !model"
                 class="btn btn-sm btn-primary self-end gap-2"
-                :disabled="!selectedAgentId"
-                @click="launchFamiliar(selectedAgentId, true)"
+                @click="launchFamiliar(true)"
             >
                 <SparklesIcon class="w-4 h-4" />
                 <span>{{ tr("开启陪伴精灵对话", "Start Talking") }}</span>

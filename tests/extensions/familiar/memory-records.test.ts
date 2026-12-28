@@ -23,7 +23,7 @@ const roots: string[] = [];
 function context(): ExtensionContext {
     const root = mkdtempSync(join(tmpdir(), "familiar-records-test-"));
     roots.push(root);
-    return { paths: { dataDir: join(root, "extension-data", "familiar") }, config: { get: () => ({}) }, sessions: { readAgentId: () => "main", resolveSessionScopeId: () => 1, readMeta: () => ({ origin: { familiar: { mode: "companion", agentId: "main" } } }) }, log: { warn: vi.fn() } } as unknown as ExtensionContext;
+    return { paths: { dataDir: join(root, "extension-data", "familiar") }, config: { get: () => ({}) }, sessions: { readAgentId: () => "familiar", resolveSessionScopeId: () => 1, readMeta: () => ({ origin: { "familiar-dedicated": { mode: "companion", agentId: "familiar" } } }) }, log: { warn: vi.fn() } } as unknown as ExtensionContext;
 }
 afterEach(() => {
     setFamiliarContext(undefined);
@@ -71,11 +71,11 @@ describe("familiar structured memory", () => {
     it("immediately replaces a corrected decision through the normal memory tool, even with different wording", async () => {
         const ctx = context();
         setFamiliarContext(ctx);
-        const sessionId = encodeSessionId("main", 1);
-        writeFamiliarConfig({ sessionId, boundAgentId: "main" }, ctx);
+        const sessionId = encodeSessionId("familiar", 1);
+        writeFamiliarConfig({ sessionId, boundAgentId: "familiar" }, ctx);
         const old = await upsertFamiliarMemoryRecord({ kind: "decision", topic: "SeedCode", key: "theme", content: "深色主题改用浅灰", sessionId }, ctx);
         const tool = buildFamiliarMemoryTool();
-        const api = { conversationId: 1, __agentId: "main" } as never;
+        const api = { conversationId: 1, __agentId: "familiar" } as never;
         const found = await tool.execute({ action: "search", query: "SeedCode 深色主题" }, api, BACKGROUND_CONTEXT);
         expect(found.output[0]).toMatchObject({ text: expect.stringContaining(`id=${old.id} updated_at=${old.updatedAt}`) });
         const result = await tool.execute({
@@ -132,6 +132,18 @@ describe("memory cross-session and provenance regression", () => {
             { kind: "pi.user", model: [{ role: "user", content: "real message", timestamp: 10 }] }, assistant,
         ] as never[])).toMatchObject({ user: "real message", assistant: "ok", ts: 10 });
     });
+    it("captures real steering in a mixed wake/report run without treating synthetic messages as human",()=>{
+        const synthetic={kind:"seed.message",data:{role:"user",content:"scheduled text",meta:{seedScheduled:{extensionId:"familiar",kind:"schedule"}}},model:[{role:"user",content:"scheduled text",timestamp:1}]};
+        const prior={kind:"pi.assistant",model:[{role:"assistant",content:"only the old wake answer",timestamp:2}]};
+        const human={kind:"pi.user",model:[{role:"user",content:"real steered input",timestamp:3}]};
+        const report={kind:"subagents:report",model:[{role:"user",content:"synthetic report",timestamp:4}]};
+        const answer={kind:"pi.assistant",model:[{role:"assistant",content:"final human reply",timestamp:5}]};
+        expect(extractLatestFamiliarEpisode([synthetic,prior,report,answer] as never[])).toBeUndefined();
+        expect(extractLatestFamiliarEpisode([synthetic,prior,human,report,answer] as never[])).toEqual({user:"real steered input",assistant:"final human reply",ts:3});
+        expect(extractLatestFamiliarEpisode([synthetic,{...human,model:[{role:"user",content:"api_key: a123456789",timestamp:3}]},answer] as never[])).toBeUndefined();
+        expect(extractLatestFamiliarEpisode([synthetic,human,{...answer,model:[{role:"assistant",content:"api_key: a123456789",timestamp:5}]}] as never[])).toBeUndefined();
+    });
+
     it("rechecks binding, disabled state and closure at the actual write point", async () => {
         const ctx = context();
         writeFamiliarConfig({ sessionId: "s", boundAgentId: "a" }, ctx);
@@ -216,8 +228,8 @@ describe("memory cross-session and provenance regression", () => {
     it("ranks scenes by keywords, strips META from snippets, reserves scene prompt budget, and supports scene tool actions", async () => {
         const ctx = context();
         setFamiliarContext(ctx);
-        const sessionId = encodeSessionId("main", 1);
-        writeFamiliarConfig({ sessionId, boundAgentId: "main" }, ctx);
+        const sessionId = encodeSessionId("familiar", 1);
+        writeFamiliarConfig({ sessionId, boundAgentId: "familiar" }, ctx);
 
         // 写入 8 条超长记录制造预算压力，验证场景保底预留不被饿死
         for (let i = 0; i < 8; i += 1) {
@@ -248,7 +260,7 @@ describe("memory cross-session and provenance regression", () => {
         expect(block).toContain("森林迷宫 V3 砖块比例与根洞入口规范");
 
         const tool = buildFamiliarMemoryTool();
-        const api = { conversationId: 1, __agentId: "main" } as never;
+        const api = { conversationId: 1, __agentId: "familiar" } as never;
 
         const listed = await tool.execute({ action: "list_scenes" }, api, BACKGROUND_CONTEXT);
         expect(listed.details).toMatchObject({ ok: true, total: 1 });
@@ -294,7 +306,7 @@ describe("memory cross-session and provenance regression", () => {
         const ctx = context();
         const broadcasts: unknown[] = [];
         Object.assign(ctx, {
-            agents: { list: () => ["main"], load: () => ({ id: "main", name: "Main" }), has: () => true, getDisplayName: () => "Main" },
+            agents: { list: () => ["familiar"], load: () => ({ id: "familiar", name: "Familiar", internal:false, managedBy:"familiar" }), has: () => true, getDisplayName: () => "Familiar" },
             events: { emit: vi.fn(), broadcast: vi.fn((ev: unknown) => broadcasts.push(ev)) },
         });
         Object.assign(ctx.sessions, {
@@ -303,8 +315,8 @@ describe("memory cross-session and provenance regression", () => {
             getOrigin: async () => undefined,
         });
         setFamiliarContext(ctx);
-        const sessionId = encodeSessionId("main", 1);
-        writeFamiliarConfig({ sessionId, boundAgentId: "main" }, ctx);
+        const sessionId = encodeSessionId("familiar", 1);
+        writeFamiliarConfig({ sessionId, boundAgentId: "familiar" }, ctx);
 
         // 预置 5 篇不相关 META 场景 + 1 篇关键词命中 META 场景 + 1 篇无 META 存量手工场景
         for (let i = 0; i < 5; i += 1) {
@@ -353,7 +365,7 @@ describe("memory cross-session and provenance regression", () => {
 
         // 工具 write_scene 广播必须携带 memory 概览
         const tool = buildFamiliarMemoryTool();
-        const api = { conversationId: 1, __agentId: "main" } as never;
+        const api = { conversationId: 1, __agentId: "familiar" } as never;
         const w = await tool.execute({
             action: "write_scene",
             title: "广播验证场景",
@@ -458,7 +470,8 @@ describe("bounded and authoritative familiar memory policy", () => {
     });
     it("injects only one open activity projection, ignores completed activities, and retains paused checkpoints", async () => {
         const ctx = context();
-        writeFamiliarConfig({ sessionId: "s", boundAgentId: "a" }, ctx);
+        Object.assign(ctx,{agents:{has:()=>true,load:()=>({internal:false,managedBy:"familiar"})}});
+        writeFamiliarConfig({ sessionId: "s", boundAgentId: "familiar" }, ctx);
         await mutateActivitiesState(state => {
             const done = applyCreateActivity(state, { title: "矿洞已完成", summary: "COMPLETED_SECRET_FIXTURE", status: "completed" });
             const paused = applyCreateActivity(done.nextState, { title: "矿洞验收", summary: "OPEN_SUMMARY_TOKEN", status: "paused" });

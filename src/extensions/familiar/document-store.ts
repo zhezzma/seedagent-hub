@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionContext } from "@seedagent/sdk";
@@ -10,7 +10,7 @@ const FILENAME = { identity: "IDENTITY.md", soul: "SOUL.md", user: "USER.md", me
 export type FamiliarDocumentId = keyof typeof FILENAME;
 export interface FamiliarDocument { id: FamiliarDocumentId; content: string; revision: string }
 export const FAMILIAR_DOCUMENT_MAX_CHARS = 100_000;
-export const DEFAULT_IDENTITY = "Name: Dot\n";
+export const DEFAULT_IDENTITIES = ["小松", "小满", "阿栗", "小竹", "小柚", "阿澄", "小麦", "阿禾", "团子", "小棠", "白露", "星星"].map(name => `Name: ${name}\n`);
 
 export function isFamiliarDocumentId(value: unknown): value is FamiliarDocumentId {
     return typeof value === "string" && Object.hasOwn(FILENAME, value);
@@ -98,7 +98,7 @@ function snapshot(id: FamiliarDocumentId, content: string): FamiliarDocument {
 /** Initialize missing default documents without overwriting any existing document. */
 export function initializeFamiliarDocuments(ctx: ExtensionContext = getFamiliarContext()): void {
     const defaults: Record<FamiliarDocumentId, string> = {
-        identity: DEFAULT_IDENTITY,
+        identity: "",
         soul: "",
         user: "",
         memory: "",
@@ -109,6 +109,7 @@ export function initializeFamiliarDocuments(ctx: ExtensionContext = getFamiliarC
         if (existing === undefined) missing.push(id);
         else validateContent(id, existing);
     }
+    if (missing.includes("identity")) defaults.identity = DEFAULT_IDENTITIES[randomInt(DEFAULT_IDENTITIES.length)]!;
     for (const id of missing) validateContent(id, defaults[id]);
     mkdirSync(ctx.paths.dataDir, { recursive: true });
     for (const id of missing) writeFileAtomicSync(documentPath(id, ctx), defaults[id], { windowsRetry: {} });
