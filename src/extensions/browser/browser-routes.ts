@@ -2,7 +2,7 @@ import {Hono,type Context} from "hono";
 import {bodyLimit} from "hono/body-limit";
 import {randomUUID} from "node:crypto";
 import {join,resolve,sep} from "node:path";
-import {mkdtempSync,rmSync} from "node:fs";
+import {rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {reply,fail,type ExtensionContext} from "@seedagent/sdk";
 import {createVendorInstallController,createVendorInstallRoutes,formatNpmVendorStatusText} from "../../shared/vendor-status-routes.js";
@@ -14,7 +14,7 @@ import {BrowserError,finished,terminal,type Principal,type Task,type GrantScope,
 import {validatedSettings,type BrowserData} from "./store.js";
 import {install,latestVersion,status} from "./installer.js";
 import {createOriginGrant,createProxy} from "./network.js";
-import {createProfile} from "./profiles.js";
+import {createProfile,profileWorker,workerRequired} from "./profiles.js";
 import {launchDriver} from "./driver.js";
 type Auth={principal:Principal};
 function str(v:unknown,label:string,max=256){if(typeof v!=="string"||!v||v.length>max)throw new BrowserError("Invalid "+label);return v}
@@ -49,13 +49,9 @@ export function createBrowserRoutes(ctx:ExtensionContext,manager:BrowserManager,
  app.use("*",bodyLimit({maxSize:48*1024,onError:c=>fail(c,"Browser request exceeds limit",413)}));
  app.use("*",async(c,next)=>{await next();c.header("Cache-Control","no-store");c.header("Vary","Authorization")});
  const vendor=createVendorInstallController({title:"Browser Chromium",statusText:(state,latest)=>state.incompatible?"已安装驱动与本扩展支持的版本不匹配，请更新 / 重新安装。":formatNpmVendorStatusText("Playwright","Install the selected browser driver.")(state,latest),installingText:"Installing browser driver",failPrefix:"Browser install failed",readStatus:()=>status(ctx,manager.settings()),fetchLatest:latestVersion,install:async()=>{if(manager.busy())throw new BrowserError("Stop all browsers before installing",409);manager.setMaintenance(true);try{return await ctx.host.runMaintenanceWork(async()=>{
-  const settings=manager.settings(),current=status(ctx,settings);
-  // Repair a previously installed but genuinely empty profile library without
-  // downloading the same pinned driver again. Ordinary reinstalls remain intact.
-  if(current.installed&&!manager.store.read().profiles.length){manager.ensureDefaultProfile();return {version:current.version!}}
-  const result=await install(ctx,settings);
+  const settings=manager.settings(),result=await install(ctx,settings);
   if(!status(ctx,settings).installed)throw new BrowserError("Browser driver installation could not be verified",503);
-  manager.ensureDefaultProfile();return result
+  return result
  })}finally{manager.setMaintenance(false)}}});
  app.use("/vendor/*",async(c,next)=>{owner(c);await next()});app.route("/",createVendorInstallRoutes(vendor,"/vendor"));
  app.get("/status",async c=>{
@@ -64,7 +60,7 @@ export function createBrowserRoutes(ctx:ExtensionContext,manager:BrowserManager,
   const allowed=(permission:"viewer"|"control"|"login-once",t:Scope)=>p.kind==="owner"||manager.permissions(p,permission,t,data);
   const visible=data.tasks.filter(t=>allowed("viewer",t)||allowed("control",t));
   const lastDenial=p.kind==="owner"?manager.latestDenial():undefined;
-  return reply(c,{vendor:{...vendorState,...status(ctx,data.settings)},settings,capabilities:{owner:p.kind==="owner",encrypted:ctx.host.credentials.assertReady(),canInstall:p.kind==="owner",canView:visible.some(t=>allowed("viewer",t)),canControl:visible.some(t=>allowed("control",t)),canLoginOnce:visible.some(t=>allowed("login-once",t))},running:visible.filter(t=>!terminal(t.state)).length,rssMb:visible.filter(t=>!terminal(t.state)).reduce((n,t)=>n+(t.rssMb||0),0),...(lastDenial?{lastDenial}:{})})
+  return reply(c,{vendor:{...vendorState,...status(ctx,data.settings)},settings,capabilities:{owner:p.kind==="owner",workerRequired:p.kind==="owner"&&workerRequired(),encrypted:ctx.host.credentials.assertReady(),canInstall:p.kind==="owner",canView:visible.some(t=>allowed("viewer",t)),canControl:visible.some(t=>allowed("control",t)),canLoginOnce:visible.some(t=>allowed("login-once",t))},running:visible.filter(t=>!terminal(t.state)).length,rssMb:visible.filter(t=>!terminal(t.state)).reduce((n,t)=>n+(t.rssMb||0),0),...(lastDenial?{lastDenial}:{})})
  });
  app.get("/settings",c=>{owner(c);return reply(c,{settings:manager.settings()})});
  app.put("/settings",async c=>{owner(c);const input=await body(c);owner(c);const old=manager.settings(),next=validatedSettings(input,old);
@@ -73,13 +69,32 @@ export function createBrowserRoutes(ctx:ExtensionContext,manager:BrowserManager,
   manager.store.mutate(d=>{d.settings=next});return reply(c,{settings:next})
  });
  app.post("/settings/launch-test",async c=>{owner(c);if(manager.busy())throw new BrowserError("Stop browsers before launch test",409);
-  const root=mkdtempSync(join(tmpdir(),"seed-browser-launch-test-"));manager.setMaintenance(true);let proxy:Awaited<ReturnType<typeof createProxy>>|undefined;
+  const settings=manager.settings(),worker=profileWorker(settings);
+  const root=join(tmpdir(),"seed-browser-launch-test-"+randomUUID());manager.setMaintenance(true);let proxy:Awaited<ReturnType<typeof createProxy>>|undefined;
   let driver:Awaited<ReturnType<typeof launchDriver>>|undefined;
-  try{const profile=createProfile(root,"Launch test",undefined,[],[]),scope={taskId:randomUUID(),profileId:profile.id,agentId:"",sessionId:""},settings=manager.settings(),task:Task={...scope,id:scope.taskId,branchId:0,generation:randomUUID(),revision:1,state:"starting",control:"human",tabs:[],viewport:{width:1280,height:800,epoch:0},rssMb:null,lastActivity:Date.now(),createdAt:Date.now(),profilePath:profile.path,launchKey:randomUUID()};
+  try{const profile=createProfile(root,"Launch test",undefined,[],[],worker),scope={taskId:randomUUID(),profileId:profile.id,agentId:"",sessionId:""},task:Task={...scope,id:scope.taskId,branchId:0,generation:randomUUID(),revision:1,state:"starting",control:"human",tabs:[],viewport:{width:1280,height:800,epoch:0},rssMb:null,lastActivity:Date.now(),createdAt:Date.now(),profilePath:profile.path,launchKey:randomUUID()};
    proxy=await createProxy(scope,()=>[],manager.forbiddenPorts);driver=await launchDriver(ctx,settings,profile,task,proxy);owner(c);return reply(c,{ok:true,version:status(ctx,settings).version,driver:settings.driver})
   }finally{await driver?.close().catch(()=>{});proxy?.close();manager.setMaintenance(false);if(resolve(root).startsWith(resolve(tmpdir())+sep+"seed-browser-launch-test-"))rmSync(root,{recursive:true,force:true})}
  });
  app.get("/profiles",c=>{const a=auth(c);const data=manager.store.read();return reply(c,{profiles:data.profiles.filter(p=>a.principal.kind==="owner"||data.tasks.some(t=>t.profileId===p.id&&manager.permissions(a.principal,"viewer",t,data))).map(p=>({id:p.id,name:p.name,...(a.principal.kind==="owner"?{path:p.path}:{})})),...(a.principal.kind==="owner"?manager.profileStatus(data):{})})});
+ app.post("/profiles/initialize",async c=>{
+  owner(c);
+  let createWorker=false;
+  const raw=await c.req.text();
+  if(raw.trim()){
+   let b:unknown;
+   try{b=JSON.parse(raw)}catch{throw new BrowserError("Invalid JSON")}
+   if(!isRecord(b))throw new BrowserError("Invalid request");
+   createWorker=b.createWorker===true;
+  }
+  owner(c);
+  try{const {id,name,path}=await ctx.host.runMaintenanceWork(()=>{owner(c);return manager.initializeProfile(createWorker)});return reply(c,{profile:{id,name,path}})}
+  catch(error){
+   if(error instanceof BrowserError&&error.code)throw error;
+   if(error instanceof BrowserError&&error.status===400)throw new BrowserError(error.message,400,"browser_profile_invalid_path");
+   throw new BrowserError("Could not initialize profile",503,"browser_profile_setup_failed");
+  }
+ });
  app.post("/profiles",async c=>{owner(c);const input=await body(c);owner(c);const p=manager.newProfile(str(input.name,"name",80),typeof input.path==="string"&&input.path?input.path:undefined);return reply(c,{profile:{id:p.id,name:p.name,path:p.path}})});
  app.put("/profiles/:id",async c=>{owner(c);const b=await body(c);owner(c);const profileId=id(c);const profile=manager.store.mutate(d=>{const p=d.profiles.find(x=>x.id===profileId);if(!p)throw new BrowserError("Profile not found",404);p.name=str(b.name,"name",80);return p});return reply(c,{profile:{id:profile.id,name:profile.name,path:profile.path}})});
  app.delete("/profiles/:id",async c=>{owner(c);const profileId=id(c);const result=await ctx.host.runMaintenanceWork(()=>{owner(c);return manager.deleteProfile(profileId)});owner(c);return reply(c,result)});

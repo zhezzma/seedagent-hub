@@ -17,11 +17,12 @@ export type PendingLogin = {
 export type Status = {
     vendor:{installed:boolean;version?:string;chromiumRevision?:string;installing:boolean;checking:boolean;statusText:string;installButtonLabel:string;latest?:string};
     settings:{driver:"managed"|"system";executablePath:string;profileDir?:string;workerUid?:number;workerGid?:number;maxTasks:number;maxTabs:number;idleMinutes:number;loginMinutes:number;memoryMb:number;trust:"manual-only"|"trusted-host";modelEnabled:boolean;modelCredentials:boolean};
-    capabilities:{owner:boolean;encrypted:boolean;canInstall:boolean;canView:boolean;canControl:boolean;canLoginOnce:boolean};
+    capabilities:{owner:boolean;workerRequired?:boolean;encrypted:boolean;canInstall:boolean;canView:boolean;canControl:boolean;canLoginOnce:boolean};
     running:number;rssMb:number|null;lastDenial?:NetworkDenial;
 };
 export type Account = {id:string;profileId:string;origin:string;label:string;usernameMasked:string;auto:boolean};
 export type Profile = {id:string;name:string;path?:string;driver?:string};
+export type ProfileList = {profiles:Profile[];defaultProfileId?:string;profileError?:string};
 export type Grant = { id:string;deviceId:string;scope:{taskId?:string;agentId?:string;profileId?:string;all?:boolean};permissions:("viewer"|"control"|"login-once")[];expiresAt:number;revision:number };
 export const apiPrefix = "/api/extensions/browser";
 export const idPath = (id:string) => encodeURIComponent(id);

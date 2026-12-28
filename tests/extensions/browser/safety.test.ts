@@ -17,6 +17,12 @@ const roots:string[]=[];
 afterEach(()=>{for(const p of roots.splice(0))rmSync(p,{recursive:true,force:true})});
 const owner={kind:"owner",id:"owner",label:"owner"} as Principal;
 const scope:Scope={taskId:"t",agentId:"a",sessionId:"",profileId:"p"};
+// Lifecycle tests start with an existing profile, independent of the host UID.
+function savedProfile(manager:BrowserManager){
+ const profile=createProfile(manager.ctx.paths.dataDir,"默认",undefined,[],[]);
+ manager.store.mutate(d=>d.profiles.push(profile));
+ return profile;
+}
 function fixture(){
  const dir=mkdtempSync(join(tmpdir(),"seed-browser-test-"));roots.push(dir);
  const ctx={paths:{dataDir:dir},config:{host:()=>({serverPort:18789})},events:{emit:vi.fn(),broadcast:vi.fn()},host:{isAuthPrincipalActive:()=>true,isShuttingDown:()=>false,credentials:{assertReady:()=>false},runMaintenanceWork:(f:()=>unknown)=>f(),onAuthPrincipalRevoked:()=>()=>{}},agents:{isExtensionDisabled:()=>false}} as unknown as ExtensionContext;
@@ -366,7 +372,7 @@ describe("browser safety boundaries",()=>{
   const launcher=vi.fn(async()=>fakeDriver as never);
   const manager=new BrowserManager(ctx,launcher,async()=>true,async()=>available);
   vi.spyOn(manager,"scopeCurrent").mockResolvedValue(true);
-  const profile=manager.newProfile("默认");
+  const profile=savedProfile(manager);
   manager.store.mutate(d=>{d.settings.modelEnabled=true});
   const sessionId=encodeSessionId("a",1 as never);
   // Standalone manual open (no sessionId) is unaffected by session binding.
@@ -564,7 +570,7 @@ describe("browser safety boundaries",()=>{
   const dataDir=join(dir,"data");const ctx={paths:{rootDir:dir,dataDir,vendorDir:()=>join(dir,"vendor"),agentWorkspaceDir:()=>join(dir,"ws")},config:{host:()=>({serverPort:18789})},events:{emit:vi.fn(),broadcast:vi.fn()},host:{isAuthPrincipalActive:()=>true,isShuttingDown:()=>false,credentials:{assertReady:()=>false},runMaintenanceWork:(f:()=>unknown)=>f(),onAuthPrincipalRevoked:()=>()=>{}},agents:{list:()=>[],isExtensionDisabled:()=>false}} as unknown as ExtensionContext;
   const launcher=vi.fn(async()=>{throw new BrowserError(sanitizeWorkerError(`Executable missing at ${dataDir}\\profiles\\p1\\chrome.exe and /home/alice/secret/bin`),503,"browser_launch_failed")});
   const manager=new BrowserManager(ctx,launcher as never,async()=>true,async()=>true);
-  const profile=manager.newProfile("默认");
+  const profile=savedProfile(manager);
   // Precheck invalid URL fails before fork -> no dirty lost record remains
   // A bare host such as "invalid-url" is a valid address now; only malformed input fails here.
   await expect(manager.open({agentId:"",sessionId:"",profileId:profile.id,branchId:0},"http://","req-precheck")).rejects.toMatchObject({status:400,message:"Invalid URL"});
@@ -590,7 +596,7 @@ describe("browser safety boundaries",()=>{
   const dataDir=join(dir,"data");const ctx={paths:{rootDir:dir,dataDir,vendorDir:()=>join(dir,"vendor"),agentWorkspaceDir:()=>join(dir,"ws")},config:{host:()=>({serverPort:18789})},events:{emit:vi.fn(),broadcast:vi.fn()},host:{isAuthPrincipalActive:()=>true,isShuttingDown:()=>false,credentials:{assertReady:()=>false},runMaintenanceWork:(f:()=>unknown)=>f(),onAuthPrincipalRevoked:()=>()=>{}},agents:{list:()=>[],isExtensionDisabled:()=>false}} as unknown as ExtensionContext;
   const fakeDriver={call:async()=>({tabs:[],tabId:"tab1",viewport:{width:1280,height:800,epoch:1}}),close:async()=>{},pid:999999,startTime:1,health:()=>true,rssMb:async()=>10};
   const manager=new BrowserManager(ctx,async()=>fakeDriver as never);
-  const profile=manager.newProfile("默认");
+  const profile=savedProfile(manager);
   const stuck:Task={taskId:"stuck",id:"stuck",agentId:"",sessionId:"",branchId:0,profileId:profile.id,profilePath:profile.path,generation:"g1",revision:1,state:"starting",control:"human",tabs:[],viewport:{width:1280,height:800,epoch:0},rssMb:null,lastActivity:Date.now(),createdAt:Date.now(),launchKey:"launch-missing-pid"};
   manager.store.mutate(d=>d.tasks.push(stuck));
   const restarted=new BrowserManager(ctx,async()=>fakeDriver as never,t=>cleanupOrphan(t,{listProcesses:async()=>[]}),async()=>true);

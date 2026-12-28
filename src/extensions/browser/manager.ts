@@ -3,8 +3,8 @@ import {join} from "node:path";
 import {type ExtensionContext,decodeSessionId} from "@seedagent/sdk";
 import {BACKGROUND_CONTEXT} from "@earendil-works/chord/context";
 import {BrowserStore,type BrowserData} from "./store.js";
-import {createProfile,removeProfileDirectory,verifyProfile} from "./profiles.js";
-import {status as runtimeStatus} from "./installer.js";
+import {createProfile,ensureWorkerUser,profileWorker,removeProfileDirectory,verifyProfile,workerRequired} from "./profiles.js";
+import {packagePath,runtimePath,status as runtimeStatus} from "./installer.js";
 import {normalizeAddress,createProxy,parseOrigin,authorizeOrigin} from "./network.js";
 import {launchDriver,cleanupOrphan,profileAvailable} from "./driver.js";
 import {BrowserError,finished,permitted,principalKey,terminal,type BrowserDriver,type Frame,type LoginRequest,type NetworkDenial,type Permission,type Principal,type Profile,type Scope,type Task,type WorkerResult,type Settings} from "./types.js";
@@ -22,7 +22,6 @@ export class BrowserManager {
  private locks=new Map<string,Promise<unknown>>();
  private timer?:ReturnType<typeof setInterval>;
  private maintenance=false;
- private profileSetupError?:string;
  private receiptKey=randomBytes(32);
  private ticking=false;
  onInvalidated?:(task:Task,reason:"stale"|"cancelled"|"uncertain")=>void;
@@ -55,10 +54,6 @@ export class BrowserManager {
  notifyRequest(row:LoginRequest){this.ctx.events.emit(row.sessionId,"ext.browser_state",{taskId:row.taskId,requestId:row.id,revision:row.revision,changed:true},{agentId:row.agentId})}
  async start(){for(const t of this.tasks().filter(t=>!terminal(t.state))){const clean=await this.cleaner(t);this.touch(t.id,x=>{x.state="lost";x.cleanupUncertain=!clean});this.onInvalidated?.(t,"stale")}
   for(const t of this.tasks().filter(t=>terminal(t.state)&&t.cleanupUncertain!==false)){if(await this.cleaner(t))this.touch(t.id,x=>{x.cleanupUncertain=false;x.rssMb=null})}
-  // Existing compatible vendor installations may have been installed before
-  // a default profile was provisioned. Do not disable the extension if the
-  // dedicated directory needs explicit user attention.
-  if(runtimeStatus(this.ctx,this.settings()).installed)try{this.ensureDefaultProfile()}catch{/* The owner sees profileStatus; no directory is repaired blindly. */}
   this.timer=setInterval(()=>{if(this.ticking)return;this.ticking=true;void this.tick().catch(()=>{}).finally(()=>{this.ticking=false})},5000);this.timer.unref?.()
  }
  async dispose(){for(const drop of this.revocations.values())drop();this.revocations.clear();if(this.timer)clearInterval(this.timer);if(!await this.stopAll())throw new BrowserError("Some browser cleanup has not been confirmed",409)}
@@ -108,27 +103,26 @@ export class BrowserManager {
  profileStatus(data:BrowserData=this.store.read()):{defaultProfileId?:string;profileError?:string}{
   const profiles=data.profiles,profile=this.verifiedProfiles(profiles)[0];
   if(profile)return {defaultProfileId:profile.id};
-  const profileError=this.profileSetupError||(profiles.length?"Saved browser profiles are unavailable; check their dedicated directories":undefined);
-  return profileError?{profileError}:{};
+  return profiles.length?{profileError:"Saved browser profiles are unavailable; check their dedicated directories"}:{};
  }
- ensureDefaultProfile():Profile{
+ initializeProfile(createWorker=false):Profile{
   const data=this.store.read(),existing=this.verifiedProfiles(data.profiles)[0];
-  if(existing){this.profileSetupError=undefined;return existing}
-  if(data.profiles.length){this.profileSetupError="Saved browser profiles are unavailable; check their dedicated directories";throw new BrowserError(this.profileSetupError,503)}
-  if(!runtimeStatus(this.ctx,data.settings).installed){throw new BrowserError("Install browser driver in Settings",503)}
-  try{
-   // Existing creation validates the configured dedicated directory and records
-   // its own marker. Synchronous store mutation gives a durable stable identity.
-   const profile=this.newProfile("默认");this.profileSetupError=undefined;return profile;
-  }catch(error){
-   this.profileSetupError=error instanceof BrowserError?error.message:"Default browser profile could not be created; check its dedicated directory";
-   throw new BrowserError(this.profileSetupError,503);
+  if(existing)return existing;
+  if(data.profiles.length)throw new BrowserError("Saved browser profiles are unavailable",409,"browser_profile_unavailable");
+  if(!runtimeStatus(this.ctx,data.settings).installed)throw new BrowserError("Install browser driver in Settings",409,"browser_driver_required");
+  const hasUid=!!data.settings.workerUid,hasGid=!!data.settings.workerGid;
+  if(createWorker&&workerRequired()){
+   if(!hasUid&&!hasGid){const w=ensureWorkerUser();this.store.mutate(d=>{d.settings.workerUid=w.uid;d.settings.workerGid=w.gid});}
+   else if(hasUid!==hasGid)throw new BrowserError("Set both worker UID and GID, or leave both empty to auto-create",409,"browser_worker_required");
   }
+  return this.newProfile("默认");
  }
  newProfile(name:string,path?:string):Profile{
-  const data=this.store.read();
+  const data=this.store.read(),worker=profileWorker(data.settings);
   const protectedRoots=[this.ctx.paths.rootDir,...this.ctx.agents.list().map(a=>this.ctx.paths.agentWorkspaceDir(a)).filter(Boolean)];
-  const configured=data.settings.profileDir;const p=createProfile(this.ctx.paths.dataDir,name,path||(configured?join(configured,randomUUID()):undefined),protectedRoots,data.profiles);
+  const configured=data.settings.profileDir;
+  const requested=path||(configured?join(configured,randomUUID()):undefined);
+  const p=createProfile(this.ctx.paths.dataDir,name,requested,protectedRoots,data.profiles,worker&&{...worker,packageDir:packagePath(runtimePath(this.ctx))});
   this.store.mutate(d=>{d.profiles.push(p)});return p
  }
  async deleteProfile(id:string):Promise<{id:string;directoryRemoved:boolean}>{

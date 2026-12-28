@@ -9,7 +9,7 @@ import {killProcessTree} from "../../shared/process-tree.js";
 import {resolveDriver,minimalEnv,packagePath,runtimePath} from "./installer.js";
 import {WORKER_SOURCE} from "./worker-source.js";
 import {BrowserError,type BrowserDriver,type Settings,type Profile,type Task} from "./types.js";
-import {verifyProfile} from "./profiles.js";
+import {prepareWorkerDirectory,profileWorker,verifyProfile} from "./profiles.js";
 const pexec=promisify(execFile);
 type Proc={pid:number;parent:number;created:number;rss:number;cmd:string;argv?:string[];exe:string};
 async function processes():Promise<Proc[]>{
@@ -125,15 +125,20 @@ export async function launchDriver(ctx:ExtensionContext,settings:Settings,profil
  const {runtime,executable}=await resolveDriver(ctx,settings);
  const profilePath=verifyProfile(profile);
  if(!await profileAvailable(profilePath))throw new BrowserError("Profile may already be running",409);
- const downloadsPath=join(profilePath,".seed-downloads");mkdirSync(downloadsPath,{recursive:true,mode:0o700});if(!lstatSync(downloadsPath).isDirectory()||lstatSync(downloadsPath).isSymbolicLink()||realpathSync(downloadsPath)!==downloadsPath)throw new BrowserError("Dedicated download path changed",403);
- const rootUser=process.platform==="linux"&&process.getuid?.()===0;
- if(rootUser&&(!settings.workerUid||!settings.workerGid||statSync(profilePath).uid!==settings.workerUid||statSync(downloadsPath).uid!==settings.workerUid))throw new BrowserError("Linux root requires a verified non-root worker and owned profile/download folder",403);
+ const worker=profileWorker(settings),downloadsPath=join(profilePath,".seed-downloads");
+ if(!existsSync(downloadsPath)){
+  if(worker)prepareWorkerDirectory(worker,profilePath);
+  else mkdirSync(downloadsPath,{mode:0o700});
+ }
+ const downloads=lstatSync(downloadsPath);
+ if(!downloads.isDirectory()||realpathSync(downloadsPath)!==downloadsPath)throw new BrowserError("Dedicated download path changed",403);
+ if(worker&&(statSync(profilePath).uid!==worker.uid||downloads.uid!==worker.uid))throw new BrowserError("Worker must own the profile and download directory",403,"browser_profile_unreachable");
  const script=join(runtime,"seed-browser-worker.cjs");
  // This exact audited source is bundled into the extension. The SDK builder
  // does not copy cjs static assets; materialize the fixed source, no eval/user code.
  writeFileAtomicSync(script,WORKER_SOURCE,{windowsRetry:{}});
- const env=minimalEnv({PLAYWRIGHT_BROWSERS_PATH:join(runtimePath(ctx),"browsers"),...(rootUser?{HOME:profilePath,XDG_RUNTIME_DIR:profilePath}:{})});
- const child=fork(script,[task.launchKey],{execPath:process.execPath,execArgv:[],env,stdio:["ignore","ignore","ignore","ipc"],detached:process.platform!=="win32",windowsHide:true,...(rootUser?{uid:settings.workerUid,gid:settings.workerGid}:{})});
+ const env=minimalEnv({PLAYWRIGHT_BROWSERS_PATH:join(runtimePath(ctx),"browsers"),...(worker?{HOME:profilePath,XDG_RUNTIME_DIR:profilePath}:{})});
+ const child=fork(script,[task.launchKey],{execPath:process.execPath,execArgv:[],env,stdio:["ignore","ignore","ignore","ipc"],detached:process.platform!=="win32",windowsHide:true,...worker});
  if(!child.pid)throw new BrowserError("Browser worker failed to launch",503);
  const driver=new IpcDriver(child,0,onStage,[profilePath,downloadsPath,runtime,executable]);
  const proof=await identity(child.pid).catch(()=>undefined);

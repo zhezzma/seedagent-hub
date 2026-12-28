@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import ts from "typescript";
 import { expect, it, vi } from "vitest";
+import { computed, ref } from "vue";
+import type { ProfileList, Status } from "../../../src/extensions/browser/ui-src/api.js";
 
 const ui=(name:string)=>readFileSync(new URL("../../../src/extensions/browser/ui-src/"+name,import.meta.url),"utf8");
 function section(s:string,start:string,end:string){const a=s.indexOf(start),b=s.indexOf(end,a);if(a<0||b<0)throw Error("Missing source section");return s.slice(a,b);}
@@ -21,6 +23,83 @@ it("settings follow another device's untouched fields and send only actual edite
  expect(put).toHaveBeenCalledWith(expect.anything(),"/settings",{maxTasks:3});
  expect(dirty.value.size).toBe(0);
  dirty.value.add("maxTabs");await f.saveSettings();expect(put).toHaveBeenCalledOnce();expect(dirty.value.size).toBe(0);
+});
+
+function profileSettings(){
+ const status={vendor:{installed:true,installing:false},capabilities:{owner:true,workerRequired:false},settings:{} as Partial<Status["settings"]>};
+ const list=vi.fn<()=>Promise<ProfileList>>().mockResolvedValue({profiles:[]});
+ const get=async(_ctx:unknown,path:string)=>path==="/profiles"?list():path==="/status"?structuredClone(status):{tasks:[]};
+ const post=vi.fn(),put=async(_ctx:unknown,_path:string,patch:Partial<Status["settings"]>)=>({settings:Object.assign(status.settings,patch)});
+ const confirm=vi.fn(async()=>true);
+ const ctx={api:{getBaseUrl:()=>"fixture"},ui:{confirm}};
+ const f=compile(section(ui("BrowserSettings.vue"),"const ctx=","</script>"),
+ {useHostContext:()=>ctx,computed,ref,watch:vi.fn(),onBeforeUnmount:vi.fn(),useRefresh:vi.fn(),get,post,put},
+ "({refresh,initializeProfile,needsProfile,initializeHint,workerRequired,draft,dirty,saveSettings,selectedProfile,message,launchFailure})");
+ return {f,list,post,confirm,status,ctx};
+}
+
+it("initializes only on request, selects the returned profile and ignores an older empty poll",async()=>{
+ const {f,list,post,ctx}=profileSettings();
+ await f.refresh();expect(f.needsProfile.value).toBe(true);expect(f.workerRequired.value).toBe(false);expect(post).not.toHaveBeenCalled();
+ const late=deferred<ProfileList>();list.mockReturnValueOnce(late.promise);const poll=f.refresh();
+ const profile={id:"new",name:"默认",path:"fixture"};
+ post.mockResolvedValue({profile});list.mockResolvedValue({profiles:[{id:"other",name:"Other"},profile],defaultProfileId:"other"});
+ await Promise.all([f.initializeProfile(),f.initializeProfile()]);
+ late.resolve({profiles:[]});await poll;
+ expect(f.selectedProfile.value).toBe("new");expect(f.needsProfile.value).toBe(false);
+ await f.initializeProfile();expect(post).toHaveBeenCalledExactlyOnceWith(ctx,"/profiles/initialize",{});
+});
+
+it("confirms auto-creating a dedicated worker only when root and none is configured",async()=>{
+ const {f,status,post,confirm,list,ctx}=profileSettings();
+ status.capabilities.workerRequired=true;status.vendor.installed=false;
+ await f.refresh();expect(f.initializeHint.value).toContain("安装");await f.initializeProfile();
+ expect(post).not.toHaveBeenCalled();expect(confirm).not.toHaveBeenCalled();
+ status.vendor.installed=true;
+ await f.refresh();expect(f.workerRequired.value).toBe(true);expect(f.initializeHint.value).toBe("");
+ confirm.mockResolvedValueOnce(false);await f.initializeProfile();
+ expect(confirm).toHaveBeenCalledTimes(1);expect(post).not.toHaveBeenCalled();
+ const profile={id:"p",name:"默认",path:"fixture"};
+ post.mockResolvedValue({profile});list.mockResolvedValue({profiles:[profile],defaultProfileId:"p"});
+ confirm.mockResolvedValueOnce(true);await f.initializeProfile();
+ expect(post).toHaveBeenCalledExactlyOnceWith(ctx,"/profiles/initialize",{createWorker:true});
+ expect(f.selectedProfile.value).toBe("p");
+});
+
+it("skips the worker popup when a worker is already configured",async()=>{
+ const {f,status,post,confirm,ctx}=profileSettings();
+ status.capabilities.workerRequired=true;status.settings.workerUid=1001;status.settings.workerGid=1001;
+ post.mockResolvedValue({profile:{id:"p",name:"默认"}});
+ await f.refresh();await f.initializeProfile();
+ expect(confirm).not.toHaveBeenCalled();expect(post).toHaveBeenCalledExactlyOnceWith(ctx,"/profiles/initialize",{});
+});
+
+it("still blocks initialization on unsaved settings",async()=>{
+ const {f,status,post}=profileSettings();
+ status.capabilities.workerRequired=true;
+ await f.refresh();f.draft.value.profileDir="edited";f.dirty.value.add("profileDir");
+ await f.refresh();expect(f.initializeHint.value).toContain("保存");await f.initializeProfile();
+ expect(post).not.toHaveBeenCalled();
+});
+
+it("does not treat a failed profile read, existing profiles or a paired device as an empty owner library",async()=>{
+ const {f,list,status,post}=profileSettings();
+ await f.refresh();list.mockRejectedValueOnce(Error("untrusted detail"));
+ await f.refresh();expect(f.needsProfile.value).toBe(false);await f.initializeProfile();
+ list.mockResolvedValueOnce({profiles:[{id:"existing",name:"Work"}],profileError:"untrusted detail"});
+ await f.refresh();expect(f.needsProfile.value).toBe(false);await f.initializeProfile();
+ status.capabilities.owner=false;status.capabilities.workerRequired=true;
+ await f.refresh();expect(f.workerRequired.value).toBe(false);expect(f.needsProfile.value).toBe(false);await f.initializeProfile();
+ expect(post).not.toHaveBeenCalled();
+});
+
+it("only displays known setup diagnostics, never raw exception text",async()=>{
+ const {f,post}=profileSettings();await f.refresh();
+ for(const [errorCode,hint] of Object.entries({browser_worker_required:"UID",browser_worker_unavailable:"账号不可用",browser_runtime_unreachable:"无法访问引擎",browser_profile_unreachable:"无法访问资料目录",browser_profile_unavailable:"资料不可用",browser_driver_required:"安装浏览器引擎",browser_profile_invalid_path:"绝对路径",browser_profile_setup_failed:"资料准备失败",unknown:"状态已变更"})){
+  const error={errorCode,code:409,message:"untrusted detail"};post.mockRejectedValueOnce(error);
+  await f.initializeProfile();expect(f.message.value).toContain(hint);expect(f.message.value).not.toContain(error.message);
+  expect(f.launchFailure(error)).not.toContain(error.message);
+ }
 });
 
 it("a late heartbeat cannot clear or overwrite a newly acquired lease",async()=>{

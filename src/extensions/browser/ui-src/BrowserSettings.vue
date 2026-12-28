@@ -4,17 +4,18 @@ import { useHostContext } from "@seedagent/sdk/ui";
 import { PlusIcon, ArrowPathIcon, StopIcon, TrashIcon, PencilIcon } from "@heroicons/vue/24/outline";
 import BrowserFrame from "./BrowserFrame.vue";
 import { openViewer } from "./viewer";
-import { alive, cleanupPending, controlLabel, stateLabel, taskLabel, get, post, put, del, requestId, taskPath, useRefresh,type Task,type Status,type Profile,type Account,type Grant } from "./api";
+import { alive, cleanupPending, controlLabel, stateLabel, taskLabel, get, post, put, del, requestId, taskPath, useRefresh,type Task,type Status,type Profile,type ProfileList,type Account,type Grant } from "./api";
 const ctx=useHostContext(), tab=ref<"tasks"|"accounts"|"settings">("tasks");
-const status=ref<Status>();const tasks=ref<Task[]>([]);const profiles=ref<Profile[]>([]);const accounts=ref<Account[]>([]);const grants=ref<Grant[]>([]);
+const status=ref<Status>();const tasks=ref<Task[]>([]);const accounts=ref<Account[]>([]);const grants=ref<Grant[]>([]);
+const profileList=ref<ProfileList>();const profiles=computed(()=>profileList.value?.profiles??[]);
 type OriginGrant={id:string;origin:string;addresses:string[];scope:Grant["scope"];expiresAt:number;revision:number};
 const originGrants=ref<OriginGrant[]>([]);const originDraft=ref("");const originPreview=ref<{origin:string;addresses:string[]}>();const originScope=ref<"task"|"agent"|"profile">("profile");const originTarget=ref("");const originHours=ref(24);const addOriginOpen=ref(false);
 const devices=ref<{id:string;label:string;revokedAt?:number}[]>([]);
 type Settings=Status["settings"];
 const draft=ref<Settings>();const dirty=ref(new Set<keyof Settings>());const changed=computed(()=>dirty.value.size>0);const busy=ref(false);const message=ref("");const loading=ref(true);
 const newTask=ref(false),newProfile=ref(false),newGrant=ref(false);
-const selectedProfile=ref(""),url=ref(""),profileName=ref(""),profilePath=ref(""),defaultProfileId=ref("");
-const profileError=ref(""),launching=ref(false),launchError=ref("");
+const selectedProfile=ref(""),url=ref(""),profileName=ref(""),profilePath=ref("");
+const launching=ref(false),launchError=ref("");
 const grantDevice=ref(""),grantAll=ref(false),grantTask=ref(""),grantAgent=ref(""),grantProfile=ref(""),permissions=ref<Grant["permissions"]>(["viewer"]),grantHours=ref(24),editingGrant=ref<Grant>();
 const editing=ref<string>(),label=ref("");
 const visibleTasks=computed(()=>tasks.value.filter(t=>!t.dismissed||cleanupPending(t)||alive(t)));
@@ -22,33 +23,72 @@ function canDismiss(t:Task){return !t.dismissed&&(t.state==="stopped"||t.state==
 const clearableTasks=computed(()=>tasks.value.filter(canDismiss));
 const capable=computed(()=>status.value?.capabilities);
 const owner=computed(()=>capable.value?.owner===true);
+const workerRequired=computed(()=>owner.value&&capable.value?.workerRequired===true);
+const needsProfile=computed(()=>owner.value&&profileList.value?.profiles.length===0);
+const driverHint="请先在设置中安装浏览器引擎。";
+const workerHint="请在设置中填写服务端非 root 专用账号的 UID 和 GID，并保存设置。";
+const initializeHint=computed(()=>{
+    const saved=status.value;
+    if(saved?.vendor.installing)return "正在安装浏览器引擎，请稍候。";
+    if(!saved?.vendor.installed)return driverHint;
+    if(workerRequired.value){
+        const u=!!saved.settings.workerUid,g=!!saved.settings.workerGid;
+        if(u!==g)return "请补全 Linux worker UID 和 GID，或两者都留空以自动创建专用用户。";
+    }
+    return changed.value?"请先保存设置，再初始化资料。":"";
+});
 const accountAllowed=computed(()=>owner.value&&capable.value?.encrypted&&status.value?.settings.trust==="trusted-host");
-const gateway=ctx.api.getBaseUrl();let disposed=false;
+const gateway=ctx.api.getBaseUrl();let disposed=false,refreshSeq=0;
 function current(){return !disposed&&ctx.api.getBaseUrl()===gateway;}
 function applySettings(next:Settings){draft.value={...next,...Object.fromEntries([...dirty.value].map(key=>[key,draft.value?.[key]]))};}
 async function refresh(){
+    // A poll started before initialization must not restore the old empty list.
+    const seq=++refreshSeq,latest=()=>current()&&seq===refreshSeq;
     try{
-        const [s,t,p]=await Promise.all([get<Status>(ctx,"/status"),get<{tasks:Task[]}>(ctx,"/tasks"),get<{profiles:Profile[];defaultProfileId?:string;profileError?:string}>(ctx,"/profiles").catch(()=>({profiles:[],defaultProfileId:undefined,profileError:undefined}))]);
-        if(!current())return;status.value=s;tasks.value=t.tasks;profiles.value=p.profiles;
+        const [s,t,p]=await Promise.all([get<Status>(ctx,"/status"),get<{tasks:Task[]}>(ctx,"/tasks"),get<ProfileList>(ctx,"/profiles").catch(()=>undefined)]);
+        if(!latest())return;status.value=s;tasks.value=t.tasks;
         applySettings(s.settings);
-        profileError.value=p.profileError??"";defaultProfileId.value=p.defaultProfileId??"";
-        if(!p.profiles.some(row=>row.id===selectedProfile.value))selectedProfile.value=p.defaultProfileId??p.profiles[0]?.id??"";
-        if(tab.value==="accounts"&&s.capabilities.owner){const a=await get<{accounts:Account[]}>(ctx,"/accounts").catch(()=>({accounts:[]}));if(current())accounts.value=a.accounts;}else accounts.value=[];
+        profileList.value=Array.isArray(p?.profiles)?p:undefined;
+        if(profileList.value&&!profiles.value.some(row=>row.id===selectedProfile.value))selectedProfile.value=profileList.value.defaultProfileId??profiles.value[0]?.id??"";
+        if(tab.value==="accounts"&&s.capabilities.owner){const a=await get<{accounts:Account[]}>(ctx,"/accounts").catch(()=>({accounts:[]}));if(latest())accounts.value=a.accounts;}else accounts.value=[];
         if(tab.value==="settings"&&s.capabilities.owner){
             const [g,d,o]=await Promise.all([get<{grants:Grant[]}>(ctx,"/device-grants").catch(()=>({grants:[]})),ctx.api.get<{id:string;label:string;revokedAt?:number}[]>("/api/devices",{silent:true}).catch(()=>[]),get<{origins:OriginGrant[]}>(ctx,"/internal-origin-grants").catch(()=>({origins:[]}))]);
-            if(current()){grants.value=g.grants;devices.value=d.filter(x=>!x.revokedAt);originGrants.value=o.origins;}
+            if(latest()){grants.value=g.grants;devices.value=d.filter(x=>!x.revokedAt);originGrants.value=o.origins;}
         }else{grants.value=[];devices.value=[];}
-    }catch{if(current()){message.value="浏览器服务暂不可用";tasks.value=[];status.value=undefined;accounts.value=[];grants.value=[];}}
-    finally{if(current())loading.value=false;}
+    }catch{if(latest()){message.value="浏览器服务暂不可用";tasks.value=[];status.value=undefined;accounts.value=[];grants.value=[];}}
+    finally{if(latest())loading.value=false;}
 }
 const run=useRefresh(ctx,refresh,2200);watch(tab,()=>{message.value="";void refresh();});
 onBeforeUnmount(()=>{disposed=true;tasks.value=[];accounts.value=[];grants.value=[];});
-async function mutate(fn:()=>Promise<unknown>,ok="操作已完成",conflictMessage="状态已变更或任务正忙，请刷新后重试。"){if(busy.value||!current())return;busy.value=true;message.value="";try{await fn();if(current()){message.value=ok;await refresh();}}catch(e){if(current()){const code=typeof e==="object"&&e&&"code" in e?e.code:0;message.value=code===503?"浏览器暂不可用，请在设置页检查引擎和自检。":code===403?"权限或安全连接不满足。":code===409?conflictMessage:"操作失败或结果未确认，请查看当前状态";await refresh();}}finally{busy.value=false;}}
+function setupFailure(error:unknown):string|undefined{
+    if(!error||typeof error!=="object"||!("errorCode" in error))return;
+    switch(error.errorCode){
+        case "browser_worker_required":return workerHint;
+        case "browser_worker_unavailable":return "浏览器专用账号不可用，请核对服务端的 UID 和 GID。";
+        case "browser_worker_create_failed":return "创建专用浏览器用户失败，可取消后在设置中手动指定已有用户的 UID/GID。";
+        case "browser_runtime_unreachable":return "浏览器运行账号无法访问引擎，请检查服务端的引擎安装位置。";
+        case "browser_profile_unreachable":return "浏览器运行账号无法访问资料目录，请在设置中指定该账号可写的独立 Profile 目录。";
+        case "browser_profile_unavailable":return "已保存的浏览器资料不可用，请检查原有的专用资料目录。";
+        case "browser_driver_required":return driverHint;
+        case "browser_profile_invalid_path":return "资料目录无效，请使用独立的本地绝对路径，勿使用日常浏览器的资料目录。";
+        case "browser_profile_setup_failed":return "浏览器资料准备失败，请检查专用资料目录后重试。";
+    }
+}
+async function mutate(fn:()=>Promise<unknown>,ok="操作已完成",conflictMessage="状态已变更或任务正忙，请刷新后重试。"){
+    if(busy.value||!current())return;
+    busy.value=true;message.value="";
+    try{await fn();if(current()){message.value=ok;await refresh();}}
+    catch(e){if(current()){
+        const code=typeof e==="object"&&e&&"code" in e?e.code:0;
+        message.value=setupFailure(e)??(code===503?"浏览器暂不可用，请在设置页检查引擎和自检。":code===403?"权限或安全连接不满足。":code===409?conflictMessage:"操作失败或结果未确认，请查看当前状态");
+        await refresh();
+    }}finally{busy.value=false;}
+}
 function launchFailure(error:unknown):string{
+    const setup=setupFailure(error);if(setup)return setup;
     const code=typeof error==="object"&&error&&"code" in error?error.code:0;
-    const errorCode=typeof error==="object"&&error&&"errorCode" in error&&typeof error.errorCode==="string"?error.errorCode:undefined;
     const reason=typeof error==="object"&&error&&"message" in error&&typeof error.message==="string"?error.message:undefined;
-    if(errorCode==="browser_launch_failed")return reason?"浏览器启动失败："+reason:"浏览器进程启动失败，请检查已安装的引擎、专用资料和启动自检。";
+    if(typeof error==="object"&&error&&"errorCode" in error&&error.errorCode==="browser_launch_failed")return reason?"浏览器启动失败："+reason:"浏览器进程启动失败，请检查已安装的引擎、专用资料和启动自检。";
     // Display only known safe host failures; never surface raw paths, URLs or
     // arbitrary transport exception strings in the task creation interface.
     switch(reason){
@@ -60,7 +100,7 @@ function launchFailure(error:unknown):string{
         case "Browser resource limit":
         case "Browser already running or capacity reached":
             return "已达到浏览器任务或内存上限，请先停止其他任务。";
-        case "Install browser driver in Settings":return "请先在设置中安装浏览器引擎。";
+        case "Install browser driver in Settings":return driverHint;
         case "Invalid URL":
         case "Invalid network port":return "网页地址不正确，请输入有效的网址。";
         case "Only HTTP(S) sites without URL credentials are allowed":return "仅支持不含账号密码的 HTTP(S) 网页地址。";
@@ -83,7 +123,7 @@ function launchFailure(error:unknown):string{
 }
 function toggleNewTask(){if(launching.value)return;newTask.value=!newTask.value;launchError.value="";}
 async function launch(){
-    if(busy.value||!current()||!owner.value||!selectedProfile.value)return;
+    if(busy.value||!current()||!owner.value||!profiles.value.length||!selectedProfile.value)return;
     busy.value=true;launching.value=true;launchError.value="";message.value="";
     try{
         // Settings creates a standalone manual browser, even when a chat is
@@ -102,7 +142,28 @@ async function dismissTask(t:Task){if(!owner.value||!canDismiss(t))return;await 
 async function retryCleanup(t:Task){if(!owner.value||!cleanupPending(t))return;await mutate(()=>post(ctx,taskPath(t.id,"/retry-cleanup")),"浏览器清理已确认","仍无法确认浏览器进程已清理，记录已保留，请检查后重试。");}
 async function stopAll(){if(!await ctx.ui.confirm({message:"停止所有浏览器任务？",danger:true}))return;await mutate(()=>post(ctx,"/tasks/stop-all",{requestId:requestId()}));}
 async function clearAll(){if(!owner.value||busy.value||!clearableTasks.value.length)return;await mutate(async()=>{const results=await Promise.allSettled(clearableTasks.value.map(t=>post(ctx,taskPath(t.id,"/dismiss"))));if(results.some(r=>r.status==="rejected"))throw new Error("Some records could not be cleared");},"已清除停止的浏览器记录");}
-function isDefaultProfile(p:Profile){return p.name==="默认"||p.id===defaultProfileId.value;}
+function isDefaultProfile(p:Profile){return p.name==="默认"||p.id===profileList.value?.defaultProfileId;}
+async function initializeProfile(){
+    if(!needsProfile.value||initializeHint.value)return;
+    const saved=status.value?.settings;
+    if(workerRequired.value&&!saved?.workerUid&&!saved?.workerGid){
+        const ok=await ctx.ui.confirm({
+            title:"创建专用浏览器用户",
+            message:"当前以 root 运行，浏览器需要非 root 账户。将创建专用账户 seedagent-browser（仅浏览器使用，不能登录、不建家目录）。继续吗？取消可在设置中手动填已有用户的 UID/GID。",
+            confirmText:"创建并初始化"
+        });
+        if(!ok)return;
+        await mutate(async()=>{
+            const {profile}=await post<{profile:Profile}>(ctx,"/profiles/initialize",{createWorker:true});
+            if(current())selectedProfile.value=profile.id;
+        },"浏览器资料已初始化，点 ＋ 新建浏览器");
+        return;
+    }
+    await mutate(async()=>{
+        const {profile}=await post<{profile:Profile}>(ctx,"/profiles/initialize",{});
+        if(current())selectedProfile.value=profile.id;
+    },"浏览器资料已初始化，点 ＋ 新建浏览器");
+}
 function createProfile(){void mutate(async()=>{await post(ctx,"/profiles",{name:profileName.value,path:profilePath.value.trim()||undefined});newProfile.value=false;profileName.value="";profilePath.value="";});}
 async function deleteProfile(p:Profile){if(isDefaultProfile(p)||!owner.value)return;if(!await ctx.ui.confirm({message:`删除专用 Profile「${p.name}」及其本地浏览器数据？历史任务记录将保留。`,danger:true}))return;await mutate(()=>del(ctx,"/profiles/"+encodeURIComponent(p.id)),"Profile 已删除","Profile 删除失败，记录已保留；请检查目录状态或停止相关任务后重试。");}
 async function saveSettings(){if(!draft.value||!status.value)return;for(const key of dirty.value)if(draft.value[key]===status.value.settings[key])dirty.value.delete(key);if(!dirty.value.size)return;const v:Partial<Settings>=Object.fromEntries([...dirty.value].map(key=>[key,draft.value![key]]));const enable=v.trust==="trusted-host"&&status.value.settings.trust!=="trusted-host";
@@ -143,13 +204,19 @@ async function revoke(g:Grant){if(!await ctx.ui.confirm({message:"撤销设备�
     <div class="overflow-auto min-h-0 flex-1 p-4 flex flex-col gap-4">
         <div v-if="loading" class="flex items-center justify-center p-8"><span class="loading loading-spinner" /></div>
         <div v-if="message" role="status" class="text-xs text-base-content/70 flex gap-2 items-center">{{ message }}<button class="btn btn-xs btn-ghost" @click="run"><ArrowPathIcon class="w-4 h-4"/></button></div>
-        <div v-if="owner&&profileError" role="alert" class="bg-warning/10 text-warning p-3 rounded text-xs">默认浏览器资料不可用，请检查设置中的专用 Profile 目录。{{profileError}}</div>
+        <div v-if="owner&&!profileList" role="alert" class="flex items-center gap-2 text-warning text-xs">浏览器资料列表读取失败。<button class="btn btn-xs btn-ghost" @click="run">重试</button></div>
+        <div v-else-if="owner&&profileList?.profileError" role="alert" class="bg-warning/10 text-warning p-3 rounded text-xs">浏览器资料不可用，请检查设置中的专用资料目录。</div>
         <template v-if="tab==='tasks'">
             <div class="flex flex-wrap justify-between gap-2 items-center">
                 <div><div class="font-medium">{{ status?.running??0 }} 个运行任务</div><div class="text-xs text-base-content/50">内存估算：{{tasks.some(t=>alive(t)&&t.rssMb==null)?'采样中':status?.rssMb==null?'未知':status.rssMb+' MB'}}</div><div v-if="status&&!owner" class="text-xs text-base-content/60">配对设备 · 仅显示获授权任务</div></div>
                 <div class="flex items-center gap-1"><button class="btn btn-sm btn-ghost" :disabled="busy||!owner||!status?.running" @click="stopAll">全部停止</button><button class="btn btn-sm btn-ghost" :disabled="busy||!owner||!clearableTasks.length" @click="clearAll">全部清除</button><button class="btn btn-sm btn-circle" aria-label="新建浏览器" title="新建浏览器" :disabled="busy||!owner||!profiles.length" @click="toggleNewTask"><PlusIcon class="w-5 h-5"/></button></div>
             </div>
-            <form v-if="newTask" data-testid="browser-new-task-form" class="border border-base-300 rounded-lg p-3 flex flex-col gap-2" @submit.prevent="launch">
+            <div v-if="needsProfile" class="flex flex-col items-center gap-3 py-6 text-center">
+                <p class="text-base-content/70">{{initializeHint||'初始化浏览器资料后即可新建任务。'}}</p>
+                <button v-if="initializeHint" class="btn btn-sm" @click="tab='settings'">去设置</button>
+                <button v-else class="btn btn-sm btn-primary" :disabled="busy" @click="initializeProfile">初始化资料</button>
+            </div>
+            <form v-if="newTask&&profiles.length" data-testid="browser-new-task-form" class="border border-base-300 rounded-lg p-3 flex flex-col gap-2" @submit.prevent="launch">
                 <label>浏览器配置</label>
                 <select v-model="selectedProfile" :disabled="launching" class="select select-sm w-full"><option v-for="p in profiles" :key="p.id" :value="p.id">{{p.name}}</option></select>
                 <input v-model="url" :disabled="launching" class="input input-sm w-full" placeholder="网页地址（可选）" autocomplete="off"/>
@@ -159,7 +226,7 @@ async function revoke(g:Grant){if(!await ctx.ui.confirm({message:"撤销设备�
                     <button type="submit" class="btn btn-sm btn-primary" :disabled="busy||!owner||!selectedProfile"><span v-if="launching" class="loading loading-spinner loading-xs" aria-hidden="true"/>{{launching?"启动中…":"新建"}}</button>
                 </div>
             </form>
-            <p v-if="!loading&&!visibleTasks.length" class="text-center text-base-content/50 p-8">暂无浏览器任务</p>
+            <p v-if="!loading&&!needsProfile&&!visibleTasks.length" class="text-center text-base-content/50 p-8">暂无浏览器任务</p>
             <div v-for="t in visibleTasks" :key="t.id" class="border border-base-300 rounded-lg p-2 flex items-center gap-3" :data-testid="'browser-task-row-'+t.id">
                 <div class="w-24 sm:w-32 h-16 sm:h-20 shrink-0 rounded overflow-hidden"><BrowserFrame :task="t" :interval="4000"/></div>
                 <div class="min-w-0 flex-1"><div class="font-medium truncate">{{taskLabel(t)}}</div><div class="text-xs text-base-content/60"><span :class="alive(t)?'text-success':t.state==='lost'?'text-error':'text-base-content/60'">{{alive(t)?controlLabel(t):stateLabel[t.state]}}</span><template v-if="alive(t)"> · {{t.rssMb==null?'内存采样中':t.rssMb+' MB'}}</template></div><div v-if="t.lastDenial" class="text-xs text-warning break-all">网络策略拦截：{{t.lastDenial.host}}（{{t.lastDenial.reason}}）</div><div v-if="cleanupPending(t)" class="text-xs text-error">进程清理尚未确认，请重试清理。此前无法清除该记录。</div><div v-if="!owner" class="text-xs text-base-content/60">{{t.canView?'查看 ':''}}{{t.canControl?'控制 ':''}}{{t.canLoginOnce?'一次登录':''}}</div></div>
@@ -181,15 +248,20 @@ async function revoke(g:Grant){if(!await ctx.ui.confirm({message:"撤销设备�
             <div v-if="!owner" class="alert text-xs">此页由主设备 owner 管理。请在主设备授权此配对设备的查看、控制或一次登录。</div>
             <template v-if="owner&&draft">
                 <section class="flex flex-col gap-2 border-b border-base-300 pb-3"><h3 class="font-semibold">安装与引擎</h3><p class="text-xs">{{status.vendor.statusText}} {{status.vendor.version||''}} {{status.vendor.chromiumRevision||''}}</p>
-                    <div class="flex gap-2 flex-wrap"><button class="btn btn-sm" :disabled="!status.capabilities.canInstall||busy||status.vendor.installing" @click="mutate(()=>post(ctx,'/vendor/install'))">{{status.vendor.installButtonLabel||'安装 Chromium'}}</button><button class="btn btn-sm btn-ghost" :disabled="busy||!status.capabilities.canInstall||status.vendor.checking" @click="mutate(()=>post(ctx,'/vendor/check-update'))">检查更新</button><button class="btn btn-sm btn-ghost" :disabled="busy||!owner" @click="mutate(()=>post(ctx,'/settings/launch-test'))">自检启动</button></div>
+                    <div class="flex gap-2 flex-wrap"><button class="btn btn-sm" :disabled="!status.capabilities.canInstall||busy||status.vendor.installing" @click="mutate(()=>post(ctx,'/vendor/install'))">{{status.vendor.installButtonLabel||'安装 Chromium'}}</button><button class="btn btn-sm btn-ghost" :disabled="busy||!status.capabilities.canInstall||status.vendor.checking" @click="mutate(()=>post(ctx,'/vendor/check-update'))">检查更新</button><button class="btn btn-sm btn-ghost" :disabled="busy||!owner||!profiles.length" :title="profiles.length?'':'初始化资料后可用'" @click="mutate(()=>post(ctx,'/settings/launch-test'))">自检启动</button></div>
                     <label>浏览器引擎<select v-model="draft.driver" class="select select-sm w-full" @change="dirty.add('driver')"><option value="managed">托管 Chromium</option><option value="system">系统 Chrome / Edge</option></select></label>
                     <label v-if="draft.driver==='system'">程序路径<input v-model="draft.executablePath" class="input input-sm w-full" @input="dirty.add('executablePath')" /></label>
                     <label>独立 Profile 目录<input v-model="draft.profileDir" class="input input-sm w-full" @input="dirty.add('profileDir')"/></label>
                     <div class="grid grid-cols-2 gap-2"><label>最大任务数<input v-model.number="draft.maxTasks" type="number" min="1" class="input input-sm w-full" @input="dirty.add('maxTasks')"/></label><label>每任务标签页<input v-model.number="draft.maxTabs" type="number" min="1" class="input input-sm w-full" @input="dirty.add('maxTabs')"/></label><label>空闲清理（分钟）<input v-model.number="draft.idleMinutes" type="number" min="1" class="input input-sm w-full" @input="dirty.add('idleMinutes')"/></label><label>登录等待（分钟）<input v-model.number="draft.loginMinutes" type="number" min="1" class="input input-sm w-full" @input="dirty.add('loginMinutes')"/></label><label>内存限制 MB<input v-model.number="draft.memoryMb" type="number" min="1" class="input input-sm w-full" @input="dirty.add('memoryMb')"/></label></div>
-                    <div class="grid grid-cols-2 gap-2"><label>Linux worker UID<input v-model.number="draft.workerUid" type="number" min="1" class="input input-sm w-full" @input="dirty.add('workerUid')"/></label><label>Linux worker GID<input v-model.number="draft.workerGid" type="number" min="1" class="input input-sm w-full" @input="dirty.add('workerGid')"/></label></div>
+                    <div v-if="workerRequired" class="grid grid-cols-2 gap-2"><label>Linux worker UID<input v-model.number="draft.workerUid" type="number" min="1" class="input input-sm w-full" @input="dirty.add('workerUid')"/></label><label>Linux worker GID<input v-model.number="draft.workerGid" type="number" min="1" class="input input-sm w-full" @input="dirty.add('workerGid')"/></label></div>
+                    <p v-if="workerRequired" class="text-xs text-base-content/60">留空则初始化资料时自动创建专用用户 seedagent-browser；也可填写已有非 root 用户的 UID/GID。</p>
                 </section>
-                <section class="flex flex-col gap-2 border-b border-base-300 pb-3"><h3 class="font-semibold">可信主机与模型权限</h3><p class="text-xs text-base-content/70">浏览器运行在服务器。普通人工登录不会将密码交给模型。可信主机不抵抗同系统用户或 root 的恶意程序；保存凭据必须启用加密和安全连接。远程使用须配置可信 HTTPS；本地回环转发无法区分真实本地连接。未经明确授权，模型不得将页面内容保存到共享文件。</p><label class="flex gap-2 items-center"><input v-model="draft.modelEnabled" type="checkbox" class="toggle toggle-sm" @change="dirty.add('modelEnabled')"/>允许模型浏览网页（观察内容可能进入会话历史）</label><label class="flex gap-2 items-center"><input :checked="draft.modelCredentials" :disabled="!draft.modelEnabled" type="checkbox" class="toggle toggle-sm" @change="draft.modelCredentials=($event.target as HTMLInputElement).checked;dirty.add('modelCredentials')"/>允许模型直接填写账号和密码（直接填写的凭据会出现在对话、工具参数和会话历史中）。可信主机填好后，模型可继续操作登录页面。</label><select v-model="draft.trust" class="select select-sm w-full" @change="dirty.add('trust')"><option value="manual-only">仅手动登录</option><option value="trusted-host" :disabled="!capable?.encrypted||!owner">可信主机（保存及自动填写）</option></select><button class="btn btn-sm btn-primary self-end" :disabled="busy||!changed||!owner" @click="saveSettings">保存设置</button></section>
+                <section class="flex flex-col gap-2 border-b border-base-300 pb-3"><h3 class="font-semibold">可信主机与模型权限</h3><p class="text-xs text-base-content/70">浏览器运行在服务器。普通人工登录不会将密码交给模型。可信主机不抵抗同系统用户或 root 的恶意程序；保存凭据必须启用加密和安全连接。远程使用须配置可信 HTTPS；本地回环转发无法区分真实本地连接。未经明确授权，模型不得将页面内容保存到共享文件。</p><label class="flex gap-2 items-center"><input v-model="draft.modelEnabled" type="checkbox" class="toggle toggle-sm" @change="dirty.add('modelEnabled')"/>允许模型浏览网页（观察内容可能进入会话历史）</label><label class="flex gap-2 items-center"><input :checked="draft.modelCredentials" :disabled="!draft.modelEnabled" type="checkbox" class="toggle toggle-sm" @change="draft.modelCredentials=($event.target as HTMLInputElement).checked;dirty.add('modelCredentials')"/>允许模型直接填写账号和密码（直接填写的凭据会出现在对话、工具参数和会话历史中）。可信主机填好后，模型可继续操作登录页面。</label><select v-model="draft.trust" class="select select-sm w-full" @change="dirty.add('trust')"><option value="manual-only">仅手动登录</option><option value="trusted-host" :disabled="!capable?.encrypted||!owner">可信主机（保存及自动填写）</option></select></section>
                 <section class="flex flex-col gap-2 border-b border-base-300 pb-3"><div class="flex justify-between"><h3 class="font-semibold">专用 Profile</h3><button class="btn btn-xs" :disabled="!owner" @click="newProfile=!newProfile">＋</button></div>
+                  <template v-if="needsProfile">
+                    <p v-if="initializeHint" class="text-xs text-base-content/70">{{initializeHint}}</p>
+                    <button class="btn btn-sm btn-primary self-start" :disabled="busy||!!initializeHint" @click="initializeProfile">初始化资料</button>
+                  </template>
                   <form v-if="newProfile" class="flex flex-col gap-2" @submit.prevent="createProfile"><input v-model="profileName" class="input input-sm w-full" placeholder="名称" required/><input v-model="profilePath" class="input input-sm w-full" placeholder="独立目录（可选）"/><button class="btn btn-sm self-end" :disabled="busy">创建</button></form>
                   <div v-for="p in profiles" :key="p.id" class="text-xs p-2 rounded bg-base-200 flex items-center gap-2" :data-testid="'browser-profile-row-'+p.id"><div class="min-w-0 flex-1"><div><b>{{p.name}}</b><span v-if="isDefaultProfile(p)" class="ml-1 text-base-content/60">（默认，不可删除）</span></div><div class="break-all">{{p.path||p.id}}</div></div><button class="btn btn-xs btn-ghost shrink-0" :disabled="busy||!owner||isDefaultProfile(p)" :title="isDefaultProfile(p)?'默认 Profile 不可删除':'删除 Profile'" @click="deleteProfile(p)"><TrashIcon class="w-4 h-4"/>删除</button></div>
                 </section>
@@ -222,6 +294,10 @@ async function revoke(g:Grant){if(!await ctx.ui.confirm({message:"撤销设备�
                     </form>
                     <div v-for="g in originGrants" :key="g.id" class="flex gap-2 items-center bg-base-200 rounded p-2"><div class="flex-1 min-w-0 text-xs break-all">{{g.origin}}<div>{{g.addresses.join(', ')}} · {{g.scope.all?'全部':g.scope.taskId||g.scope.agentId||g.scope.profileId}} · {{new Date(g.expiresAt).toLocaleString()}}</div></div><button class="btn btn-xs btn-ghost" :disabled="busy||!owner" @click="revokeOrigin(g)">撤销</button></div>
                 </section>
+                <div v-if="changed" class="sticky bottom-0 -mx-4 px-4 py-2 bg-base-100 border-t border-base-300 flex items-center justify-between gap-2">
+                    <span class="text-xs text-warning">有未保存的更改</span>
+                    <button class="btn btn-sm btn-primary" :disabled="busy||!owner" @click="saveSettings">保存设置</button>
+                </div>
             </template>
         </template>
     </div>

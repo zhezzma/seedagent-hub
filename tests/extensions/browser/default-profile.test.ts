@@ -1,6 +1,8 @@
 import {afterEach,beforeEach,describe,expect,it,vi} from "vitest";
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from "node:fs";
+import {chmodSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,statSync,writeFileSync} from "node:fs";
 import {homedir,tmpdir} from "node:os";
+import {randomUUID} from "node:crypto";
+import {spawnSync} from "node:child_process";
 import {isAbsolute,join,relative,sep} from "node:path";
 import type {ExtensionContext} from "@seedagent/sdk";
 import {activate} from "../../../src/extensions/browser/index.js";
@@ -8,9 +10,9 @@ import {BrowserManager} from "../../../src/extensions/browser/manager.js";
 import {BrowserLogin} from "../../../src/extensions/browser/login.js";
 import {createBrowserRoutes} from "../../../src/extensions/browser/browser-routes.js";
 import {CHROMIUM_REVISION,PLAYWRIGHT,runtimePath,packagePath} from "../../../src/extensions/browser/installer.js";
-import {verifyProfile} from "../../../src/extensions/browser/profiles.js";
+import {profileWorker,verifyProfile} from "../../../src/extensions/browser/profiles.js";
 import {createBrowserTool} from "../../../src/extensions/browser/tool.js";
-import type {Task} from "../../../src/extensions/browser/types.js";
+import type {Settings,Task} from "../../../src/extensions/browser/types.js";
 
 const mocked=vi.hoisted(()=>({install:vi.fn(),cleanupOrphan:vi.fn(),profileAvailable:vi.fn()}));
 vi.mock("../../../src/extensions/browser/driver.js",async original=>({...await original<typeof import("../../../src/extensions/browser/driver.js")>(),cleanupOrphan:mocked.cleanupOrphan,profileAvailable:mocked.profileAvailable}));
@@ -28,7 +30,13 @@ function vendor(ctx:ExtensionContext){
  writeFileSync(join(pkg,"package.json"),JSON.stringify({version:PLAYWRIGHT}));
  writeFileSync(join(root,"manifest.json"),JSON.stringify({version:PLAYWRIGHT,revision:CHROMIUM_REVISION,platform:process.platform,arch:process.arch}));
 }
-function fixture(){
+const linuxRoot=process.platform==="linux"&&process.getuid?.()===0;
+function canRunWorker(){
+ return spawnSync(process.execPath,["-e","if(require('node:os').userInfo().gid!==process.getgid())process.exit(1)"],{uid:65534,gid:65534,cwd:"/",env:{},timeout:3000}).status===0;
+}
+function fixture(asRoot=false){
+ // Ordinary profile tests do not depend on the UID of the test runner.
+ if(linuxRoot&&!asRoot)vi.spyOn(process,"getuid").mockReturnValue(1000);
  const root=mkdtempSync(join(tmpdir(),"seed-browser-default-test-"));roots.push(root);
  const dataDir=join(root,"data");mkdirSync(dataDir);
  const ctx={paths:{rootDir:root,dataDir,vendorDir:()=>join(root,"vendor"),agentWorkspaceDir:()=>join(root,"workspace")},
@@ -41,14 +49,16 @@ function fixture(){
   }} as unknown as ExtensionContext;
  const manager=new BrowserManager(ctx);managers.push(manager);
  const routes=createBrowserRoutes(ctx,manager,new BrowserLogin(ctx,manager));
- const request=(path:string,method="GET",headers:Record<string,string>=ownerHeaders)=>routes.request(path,{method,headers});
+ const request=(path:string,method="GET",headers:Record<string,string>=ownerHeaders,data?:object)=>routes.request(path,{method,headers,body:data&&JSON.stringify(data)});
+ const rawRequest=(path:string,method:string,body:string)=>routes.request(path,{method,headers:ownerHeaders,body});
  const profiles=async()=>{const res=await request("/profiles");expect(res.status).toBe(200);return (await res.json()).payload};
- return {root,ctx,manager,request,profiles};
+ return {root,ctx,manager,request,rawRequest,profiles};
 }
 beforeEach(()=>{mocked.cleanupOrphan.mockResolvedValue(false);mocked.profileAvailable.mockResolvedValue(true);mocked.install.mockImplementation(async(ctx:ExtensionContext)=>{
  vendor(ctx);return {version:PLAYWRIGHT};
 })});
 afterEach(async()=>{
+ vi.restoreAllMocks();
  mocked.install.mockReset();mocked.cleanupOrphan.mockReset();mocked.profileAvailable.mockReset();
  for(const m of managers.splice(0))await m.dispose();
  for(const p of roots.splice(0))rmSync(p,{recursive:true,force:true});
@@ -95,40 +105,87 @@ describe("browser default profile provisioning",()=>{
   ctx.onDispose=vi.fn();
   expect(activate(ctx).server?.mountRoutes).toBeTypeOf("function");
  });
-  it("creates one actual dedicated profile after successful owner install; GET is read-only and repeat install preserves identity",async()=>{
-  const {manager,request,profiles}=fixture();
+ it("keeps install, update, host startup and reads independent from profile initialization",async()=>{
+  const {ctx,manager,request,profiles}=fixture();
   expect((await profiles()).profiles).toEqual([]);
   expect(existsSync(manager.store.path)).toBe(false);
   expect((await request("/vendor/install","POST",{})).status).toBe(403);
   expect(mocked.install).not.toHaveBeenCalled();
   expect((await request("/vendor/install","POST")).status).toBe(200);
+  await manager.start();
+  expect((await request("/vendor/install","POST")).status).toBe(200);
+  expect(mocked.install).toHaveBeenCalledTimes(2);
+  expect((await profiles()).profiles).toEqual([]);
+  expect(existsSync(manager.store.path)).toBe(false);
+  expect(existsSync(join(ctx.paths.dataDir,"profiles"))).toBe(false);
+ });
+ it("requires the owner and installed driver; duplicate clicks return one stable identity",async()=>{
+  const {ctx,manager,request,profiles}=fixture();
+  const init="/profiles/initialize";
+  expect((await request(init,"POST",{})).status).toBe(403);
+  expect(await (await request(init,"POST")).json()).toMatchObject({errorCode:"browser_driver_required"});
+  expect(existsSync(manager.store.path)).toBe(false);
+  vendor(ctx);
+  const [a,b]=await Promise.all([request(init,"POST"),request(init,"POST")]);
+  expect([a.status,b.status]).toEqual([200,200]);
   const initial=manager.store.read().profiles;
   expect(initial).toHaveLength(1);expect(initial[0]!.name).toBe("默认");
+  for(const response of [a,b])expect((await response.json()).payload.profile).toEqual({id:initial[0]!.id,name:"默认",path:initial[0]!.path});
   expect(verifyProfile(initial[0]!)).toBe(initial[0]!.path);
   const marker=readFileSync(join(initial[0]!.path,".seed-browser-profile.json"),"utf8");
   expect((await profiles()).defaultProfileId).toBe(initial[0]!.id);
   expect((await request("/vendor/install","POST")).status).toBe(200);
   expect(manager.store.read().profiles).toEqual(initial);
   expect(readFileSync(join(initial[0]!.path,".seed-browser-profile.json"),"utf8")).toBe(marker);
-  expect(mocked.install).toHaveBeenCalledTimes(2);
+  expect(mocked.install).toHaveBeenCalledOnce();
  });
- it("repairs an already installed empty library on the explicit owner install entry without downloading again",async()=>{
-  const {ctx,manager,request,profiles}=fixture();vendor(ctx);
-  expect((await profiles()).profiles).toEqual([]);
-  expect((await request("/vendor/install","POST")).status).toBe(200);
-  expect(mocked.install).not.toHaveBeenCalled();
-  expect(manager.store.read().profiles).toHaveLength(1);
-  expect((await profiles()).defaultProfileId).toBe(manager.store.read().profiles[0]!.id);
+ it.runIf(linuxRoot)("requires the configured Linux worker and does not change a private directory",async t=>{
+  const {ctx,request,manager}=fixture(true);vendor(ctx);
+  expect((await (await request("/status")).json()).payload.capabilities.workerRequired).toBe(true);
+  const init=async()=>await (await request("/profiles/initialize","POST")).json();
+  expect(await init()).toMatchObject({errorCode:"browser_worker_required"});
+  if(!canRunWorker())t.skip("Requires accessible Node and a non-root test account");
+  const dir=mkdtempSync(join(tmpdir(),"seed-browser-worker-test-"));roots.push(dir);
+  const settings={profileDir:dir,workerUid:65534,workerGid:65534};
+  expect((await request("/settings","PUT",ownerHeaders,settings)).status).toBe(200);
+  // The runtime is under the private fixture root; no implicit permission changes.
+  expect(await init()).toMatchObject({errorCode:"browser_runtime_unreachable"});
+  expect(manager.store.read().profiles).toEqual([]);expect(readdirSync(dir)).toEqual([]);
+  expect(statSync(dir).uid).toBe(0);expect(statSync(dir).mode&0o777).toBe(0o700);
  });
- it("restores an already installed empty library once on host startup; no profile before vendor compatibility",async()=>{
-  const {ctx,manager}=fixture();await manager.start();
-  expect(manager.store.read().profiles).toHaveLength(0);
-  await manager.dispose();vendor(ctx);
-  const restarted=new BrowserManager(ctx);managers.push(restarted);await restarted.start();
-  const initial=restarted.store.read().profiles;expect(initial).toHaveLength(1);await restarted.dispose();
-  const reopened=new BrowserManager(ctx);managers.push(reopened);await reopened.start();
-  expect(reopened.store.read().profiles).toEqual(initial);
-  expect(mocked.install).not.toHaveBeenCalled();
+ it.runIf(linuxRoot)("creates both profile and downloads as a real unprivileged account in a dedicated directory",async t=>{
+  if(!canRunWorker())t.skip("Requires accessible Node and a non-root test account");
+  const {ctx,root,manager,request}=fixture(true);vendor(ctx);
+  chmodSync(ctx.paths.dataDir,0o700);chmodSync(root,0o711);
+  const dir=join(tmpdir(),"seed-browser-worker-write-"+randomUUID());roots.push(dir);
+  const settings={profileDir:dir,workerUid:65534,workerGid:65534};
+  expect((await request("/settings","PUT",ownerHeaders,settings)).status).toBe(200);
+  expect((await request("/profiles/initialize","POST")).status).toBe(200);
+  const path=verifyProfile(manager.store.read().profiles[0]!);
+  for(const folder of [path,join(path,".seed-downloads")]){
+   const st=statSync(folder);expect(st.uid).toBe(settings.workerUid);expect(st.gid).toBe(settings.workerGid);expect(st.mode&0o777).toBe(0o700);
+  }
+  expect(statSync(dir).uid).toBe(settings.workerUid);
+ });
+ it.runIf(linuxRoot)("rejects partial worker config without overwriting it",async()=>{
+  const {ctx,manager,request}=fixture(true);vendor(ctx);
+  manager.store.mutate(d=>{d.settings.workerUid=1000});
+  const res=await request("/profiles/initialize","POST",ownerHeaders,{createWorker:true});
+  expect(res.status).toBe(409);
+  expect(await res.json()).toMatchObject({errorCode:"browser_worker_required"});
+  expect(manager.settings().workerUid).toBe(1000);
+  expect(manager.settings().workerGid).toBeUndefined();
+  expect(manager.store.read().profiles).toEqual([]);
+ });
+ it.runIf(linuxRoot)("rejects invalid JSON body with 400",async()=>{
+  const {ctx,rawRequest}=fixture(true);vendor(ctx);
+  const res=await rawRequest("/profiles/initialize","POST","{not-json");
+  expect(res.status).toBe(400);
+ });
+ it.runIf(linuxRoot)("profileWorker validates uid/gid",()=>{
+  for(const bad of [{workerUid:0,workerGid:0},{workerUid:-1,workerGid:1},{workerUid:1.5,workerGid:1},{workerUid:2**31,workerGid:1},{workerUid:1,workerGid:0}])
+   expect(()=>profileWorker(bad as Settings)).toMatchObject({code:"browser_worker_required"});
+  expect(profileWorker({workerUid:1000,workerGid:1000} as Settings)).toEqual({uid:1000,gid:1000});
  });
  it("preserves existing valid profiles, preferring the existing name 默认 without migrating or creating another",async()=>{
   const {ctx,manager,profiles,request}=fixture();vendor(ctx);
@@ -137,6 +194,7 @@ describe("browser default profile provisioning",()=>{
   const preferred=manager.newProfile("默认");
   const initial=manager.store.read().profiles;
   await manager.start();expect((await profiles()).defaultProfileId).toBe(preferred.id);
+  expect((await (await request("/profiles/initialize","POST")).json()).payload.profile.id).toBe(preferred.id);
   expect((await request("/vendor/install","POST")).status).toBe(200);
   expect(manager.store.read().profiles).toEqual(initial);
  });
@@ -152,16 +210,17 @@ describe("browser default profile provisioning",()=>{
   writeFileSync(marker,"synthetic-corruption");
   await manager.start();
   expect((await profiles()).profileError).toContain("unavailable");
-  expect((await request("/vendor/install","POST")).status).toBe(500);
+  expect((await request("/vendor/install","POST")).status).toBe(200);
+  expect(await (await request("/profiles/initialize","POST")).json()).toMatchObject({errorCode:"browser_profile_unavailable"});
   expect(manager.store.read().profiles).toEqual([original]);
   expect(readFileSync(marker,"utf8")).toBe("synthetic-corruption");
  });
  it("reports an unsafe configured directory without silently creating a fallback",async()=>{
   const {ctx,manager,request,profiles}=fixture();vendor(ctx);
   manager.store.mutate(d=>{d.settings.profileDir="relative-unsafe"});
-  expect((await request("/vendor/install","POST")).status).toBe(500);
+  expect(await (await request("/profiles/initialize","POST")).json()).toMatchObject({errorCode:"browser_profile_invalid_path"});
   expect(manager.store.read().profiles).toHaveLength(0);
-  expect((await profiles()).profileError).toContain("absolute local path");
+  expect((await profiles()).profileError).toBeUndefined();
   expect(existsSync(join(ctx.paths.dataDir,"profiles"))).toBe(false);
  });
  it("uses the configured dedicated profile directory and leaves unrelated contents unchanged",async()=>{
@@ -173,7 +232,7 @@ describe("browser default profile provisioning",()=>{
   const configured=mkdtempSync(join(base,"seed-browser-configured-fixture-"));roots.push(configured);
   const sentinel=join(configured,"existing.txt");writeFileSync(sentinel,"keep");
   manager.store.mutate(d=>{d.settings.profileDir=configured});
-  const res=await request("/vendor/install","POST");
+  const res=await request("/profiles/initialize","POST");
   expect(res.status).toBe(200);
   const p=manager.store.read().profiles[0]!;
   expect(p.path).toBe(join(configured,readdirSync(configured).find(x=>x!=="existing.txt")!));

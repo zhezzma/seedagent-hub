@@ -39,7 +39,7 @@ owner 可在安全连接中**明确同意风险后**启用 trusted-host（默认
 
 若要求真正 OS 隔离：必须独立受控 broker（不受 Agent root 控制）、由权限受限 Agent 调用、profile/密钥属隔离账户/VM、可信 UI 直接连 broker，且 host/Agent shell 无法获取凭据和控制权。单纯新UID/子进程/加密盘面不等于真实隔离。独立 broker/hardened agent env 为后续专项，一期不假称支持，不为完成密码功能偷偷放宽。
 
-Chromium renderer sandbox 尽量强制 chromiumSandbox:true，不默默传 --no-sandbox。Linux host 常以root运行，owner 可以指定**已存在且验证过**的非root OS 账户 uid/gid、专用 HOME/data 路径，由 root 父进程 spawn worker 降权，无 sudo/usermod/系统包安装、无任意 chown。实际可用的 scoped worker 能保护网页 renderer，但 root Agent 仍可读。无有效账户或 sandbox 自检失败则阻断相应启动，解释配置要求。Windows 同账号 worker 的沙箱仍不隔离同账号恶意 Agent。Headless 只网页viewport，不需要 Xvfb，不伪称系统认证可自动做。
+Chromium renderer sandbox 尽量强制 chromiumSandbox:true，不默默传 --no-sandbox。Linux host 常以root运行，owner 可以指定**已存在且验证过**的非root OS 账户 uid/gid，或在初始化资料时弹窗确认后创建专用系统账户 `seedagent-browser`（`useradd --system --user-group --no-create-home --no-mail --no-log-init --shell nologin`，无 nologin 时回退 `/bin/false`；已存在则只读复用其 uid/gid，不修改该账户）。专用 HOME/data 路径由 root 父进程 spawn worker 降权，无 sudo、无系统包安装；仅对本次创建的资料目录链做定向 chown（不开放 /root、不递归改用户目录）。实际可用的 scoped worker 能保护网页 renderer，但 root Agent 仍可读。无有效账户或 sandbox 自检失败则阻断相应启动，解释配置要求。Windows 同账号 worker 的沙箱仍不隔离同账号恶意 Agent。Headless 只网页viewport，不需要 Xvfb，不伪称系统认证可自动做。
 
 ### 3.2 Owner 权限、传输及秘密边界
 
@@ -156,19 +156,20 @@ WS沿用 ctx.events.emit(sessionId,"ext.browser_state",{taskId,requestId?,revisi
 ## 10. 实际使用与安全边界
 
 1. 先安装并启用正式扩展「浏览器」。在现有扩展设置弹窗打开「设置」，选择受管 Chromium 或已存在的真实 Chrome/Edge 可执行文件。更新检测比较本扩展当前认证支持版本与已安装版本，不追随未经审查的 npm upstream；扩展升级后若 pair 变化明确要求重装。受管包固定 Playwright 1.61.0 与 Chromium revision 1228、只下载 Chromium、不使用系统 npm、不安装系统依赖。安装事务验证包及受管浏览器真实路径后才切换 runtime；随后显式执行启动测试，确认本机依赖、sandbox 和浏览器能够真正启动。
-2. 在「浏览器」页创建专用空目录 profile。默认位于扩展 dataDir/profiles；可配置独立 profile 根目录或新专用目录，不可使用日常浏览器资料、宿主数据目录或工作区。停止任务不会删除用户资料或下载。清理身份不确定时阻止复用有关 profile，由管理员查清原进程，不盲杀。
+2. 在「浏览器」页点「初始化资料」创建首个专用 profile（owner 显式触发，安装/启动不再隐式创建）。默认位于扩展 dataDir/profiles；可配置独立 profile 根目录或新专用目录，不可使用日常浏览器资料、宿主数据目录或工作区。Linux root 下由配置的 worker 身份创建并拥有资料目录链。停止任务不会删除用户资料或下载。清理身份不确定时阻止复用有关 profile，由管理员查清原进程，不盲杀。
 3. 「浏览器」页新建任务，点击任务卡打开真正的网页 viewport；需要时接管，再交还。PC 使用鼠标、滚轮、键盘；移动端使用触摸与专用输入框，旋转后重新映射真实 viewport。不是系统窗口远程桌面，不支持操作浏览器原生系统窗口、Passkey 或 MFA 系统对话；此类流程需要用户按网站要求人工处理。自动识别填写仅支持单一、可见、可验证同源顶层 POST 登录表单；其它 iframe/登录跳转/表单不确定时转人工接管，而非放松域验证。
 4. 默认 manual-only，模型控制须由 owner 启用。只在 owner 明确接受同 UID/root 风险后才能启用 trusted-host。非对抗性安全：秘密不经模型工具参数、常规扩展 UI、SSE/WS、持久化 pending、日志；但恶意同 UID 或 root 任意 shell 可绕开应用边界读取浏览器 profile，也能改变或观察运行环境，不能声称 OS 级隔离。永久账号及自动填充要求已启用真实凭据加密。一次登录填充仅表示实际字段填入，不代表已提交、已登录或网站确认成功；可信填写成功后，若已开启模型浏览和模型凭据权限且原会话、页面和授权均仍有效，控制权交还原会话，由模型按用户授权重新观察并单独操作提交按钮、核实结果；填充本身不提交。未开启模型凭据权限时仍由用户接管并自行提交。恶意网页可以自行展示任何输入内容；网页画面不是与该网站之间的秘密隔离边界。为便于在查看器内完成网站登录，密码焦点不暂停画面或键盘输入，也不遮罩输入框；请谨慎授予 viewer。明确的 manual release 表示用户确认交还。
 5. 配对设备默认没有 browser viewer/control/login-once；owner 逐设备及范围授权，登录一次必须同时具备有效 viewer 和 control。撤销可切断后续帧和输入，已经跨越不可撤销网页 effect 边界的命令标记 uncertain，不能盲目重放。默认远程 HTTP 只提供安全状态；owner 明确开启「允许 HTTP 连接」后，真实已认证且在授权范围内的 IP 客户端可正常查看页面、操作、查看受保护历史和使用账号。HTTP 未加密，不等于 TLS。
 6. 远程部署建议使用可信 HTTPS 或可信本机/代理连接；HTTP 链路未加密，风险由部署者自行评估。
 7. 内部开发站点默认禁止，需要 owner 预览准确域、端口、解析地址并授予具体范围和有效期。禁止 metadata/保留映射/宿主管理端口；每次代理连接重新验证，已建立连接在授权到期或撤销后实际断链。浏览器内代理不是对同 UID/root 的 OS 级网络隔离。
-8. Linux 默认完整 headless Chromium、renderer sandbox 打开，不装 Xvfb、不 sudo。若宿主以 root 运行，预先配置非 root worker UID/GID 和属于该用户、可访问的专用 profile/download/vendor 条件；不满足就明确失败。此次实机验证为 Windows 系统 Edge 和纯本机测试站点，Linux/macOS、正式 APK、实际 HTTPS/SSH 隧道部署、受管 Chromium 真实联网下载安装均未实机验收，不应宣称已经通过。
+8. Linux 默认完整 headless Chromium、renderer sandbox 打开，不装 Xvfb、不 sudo。若宿主以 root 运行，初始化资料时弹窗确认创建专用非 root worker `seedagent-browser`（或手动配置已有账户 UID/GID），并准备属于该用户、可访问的专用 profile/download 条件；vendor 运行时需 worker 可读（/root 路径链 o+x），默认 dataDir 也需 worker 可穿过；不满足就明确失败。已知限制：Node spawn/fork 的 uid/gid 不重置补充组，worker 会继承 root 的 supplementary groups（root 通常无补充组，若存在需额外用 setpriv --clear-groups 收紧）。此次实机验证为 Windows 系统 Edge 和纯本机测试站点，Linux/macOS、正式 APK、实际 HTTPS/SSH 隧道部署、受管 Chromium 真实联网下载安装均未实机验收，不应宣称已经通过。
 
 ### 安全回归与运行说明
 
 - Hub 定向：tests/extensions/browser/safety.test.ts；实际 DNS/CONNECT 使用隔离本机连接，不访问外站。
 - 实机 worker 定向：tests/extensions/browser/real-worker.test.ts。显式设置 SEED_BROWSER_TEST_EXECUTABLE 指向实际签名的本机系统浏览器，同时设置 SEED_BROWSER_TEST_PLAYWRIGHT 指向已安装的 Playwright 1.61.0 目录；测试复制至隔离 vendor，创建临时 profile，双本机 origin，无真实用户秘密或资料。未配置这两个环境变量时自动 skip，而不是把 mock 当实机。
 - SeedCode 浏览器集成：e2e/browser-ui.spec.ts，按项目隔离 E2E 环境执行 desktop/mobile；真实浏览器驱动、实际 native park 及可信宿主登录模态框是单独验收门。
+- Linux root 定向：tests/extensions/browser/default-profile.test.ts 的 `it.runIf(linuxRoot)` 用例（worker 缺失阻断、专用目录归属、部分配置拒绝、非法 JSON 400）；非 root 环境跳过。`real-worker.test.ts` 在 Linux root 下需为 fixture 配置 workerUid/Gid，否则 `profileWorker` 直接拒绝。
 
 ### 实施验收记录（Windows 隔离环境）
 
