@@ -46,6 +46,7 @@ import {
     type Tx,
 } from "@earendil-works/pi-durable";
 import { encodeSessionId, type ExtensionEventSource } from "@seedagent/sdk";
+import type { BackgroundWorkState, BackgroundWorkStatus } from "../../shared/background-work-state.js";
 import { EXTENSION_EVENT_PREFIX, getSubagentContext } from "./ctx.js";
 import type { SubagentConfig } from "./subagent-config-loader.js";
 import { BackgroundAgents, SubagentProfile, type BackgroundAgentEntry, type BackgroundAgentsState } from "./subagent-docs.js";
@@ -96,7 +97,7 @@ export interface BackgroundAgentStatus {
     conversationId: string;
     /** working = 子会话有 run 在跑；idle = 空闲；completed/error/aborted = 最近一次
      *  投递的终态（Reporter settle 时落 doc）。 */
-    status: "working" | "idle" | "completed" | "error" | "aborted";
+    status: BackgroundWorkStatus;
     /** 最近任务文本（spawn/send 时更新，截断 200；面板展示用）。 */
     task?: string;
     /** 最近活动时刻（ms）。 */
@@ -164,11 +165,17 @@ function pruneReporters(state: BackgroundAgentsState): void {
     for (const key of keys.slice(0, keys.length - 64)) delete state.reporters[key];
 }
 
+function backgroundStatePayload(agents: BackgroundAgentStatus[]) {
+    const backgroundWork: BackgroundWorkState[] = agents.map(({ conversationId, status }) => ({ conversationId, status }));
+    return { agents, backgroundWork };
+}
+
 function emitBackgroundState(parentSessionId: string, agents: BackgroundAgentStatus[]): void {
     if (!parentSessionId) return;
     const ctx = getSubagentContext();
+    const payload = backgroundStatePayload(agents);
     try {
-        ctx.events.emit(parentSessionId, BACKGROUND_STATE_EVENT, { agents });
+        ctx.events.emit(parentSessionId, BACKGROUND_STATE_EVENT, payload);
     } catch (error) {
         // 推送是展示面增强，绝不影响 run 主流程
         ctx.log.warn(`[subagents] background state push failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -177,7 +184,7 @@ function emitBackgroundState(parentSessionId: string, agents: BackgroundAgentSta
         ctx.events.broadcast({
             sessionId: parentSessionId,
             event: BACKGROUND_STATE_EVENT,
-            data: { agents },
+            data: payload,
         });
     } catch {
         /* best effort：慢线失败由 attach 快照线兑底 */
@@ -1218,7 +1225,7 @@ export const subagentEventSource: ExtensionEventSource = {
                 },
             );
             if (!agents) return undefined;
-            return [{ event: BACKGROUND_STATE_EVENT, data: { agents } }];
+            return [{ event: BACKGROUND_STATE_EVENT, data: backgroundStatePayload(agents) }];
         } catch (error) {
             getSubagentContext().log.warn(
                 `[subagents] background snapshot 失败: ${error instanceof Error ? error.message : String(error)}`,

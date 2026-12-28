@@ -12,7 +12,7 @@ import { readFamiliarDocument,writeFamiliarDocument } from "@/extensions/familia
 import {
     buildFamiliarCuratedPromptBlock, buildFamiliarMemoryPromptBlock, deleteFamiliarMemoryRecord, familiarMemoryRecordsPath,
     getSceneDiagnostics, listFamiliarMemoryRecords, readMemoryOverview, recordFamiliarEpisode,
-    searchFamiliarMemory, upsertFamiliarMemoryRecord, extractLatestFamiliarEpisode, familiarEpisodesPath, readEpisodesSync, resolveSafeScenePath, stopFamiliarMemoryStorage,
+    searchFamiliarMemory, upsertFamiliarMemoryRecord, extractLatestFamiliarEpisode, familiarEpisodesPath, readEpisodesSync, resolveSafeScenePath, stopFamiliarMemoryStorage, isFamiliarHumanUserEntry,
 } from "@/extensions/familiar/memory-store.js";
 import * as sceneStore from "@/extensions/familiar/scene-store.js";
 import { rankMemoryRecords } from "@/extensions/familiar/memory-records.js";
@@ -472,5 +472,106 @@ describe("bounded and authoritative familiar memory policy", () => {
         expect(block?.match(/OPEN_NEXT_TOKEN/g)).toHaveLength(1);
         writeFamiliarConfig({ memorySyncEnabled: false }, ctx);
         expect(await buildFamiliarRuntimeInstruction("s", ctx, "继续矿洞验收")).toContain("OPEN_CHECKPOINT_TOKEN");
+    });
+});
+
+describe("familiar run capture: complete real-human batch text", () => {
+    const assistant = (text: string, ts: number) => ({ kind: "pi.assistant", model: [{ role: "assistant", content: text, timestamp: ts }] });
+    const user = (text: string, ts: number) => ({ kind: "pi.user", model: [{ role: "user", content: text, timestamp: ts }] });
+    const media = (body: string, attachments: unknown[], ts: number, images: unknown[] = []) => ({
+        kind: "seed.message",
+        data: {
+            role: "user",
+            content: images.length ? [...(body ? [{ type: "text" as const, text: body }] : []), ...images.map((image: { url: string; mimeType: string }) => ({ ...image, type: "image" as const, data: "" }))] : body,
+            hostMedia: {
+                body,
+                images: images.map((image: { url: string; mimeType: string }) => ({ ...image, ownerSessionId: "s" })),
+                attachments: attachments.map((file: { url: string; name: string; size: number }) => ({ ...file, ownerSessionId: "s" })),
+            },
+        },
+        model: [{ role: "user", content: images.length ? [...(body ? [{ type: "text" as const, text: body }] : []), ...images.map((image: { url: string; mimeType: string }) => ({ ...image, type: "image" as const, data: "" }))] : body, timestamp: ts }],
+    });
+
+    it("joins every human message of a batch instead of only the last user block", () => {
+        expect(extractLatestFamiliarEpisode([
+            user("第一句", 1), user("第二句", 2), assistant("完整回复", 3),
+        ] as never[])).toMatchObject({ user: "第一句\n第二句", assistant: "完整回复", ts: 2 });
+    });
+
+    it("keeps human text around tool rounds and steering instead of dropping earlier turns", () => {
+        expect(extractLatestFamiliarEpisode([
+            user("查一下天气", 1),
+            { kind: "pi.assistant", model: [{ role: "assistant", content: [{ type: "text", text: "我来查" }, { type: "toolCall", id: "c1", name: "weather", arguments: {} }], timestamp: 2 }] },
+            { kind: "pi.toolResult", model: [{ role: "toolResult", content: "sunny", timestamp: 3 }] },
+            assistant("今天晴天", 4),
+            user("那明天呢", 5),
+            assistant("明天多云", 6),
+        ] as never[])).toMatchObject({ user: "查一下天气\n那明天呢", assistant: "我来查\n今天晴天\n明天多云", ts: 5 });
+    });
+
+    it("includes attachment names and keeps media-only turns visible", () => {
+        expect(extractLatestFamiliarEpisode([
+            media("看这份报告", [{ url: "/assets/report.txt", name: "report.txt", size: 12 }], 1),
+            assistant("已读", 2),
+        ] as never[])).toMatchObject({ user: "看这份报告\nreport.txt" });
+        expect(extractLatestFamiliarEpisode([
+            media("", [], 3, [{ url: "/assets/pic.png", mimeType: "image/png" }]),
+            assistant("收到图片", 4),
+        ] as never[])).toMatchObject({ user: "[图片]" });
+        expect(extractLatestFamiliarEpisode([
+            { kind: "pi.user", model: [{ role: "user", content: [{ type: "image", url: "/assets/pic.png", mimeType: "image/png" }], timestamp: 5 }] },
+            assistant("收到图片", 6),
+        ] as never[])).toMatchObject({ user: "[图片]" });
+    });
+
+    it("excludes synthetic scheduled, subagent, reset and compaction user entries", () => {
+        const synthetic = [
+            { kind: "seed.message", data: { role: "user", content: "scheduled", meta: { seedScheduled: { extensionId: "familiar" } } }, model: [{ role: "user", content: "scheduled", timestamp: 1 }] },
+            { kind: "subagent-result", model: [{ role: "user", content: "report", timestamp: 1 }] },
+            { kind: "pi.reset", model: [{ role: "user", content: "handoff", timestamp: 1 }] },
+            { kind: "pi.compaction", model: [{ role: "user", content: "summary", timestamp: 1 }] },
+        ];
+        for (const entry of synthetic) {
+            expect(extractLatestFamiliarEpisode([entry, assistant("ok", 2)] as never[])).toBeUndefined();
+            expect(isFamiliarHumanUserEntry(entry as never)).toBe(false);
+        }
+        expect(isFamiliarHumanUserEntry(user("real", 1) as never)).toBe(true);
+        expect(isFamiliarHumanUserEntry(media("body", [], 1) as never)).toBe(true);
+    });
+
+    it("keeps secret and real command-receipt guards without dropping slash-prefixed ordinary messages", () => {
+        expect(extractLatestFamiliarEpisode([
+            user("我的密钥 sk-1234567890abcdefghijklmnop", 1), assistant("好的", 2),
+        ] as never[])).toBeUndefined();
+        expect(extractLatestFamiliarEpisode([
+            user("/help", 1), { kind: "command-response", data: "commands" }, user("真实问题", 2), assistant("答案", 3),
+        ] as never[])).toMatchObject({ user: "真实问题" });
+        expect(extractLatestFamiliarEpisode([
+            user("/help", 1), { kind: "command-response", data: "commands" }, assistant("答案", 2),
+        ] as never[])).toBeUndefined();
+        expect(extractLatestFamiliarEpisode([
+            user("", 1), assistant("答案", 2),
+        ] as never[])).toBeUndefined();
+    });
+
+    it("captures ordinary paths and slash-prefixed media text as real IM inputs", () => {
+        expect(extractLatestFamiliarEpisode([
+            user("/usr/bin/env", 1),
+            media("/reset is text with a picture", [], 2, [{ url: "/assets/pic.png", mimeType: "image/png" }]),
+            assistant("ok", 3),
+        ] as never[])).toMatchObject({ user: "/usr/bin/env\n/reset is text with a picture" });
+    });
+
+    it("stores and retrieves the complete batch text through the normal episode pipeline", async () => {
+        const ctx = context();
+        writeFamiliarConfig({ sessionId: "s", boundAgentId: "a" }, ctx);
+        const ep = extractLatestFamiliarEpisode([
+            user("森林迷宫的第一条需求", 1), user("第二条补充", 2), assistant("完整回复", 3),
+        ] as never[]);
+        expect(ep).toBeDefined();
+        expect(await recordFamiliarEpisode({ agentId: "a", sessionId: "s", ...ep! }, ctx)).toBeDefined();
+        const hits = await searchFamiliarMemory("第一条需求", 5, ctx);
+        expect(hits[0]).toMatchObject({ source: "episode" });
+        expect(hits[0]!.snippet).toContain("第二条补充");
     });
 });

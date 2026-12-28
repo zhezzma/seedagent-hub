@@ -359,6 +359,7 @@ class ActiveVoiceCall {
     private sttReady = false;
     private ttsReady = false;
     private activeRun = false;
+    private userSpeaking = false;
     /** 打断当前 run 后置 true，丢弃被中止 run 的迟到事件，直到下次 run_start 复位。 */
     private suppressCurrentRun = false;
     private pendingAbort: Promise<void> | null = null;
@@ -398,14 +399,22 @@ class ActiveVoiceCall {
         this.resetIdleTimer();
         // 15 秒建连兜底：防止 ensure() 或上游 WS 在 TCP 建连后长期挂起
         this.connectTimer = setTimeout(() => {
-            if (!this.closed && this.state === "connecting") {
+            if (!this.closed && this.connectTimer) {
                 this.failAndClose("连接语音服务超时，请检查网络或配置");
             }
         }, CONNECT_TIMEOUT_MS);
 
         // 确保会话已激活，使 sessionObserver 就位
         try {
-            await this.ctx.sessions.ensure(this.sessionId);
+            const session = await this.ctx.sessions.ensure(this.sessionId) as unknown as SessionObserverHandle;
+            const snapshot = session.snapshot();
+            if (this.closed) return;
+            const tools = Array.isArray(snapshot.runningTools) ? snapshot.runningTools : [];
+            this.runningTools = new Set(tools.map(tool => tool.toolCallId));
+            this.activeRun = snapshot.busy === true && snapshot.compacting !== true || this.runningTools.size > 0;
+            this.resetMessageAssembly();
+            this.seedBlocksFromMessage({ content: snapshot.streamingContent ?? snapshot.streamingText });
+            this.pushedAssistantText = this.assembleTextBlocks();
         } catch (err) {
             this.failAndClose(`激活会话失败：${err instanceof Error ? err.message : String(err)}`);
             return;
@@ -508,7 +517,7 @@ class ActiveVoiceCall {
             this.resetMessageAssembly();
             this.sanitizer.reset();
             this.lastPlayedMs = 0;
-            this.setState("thinking");
+            if (!this.userSpeaking || !this.cfg.autoInterrupt) this.setState("thinking");
             // 通知前端附着主聊天流（此时服务端 run 已启动，/attach 可立即接入实时流）
             this.sendJson({ type: "turn_submitted", sessionId: this.sessionId });
             this.resetIdleTimer();
@@ -711,6 +720,7 @@ class ActiveVoiceCall {
                 this.maybeMarkListening();
             },
             onSpeechStart: () => {
+                if (this.cfg.autoInterrupt && this.userSpeaking) return;
                 this.lastPlayedMs = 0;
                 // 工具正在执行时保持 tool_running 展示，不覆盖正在运行的工具名
                 if (this.runningTools.size === 0) {
@@ -718,7 +728,7 @@ class ActiveVoiceCall {
                 }
             },
             onAudio: (pcm24k) => {
-                if (this.closed) return;
+                if (this.closed || (this.cfg.autoInterrupt && this.userSpeaking)) return;
                 this.resetIdleTimer();
                 // 背压保护：客户端缓冲超 512KB 时跳过旧包防内存堆积；仅在真正发出音频时置 clientPlaying
                 if (this.clientWs.bufferedAmount < 512 * 1024) {
@@ -854,7 +864,7 @@ class ActiveVoiceCall {
     }
 
     private speakChunk(text: string): void {
-        if (!text.trim()) return;
+        if (!text.trim() || (this.cfg.autoInterrupt && this.userSpeaking)) return;
         const tts = this.ensureTtsConnected();
         if (!tts) return;
         this.ttsGenerating = true;
@@ -863,18 +873,21 @@ class ActiveVoiceCall {
     }
 
     private maybeMarkListening(): void {
-        if (this.closed || this.state !== "connecting") return;
+        if (this.closed || !this.connectTimer) return;
         if (this.sttReady && this.ttsReady) {
             if (this.connectTimer) {
                 clearTimeout(this.connectTimer);
                 this.connectTimer = null;
             }
-            this.setState("listening");
+            if (this.state !== "user_speaking") {
+                this.setState(this.runningTools.size > 0 ? "tool_running" : this.activeRun ? "thinking" : "listening");
+            }
             this.sendJson({ type: "ready" });
         }
     }
 
     private handleUserSpeechStart(transcript: string): void {
+        this.userSpeaking = true;
         const aiBusySpeaking = this.state === "speaking" || this.ttsGenerating || this.clientPlaying;
         // AI 正在朗读（含浏览器余音）或纯文本生成中 + 开启自动打断 → 立即停播并中止旧回复；
         // 若 AI 正在执行工具（tool_running），绝不强杀工具，只停播残余语音，等 EndOfTurn 自动 steer；
@@ -912,7 +925,7 @@ class ActiveVoiceCall {
         if (needAbort) {
             // 立即封锁被中止 run 的迟到流式片段，并记录 pendingAbort 防止下一句话被 steer 进垂死 run
             this.suppressCurrentRun = true;
-            const abortPromise: Promise<void> = Promise.resolve(this.ctx.sessions.abort(this.sessionId))
+            const abortPromise: Promise<void> = Promise.resolve(this.ctx.sessions.abort(this.sessionId, { preservePendingMessages: true }))
                 .then(() => undefined, () => undefined)
                 .finally(() => {
                     if (this.pendingAbort === abortPromise) this.pendingAbort = null;
@@ -926,8 +939,13 @@ class ActiveVoiceCall {
     }
 
     private async handleUserTurnEnd(transcript: string): Promise<void> {
+        this.userSpeaking = false;
         const text = transcript.trim();
-        if (!text || this.closed) return;
+        if (this.closed) return;
+        if (!text) {
+            if (this.state === "user_speaking") this.setState(this.activeRun ? "thinking" : "listening");
+            return;
+        }
 
         // 1. 口令快捷挂断（0ms 响应、0 Token、不进入聊天上下文）
         if (this.cfg.voiceCommandHangup && isVoiceHangupCommand(text)) {

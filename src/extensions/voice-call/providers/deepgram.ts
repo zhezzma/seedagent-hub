@@ -112,7 +112,7 @@ function handleFluxAsrMessage(
     } else if (event === "Update" || event === "EagerEndOfTurn" || event === "TurnResumed") {
         if (transcript) cb.onTranscriptUpdate?.(transcript);
     } else if (event === "EndOfTurn") {
-        if (transcript) cb.onTurnEnd?.(transcript);
+        cb.onTurnEnd?.(transcript);
     }
 }
 

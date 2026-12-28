@@ -27,6 +27,7 @@
         "groupLabel": "陪伴精灵",
         "machineCreated": true,
         "hiddenFromListings": true,
+        "defaultInteractionMode": "messaging",
         "capabilities": {
           "branching": false,
           "messageRewrite": true,

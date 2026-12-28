@@ -113,7 +113,8 @@ beforeEach(() => {
 });
 
 import { extension } from "@/extensions/subagents/index.js";
-import { BackgroundAnchor, BackgroundReporter, runBackgroundAction, stopBackgroundAgent } from "@/extensions/subagents/background.js";
+import { BackgroundAnchor, BackgroundReporter, runBackgroundAction, stopBackgroundAgent, subagentEventSource } from "@/extensions/subagents/background.js";
+import { readBackgroundWorkEvent } from "@/shared/background-work-state.js";
 import { BackgroundAgents, SubagentProfile } from "@/extensions/subagents/subagent-docs.js";
 
 const CTX: Context = BACKGROUND_CONTEXT;
@@ -793,6 +794,11 @@ describe("subagents 后台模式（真实 Harness，example 23 对位）", () =>
                     .some(a => a.name === "reader" && a.status === "working"),
             );
             expect(sendStateFrame.length).toBeGreaterThanOrEqual(1);
+            const pushed = sendStateFrame[0]![0] as { event: string; data: unknown };
+            expect(readBackgroundWorkEvent(pushed)?.get(readerConversationId!)).toBe("working");
+            const snapshot = await subagentEventSource.snapshot("coder", encodeSessionId("coder", fixture.rootId));
+            expect(readBackgroundWorkEvent(snapshot![0]!)?.has(readerConversationId!)).toBe(true);
+            expect((snapshot![0]!.data as { agents: Array<{ conversationId: string; status: string }> }).agents.map(({conversationId, status}) => ({conversationId, status}))).toEqual((snapshot![0]!.data as { backgroundWork: unknown }).backgroundWork);
             expect(await until(async () => {
                 const t = await parentTranscriptText(fixture);
                 return t.user.some((x) => x.startsWith("[bg-subagent-report] name=reader status=completed") && x.includes("Moby Dick."));

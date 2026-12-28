@@ -1,4 +1,5 @@
 import type { ExtensionContext } from "@seedagent/sdk";
+import type { BackgroundWorkStatus } from "../../shared/background-work-state.js";
 import { mutateActivitiesState, readActivitiesStateSync } from "./activity-store.js";
 import { recordFamiliarHostEvent } from "./event-inbox.js";
 import { applyObserveActivityTask, applyUpsertActivityTask, readActivityTaskHostState } from "./activity-tasks.js";
@@ -44,7 +45,7 @@ function observationKey(activityId: string, taskId: string, source: { kind: stri
     return JSON.stringify([activityId, taskId, source.kind, source.id, source.agentId, source.parentSessionId]);
 }
 /** Only called from unlocked routes, or with local schedules only after durable wake state changes. */
-export async function refreshActivityTaskObservations(ctx: ExtensionContext, schedulesOnly = false, sessionId?: string, subagentSnapshot?: unknown): Promise<void> {
+export async function refreshActivityTaskObservations(ctx: ExtensionContext, schedulesOnly = false, sessionId?: string, backgroundWork?: ReadonlyMap<string, BackgroundWorkStatus>): Promise<void> {
     const plans = new Map(readFamiliarWakePlans(ctx).map(plan => [plan.id, plan]));
     const snapshot = readActivitiesStateSync(ctx);
     const linked = snapshot.activities.flatMap(activity => (activity.tasks ?? []).flatMap(task => task.source ? [{ activityId: activity.id, task }] : []));
@@ -65,12 +66,9 @@ export async function refreshActivityTaskObservations(ctx: ExtensionContext, sch
         if (source.kind === "schedule") {
             const plan = plans.get(source.id);
             if (plan) state = [plan.status, plan.lastRun?.status].filter(Boolean).join(":");
-        } else if (subagentSnapshot !== undefined) {
-            if (source.kind !== "subagent" || !subagentSnapshot || typeof subagentSnapshot !== "object") continue;
-            const agents = (subagentSnapshot as { agents?: unknown[] }).agents;
-            if (!Array.isArray(agents)) continue;
-            const item = agents.find((a): a is { conversationId: string; status: string } => Boolean(a && typeof a === "object" && (a as { conversationId?: string }).conversationId === source.id && typeof (a as { status?: string }).status === "string"));
-            if (item && ["working", "idle", "completed", "error", "aborted"].includes(item.status)) state = item.status;
+        } else if (backgroundWork !== undefined) {
+            if (source.kind !== "subagent") continue;
+            state = backgroundWork.get(source.id);
         } else if (!schedulesOnly) state = await readActivityTaskHostState(ctx, source);
         if (state) {
             const key = observationKey(activityId, task.id, source);

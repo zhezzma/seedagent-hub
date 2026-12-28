@@ -1,4 +1,5 @@
 import { decodeSessionId, type ExtensionContext } from "@seedagent/sdk";
+import { readBackgroundWorkEvent } from "../../shared/background-work-state.js";
 import type {
     ActivityTaskSource,
     ActivityTaskStatus,
@@ -177,18 +178,9 @@ export async function readActivityTaskHostState(
             const ref = decodeSessionId(source.parentSessionId);
             if (!ref || (source.agentId && source.agentId !== ref.agentId)) return undefined;
             const events = await ctx.events.collect(ref.agentId, source.parentSessionId);
-            const accepted = new Set(["working", "idle", "completed", "error", "aborted"]);
             for (const item of events) {
-                if (item.event !== "ext.subagent_state" || !item.data || typeof item.data !== "object") continue;
-                const { agents } = item.data as { agents?: unknown[] };
-                if (!Array.isArray(agents)) continue;
-                for (const agent of agents) {
-                    if (!agent || typeof agent !== "object") continue;
-                    const data = agent as { conversationId?: string; status?: string };
-                    if (data.conversationId === source.id && typeof data.status === "string" && accepted.has(data.status)) {
-                        return data.status;
-                    }
-                }
+                const status = readBackgroundWorkEvent(item)?.get(source.id);
+                if (status) return status;
             }
         }
     } catch {

@@ -10,8 +10,8 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { UserEntry, type EntryRecord } from "@earendil-works/pi-durable";
-import type { ExtensionContext } from "@seedagent/sdk";
+import type { EntryRecord } from "@earendil-works/pi-durable";
+import { humanUserEntryText, type ExtensionContext } from "@seedagent/sdk";
 import { writeFileAtomicSync } from "../../shared/atomic-write.js";
 import { readActivitiesStateSync } from "./activity-store.js";
 import { readFamiliarConfig } from "./config.js";
@@ -287,46 +287,74 @@ function clipText(text: string, max = MAX_CAPTURE_CHARS): string {
     return `${text.slice(0, max).trimEnd()}\n...[truncated]`;
 }
 
-/** 从陪伴精灵会话分支条目中提取最新一轮干净的 user + assistant 文本（含密钥与斜杠命令守卫）。 */
+function hasImageContent(content: unknown): boolean {
+    return Array.isArray(content) && content.some(block =>
+        block && typeof block === "object" && (block as { type?: unknown }).type === "image");
+}
+
+function messageTimestamp(message: { timestamp?: unknown }): number {
+    return typeof message.timestamp === "number" && Number.isFinite(message.timestamp) ? message.timestamp : Date.now();
+}
+
+/** Trusted real-human user entry; the SDK projection excludes synthetic, scheduled and extension-attributed entries. */
+export function isFamiliarHumanUserEntry(entry: EntryRecord): boolean {
+    return humanUserEntryText(entry, true) !== undefined;
+}
+
+/**
+ * Extract the complete real-human text of one answered run.
+ *
+ * A messaging batch may admit several user entries in one run, and a tool round
+ * may interleave assistant/tool entries between them. Walk the whole run so no
+ * human message is lost, while the SDK's trusted projection keeps synthetic
+ * scheduled/subagent/reset/compaction entries out. Secrets and slash commands
+ * keep the existing guards: a secret excludes the whole run, and actual
+ * command-receipt entries are not conversation inputs. Media-only turns keep a marker instead of
+ * disappearing.
+ */
 export function extractLatestFamiliarEpisode(
     entries: readonly EntryRecord[],
 ): { user: string; assistant: string; ts: number } | undefined {
-    const raw: Array<{ role: "user" | "assistant"; text: string; ts: number; human: boolean }> = [];
-    for (const entry of entries) {
-        const msg = entry.model?.[0] as { role?: unknown; content?: unknown; timestamp?: unknown } | undefined;
-        if (!msg || (msg.role !== "user" && msg.role !== "assistant")) continue;
-        const text = stripRuntimeContextBlock(extractTextContent(msg.content));
-        raw.push({
-            role: msg.role,
-            human: UserEntry.is(entry),
-            text,
-            ts: typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
-        });
+    if (entries.length === 0) return undefined;
+    const answer = entries[entries.length - 1]!;
+    const answerMessage = answer.model?.[0];
+    if (answerMessage?.role !== "assistant") return undefined;
+
+    const assistantParts: string[] = [];
+    const users: Array<{ text: string; ts: number }> = [];
+    for (const [index, entry] of entries.entries()) {
+        const message = entry.model?.[0];
+        if (!message) continue;
+        if (message.role === "assistant") {
+            const text = stripRuntimeContextBlock(extractTextContent(message.content));
+            if (!text) continue;
+            if (isUnsafeMemoryText(text)) return undefined;
+            assistantParts.push(text);
+            continue;
+        }
+        if (message.role !== "user") continue;
+        const rawText = humanUserEntryText(entry, true);
+        // A synthetic user entry (scheduled wake, subagent report, reset,
+        // compaction, extension-attributed display entry) invalidates the run.
+        if (rawText === undefined) return undefined;
+        const text = stripRuntimeContextBlock(rawText);
+        const trimmed = text.trim();
+        if (!trimmed) {
+            // Media-only human message: keep the turn visible without inventing content.
+            if (hasImageContent(message.content)) users.push({ text: "[图片]", ts: messageTimestamp(message) });
+            continue;
+        }
+        if (isUnsafeMemoryText(trimmed)) return undefined;
+        // Real controls leave a command-response receipt, or do not enter the run at all.
+        // A slash-prefixed ordinary message (including one with media) is human input.
+        if (entry.kind === "pi.user" && trimmed.startsWith("/") && entries[index + 1]?.kind === "command-response") continue;
+        users.push({ text: trimmed, ts: messageTimestamp(message) });
     }
-    if (raw.length < 2) return undefined;
-    if (raw[raw.length - 1]!.role !== "assistant") return undefined;
-
-    let assistantStart = raw.length - 1;
-    while (assistantStart > 0 && raw[assistantStart - 1]!.role === "assistant") {
-        assistantStart -= 1;
-    }
-    const userEnd = assistantStart - 1;
-    if (userEnd < 0 || raw[userEnd]!.role !== "user") return undefined;
-    let userStart = userEnd;
-    while (userStart > 0 && raw[userStart - 1]!.role === "user") {
-        userStart -= 1;
-    }
-
-    const slice = raw.slice(userStart);
-    if (slice.some((m) => isUnsafeMemoryText(m.text) || (m.role === "user" && !m.human))) return undefined;
-
-    const users = slice.filter((m) => m.role === "user" && m.text.length > 0 && !m.text.startsWith("/"));
-    const assistants = slice.filter((m) => m.role === "assistant" && m.text.length > 0);
-    if (users.length === 0 || assistants.length === 0) return undefined;
-
+    const assistant = assistantParts.join("\n");
+    if (users.length === 0 || !assistant) return undefined;
     return {
-        user: clipText(users.map((m) => m.text).join("\n")),
-        assistant: clipText(assistants.map((m) => m.text).join("\n")),
+        user: clipText(users.map((item) => item.text).join("\n")),
+        assistant: clipText(assistant),
         ts: users[users.length - 1]!.ts,
     };
 }

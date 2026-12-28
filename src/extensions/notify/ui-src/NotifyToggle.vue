@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import { BellIcon, BellSlashIcon } from "@heroicons/vue/24/outline";
+import { computed, ref, watch } from "vue";
 import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
 import { getNotifyStore } from "./notify-store";
 
@@ -14,21 +13,33 @@ const store = getNotifyStore(ctx);
 const loading = ref(false);
 
 const isSession = computed(() => Boolean(props.sessionKey));
-const enabled = computed(() => (props.sessionKey ? Boolean(store.enabledBySession.value[props.sessionKey]) : false));
+const hasState = computed(() => Boolean(props.sessionKey && Object.hasOwn(store.enabledBySession.value, props.sessionKey)));
+const enabled = computed(() => (props.sessionKey ? Boolean(store.enabledBySession.value[props.sessionKey]?.enabled) : false));
 
-const title = computed(() => {
-    const label = pickLocaleText(ctx.locale, { zh: "通知", en: "Notifications" });
-    const stateText = enabled.value
-        ? pickLocaleText(ctx.locale, { zh: "已启用", en: "Enabled" })
-        : pickLocaleText(ctx.locale, { zh: "已禁用", en: "Disabled" });
-    return `${label}: ${stateText}`;
-});
-
-async function toggleNotify() {
+const label = computed(() => pickLocaleText(ctx.locale, { zh: "通知", en: "Notifications" }));
+let readSeq = 0;
+watch([() => props.sessionKey, () => props.agentId], async ([sessionId, agentId]) => {
+    if (!sessionId) return;
+    const seq = ++readSeq;
+    const prior = store.enabledBySession.value[sessionId];
+    loading.value = true;
+    try {
+        const query = agentId ? `?agentId=${encodeURIComponent(agentId)}` : "";
+        const res = await ctx.api.ext<{ enabled: boolean }>(`/settings/sessions/${encodeURIComponent(sessionId)}${query}`);
+        if (seq === readSeq && store.enabledBySession.value[sessionId] === prior) store.setEnabled(sessionId, res.enabled);
+    } catch {
+        // Keep the latest server event if the read fails.
+    } finally {
+        if (seq === readSeq) loading.value = false;
+    }
+}, { immediate: true });
+async function toggleNotify(event: Event) {
+    const checkbox = event.target as HTMLInputElement;
     const sessionId = props.sessionKey;
     const agentId = props.agentId || "";
     if (!sessionId || loading.value) return;
-    const nextEnabled = !enabled.value;
+    const nextEnabled = checkbox.checked;
+    const prior = store.enabledBySession.value[sessionId];
     loading.value = true;
     try {
         const query = agentId ? `?agentId=${encodeURIComponent(agentId)}` : "";
@@ -36,9 +47,10 @@ async function toggleNotify() {
             `/settings/sessions/${encodeURIComponent(sessionId)}${query}`,
             { method: "POST", body: { enabled: nextEnabled } },
         );
-        store.setEnabled(sessionId, Boolean(res?.enabled));
+        if (store.enabledBySession.value[sessionId] === prior) store.setEnabled(sessionId, Boolean(res?.enabled));
     } catch {
         // Keep server truth on failure
+        checkbox.checked = enabled.value;
     } finally {
         loading.value = false;
     }
@@ -46,16 +58,9 @@ async function toggleNotify() {
 </script>
 
 <template>
-    <button
-        v-if="isSession"
-        type="button"
-        class="btn btn-ghost btn-circle btn-xs"
-        :class="{ 'text-primary': enabled }"
-        :disabled="loading"
-        :title="title"
-        @click="toggleNotify"
-    >
-        <BellIcon v-if="enabled" class="h-5 w-5" />
-        <BellSlashIcon v-else class="h-5 w-5" />
-    </button>
+    <label v-if="isSession" class="flex items-center justify-between gap-3 text-sm font-semibold">
+        <span>{{ label }}</span>
+        <input type="checkbox" class="toggle toggle-sm toggle-primary" :aria-label="label"
+            :checked="enabled" :disabled="loading || !hasState" @change="toggleNotify" />
+    </label>
 </template>

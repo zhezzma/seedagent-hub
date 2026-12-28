@@ -15,14 +15,12 @@ import type { Message } from "@earendil-works/pi-ai";
 import {
     defineExtension,
     GenerationTask,
-    ToolTask,
     hook,
     type Extension,
     type HookApi,
     type RunEnd,
     type RunEndApi,
     type EntryRecord,
-    UserEntry,
 } from "@earendil-works/pi-durable";
 import {
     decodeSessionId,
@@ -34,7 +32,7 @@ import {
 } from "@seedagent/sdk";
 import { readFamiliarConfig, writeFamiliarConfig } from "./config.js";
 import { peekFamiliarContext, setFamiliarContext } from "./ctx.js";
-import { extractLatestFamiliarEpisode, recordFamiliarEpisode, stopFamiliarMemoryStorage } from "./memory-store.js";
+import { extractLatestFamiliarEpisode, isFamiliarHumanUserEntry, recordFamiliarEpisode, stopFamiliarMemoryStorage } from "./memory-store.js";
 import { scheduleFamiliarMemoryOrganization, stopFamiliarMemoryOrganization } from "./memory-organizer.js";
 import { enqueueSceneFromEpisode, stopFamiliarSceneOrganization } from "./scene-organizer.js";
 import { createFamiliarRoutes } from "./server-routes.js";
@@ -50,6 +48,7 @@ import {
 import { buildFamiliarWakeTool } from "./wake-tool.js";
 import { FamiliarWakeTask, pauseFamiliarWakesForAgent, readFamiliarWakePlans, startFamiliarWakes, stopFamiliarWakes } from "./wake.js";
 import { refreshActivityTaskObservations } from "./activity-integration.js";
+import { readBackgroundWorkEvent } from "../../shared/background-work-state.js";
 import { FAMILIAR_EVENT_INBOX_CHANGED, pauseEventSourcesForAgent, recordFamiliarHostEvent } from "./event-inbox.js";
 import { readActivitiesStateSync } from "./activity-store.js";
 import { buildFamiliarActivityTool, buildFamiliarMemoryTool } from "./tools.js";
@@ -77,14 +76,14 @@ export async function captureFamiliarRunEnd(end: RunEnd, api: RunEndApi, context
             } while (cursor);
             const first = entries[0];
             const answer = entries[entries.length - 1];
-            if (first?.id !== end.first || answer?.id !== end.answer || !UserEntry.is(first)) return;
+            if (first?.id !== end.first || answer?.id !== end.answer || !isFamiliarHumanUserEntry(first)) return;
             const message = answer.model?.[0];
             if (message?.role !== "assistant" || message.stopReason === "aborted" || message.stopReason === "error") return;
             // Exclude the entire run if it includes a synthetic user or a scheduled wake, even if a human steered it later.
             for (const entry of entries) {
                 for (const user of entry.model ?? []) {
                     if (user.role !== "user") continue;
-                    if (!UserEntry.is(entry)) return;
+                    if (!isFamiliarHumanUserEntry(entry)) return;
                 }
             }
             const current = readFamiliarConfig(ctx);
@@ -104,6 +103,31 @@ export async function captureFamiliarRunEnd(end: RunEnd, api: RunEndApi, context
         ctx.log.warn(`[familiar] run_end capture failed: ${err instanceof Error ? err.message : String(err)}`);
     }
 }
+
+/**
+ * Query text for memory retrieval: the whole trailing block of user messages, not
+ * only the last one. A messaging batch may admit several user messages in one
+ * run; using only the last would drop earlier batch text from the memory query.
+ */
+function latestUserQuery(messages: readonly Message[]): string {
+    let end = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+        if (messages[i]?.role === "user") { end = i; break; }
+    }
+    if (end < 0) return "";
+    let start = end;
+    while (start > 0 && messages[start - 1]?.role === "user") start -= 1;
+    const parts: string[] = [];
+    for (let i = start; i <= end; i += 1) {
+        const message = messages[i]!;
+        const text = typeof message.content === "string"
+            ? message.content
+            : message.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+        if (text.trim()) parts.push(text);
+    }
+    return parts.join("\n");
+}
+
 const familiarPromptHook = hook(GenerationTask, {
     onRunEnd: captureFamiliarRunEnd,
     beforeRequest(request: { messages: readonly Message[] }, api: HookApi, context: Context) {
@@ -118,10 +142,7 @@ const familiarPromptHook = hook(GenerationTask, {
             try {
                 const sessionId = await resolveCurrentSessionId(api, context, ctx);
                 if (!sessionId || sessionId !== cfg.sessionId) return undefined;
-                const latest = [...request.messages].reverse().find(m => m.role === "user");
-                const query = latest && latest.role === "user"
-                    ? typeof latest.content === "string" ? latest.content : latest.content.filter(c => c.type === "text").map(c => c.text).join("\n")
-                    : "";
+                const query = latestUserQuery(request.messages);
                 const instruction = await buildFamiliarRuntimeInstruction(sessionId, ctx, query);
                 if (!instruction || peekFamiliarContext() !== ctx) return undefined;
                 const current = readFamiliarConfig(ctx);
@@ -138,26 +159,11 @@ const familiarPromptHook = hook(GenerationTask, {
     },
 });
 
-/** 陪伴精灵主会话只允许后台子代理，普通会话不受影响。 */
-export const familiarBackgroundOnlyHook = hook(ToolTask, {
-    async beforeTool(call, api, context) {
-        if (call.name !== "subagent" || call.arguments.mode === "background") return undefined;
-        const ctx = peekFamiliarContext();
-        if (!ctx) return undefined;
-        let cfg: ReturnType<typeof readFamiliarConfig>;
-        try { cfg = readFamiliarConfig(ctx); } catch { return undefined; }
-        if (!cfg.sessionId || !cfg.boundAgentId) return undefined;
-        const id = await resolveCurrentSessionId(api, context, ctx);
-        if (id !== cfg.sessionId) return undefined;
-        return { block: '陪伴精灵只允许后台子代理。请使用 mode="background"；续跑用 action="send"。' };
-    },
-});
-
 export const extension: Extension = defineExtension({
     name: FAMILIAR_EXTENSION_ID,
     tools: [buildFamiliarActivityTool(), buildFamiliarMemoryTool(), buildFamiliarWakeTool()],
     tasks: [FamiliarWakeTask],
-    hooks: [familiarPromptHook, familiarBackgroundOnlyHook],
+    hooks: [familiarPromptHook],
 });
 
 function createFamiliarEventSource(ctx: ExtensionContext): ExtensionEventSource {
@@ -194,10 +200,11 @@ export function createFamiliarSessionObserver(
         // This preserves session eviction behavior: the observer is not a connected UI.
         const listen = typeof active.subscribe === "function" ? active.subscribe as (onSSE: (event: { event: string; data: unknown }) => void, onWS?: undefined, options?: { client: boolean }) => () => void : undefined;
         const disposeState = listen?.call(active, event => {
-            if (event.event !== "ext.subagent_state" || peekFamiliarContext() !== ctx || !event.data) return;
-            if (!hasLinkedTask(true)) return;
-            // Directly consume the verified SDK session event; only a linked child can change state.
-            void refreshActivityTaskObservations(ctx, false, active.id, event.data).catch(err => ctx.log.warn(`[familiar] subagent event failed: ${String(err)}`));
+            if (peekFamiliarContext() !== ctx) return;
+            const backgroundWork = readBackgroundWorkEvent(event);
+            if (!backgroundWork?.size || !hasLinkedTask(true)) return;
+            // Only the common payload for linked conversations is consumed.
+            void refreshActivityTaskObservations(ctx, false, active.id, backgroundWork).catch(err => ctx.log.warn(`[familiar] background work event failed: ${String(err)}`));
         }, undefined, { client: false });
         const dispose = active.observe((event) => {
             if (event.type !== "run_end") return;

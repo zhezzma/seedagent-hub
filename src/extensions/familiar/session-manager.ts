@@ -152,9 +152,10 @@ async function finishPendingRetirement(ctx: ExtensionContext): Promise<boolean> 
                 !hasFamiliarOrigin(await ctx.sessions.getOrigin(pending.sessionId), pending.agentId)) {
                 throw new Error("Previous session origin cannot be verified; it was preserved");
             }
-            await cancelFamiliarSessionWakeTasks(pending.sessionId, ctx);
-            // A failed cancellation or abort must not delete the old transcript.
+            // Stop the old native run and pending messaging first. A later wake
+            // cancellation failure must preserve the transcript and retirement marker.
             await ctx.sessions.abort(pending.sessionId);
+            await cancelFamiliarSessionWakeTasks(pending.sessionId, ctx);
             if (!await ctx.sessions.delete(pending.sessionId)) throw new Error("Previous chat deletion failed");
         }
     }
@@ -434,7 +435,6 @@ export async function buildFamiliarRuntimeInstruction(
         "- 同一目标的多个执行步骤用 upsert_task 关联到原活动，记录真实子代理/宿主会话/唤醒计划 ID、检查点与下一步；实际成果确认后才标记任务完成，宿主 idle/已触发不是完成。",
         "- 用户明确安排未来工作或提醒时用 familiar_wake 创建一次或重复唤醒并写明范围、触发条件、通知标准，尽量关联已有活动；仅按授权执行，唤醒回合不自行建新计划。",
         "- 文件页仅登记真正交付给用户的成果（文档、图片、演示、报告等）。用 familiar_activity publish_file 提供实际绝对路径、名称和说明；不要登记工作目录、源码改动清单或中间文件。",
-        "- 仅允许后台子代理（subagent，必须显式指定 mode=background；续跑使用 send）。复杂任务委派后台执行，保持主会话可随时交流，验收通过后再汇报。",
     ];
 
     for (const id of ["identity", "soul"] as const) {

@@ -108,8 +108,8 @@ describe("familiar persistent assets and stale snapshots", () => {
             return { ...task, result: task.task };
         }, ctx);
         vi.spyOn(Date, "now").mockReturnValue(1000);
-        await refreshActivityTaskObservations(ctx, false, "a-1", { agents: [{ conversationId: "2", status: "working" }] });
-        await refreshActivityTaskObservations(ctx, false, "a-1", { agents: [{ conversationId: "2", status: "completed" }] });
+        await refreshActivityTaskObservations(ctx, false, "a-1", new Map([["2", "working"]]));
+        await refreshActivityTaskObservations(ctx, false, "a-1", new Map([["2", "completed"]]));
         expect(readActivitiesStateSync(ctx).activities[0]!.tasks?.[0]?.hostObserved).toMatchObject({ state: "completed", observedAt: 1001 });
     });
 

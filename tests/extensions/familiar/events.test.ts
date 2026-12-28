@@ -15,6 +15,8 @@ import { readFamiliarWakePlans } from "@/extensions/familiar/wake.js";
 import { applyCreateActivity, mutateActivitiesState, readActivitiesStateSync } from "@/extensions/familiar/activity-store.js";
 import { applyUpsertActivityTask } from "@/extensions/familiar/activity-tasks.js";
 import { refreshActivityTaskObservations } from "@/extensions/familiar/activity-integration.js";
+import { createFamiliarSessionObserver } from "@/extensions/familiar/index.js";
+import { readBackgroundWorkEvent } from "@/shared/background-work-state.js";
 
 describe("Familiar event inbox", () => {
     let dir: string;
@@ -211,11 +213,23 @@ describe("Familiar event inbox", () => {
             const task = applyUpsertActivityTask(state, { activityId: activity.id, taskId: "child", title: "Child", source: { kind: "subagent", agentId: "Agent", parentSessionId: "Agent-4", id: "5" } });
             return { ...task, result: task.task };
         }, ctx);
-        const data = { agents: [{ conversationId: "5", status: "completed" }, { conversationId: "98", status: "error" }] };
+        const event = { event: "ext.another_provider", data: { backgroundWork: [{ conversationId: "5", status: "completed" }, { conversationId: "98", status: "error" }] } };
+        const data = readBackgroundWorkEvent(event)!;
         await refreshActivityTaskObservations(ctx, false, "Other-4", data);
         expect(listFamiliarEvents(ctx).events).toHaveLength(0);
+        let emit!: (event: { event: string; data: unknown }) => void;
+        const dispose = createFamiliarSessionObserver(ctx)("Agent", {
+            id: "Agent-4",
+            subscribe: (fn: typeof emit) => { emit = fn; return () => {}; },
+            observe: () => () => {},
+        } as any);
+        emit({ event: "ext.old_status", data: { agents: [{ conversationId: "5", status: "error" }] } });
+        emit({ event: "message_update", data: event.data });
+        expect(listFamiliarEvents(ctx).events).toHaveLength(0);
+        emit(event);
+        await vi.waitFor(() => expect(listFamiliarEvents(ctx).events).toHaveLength(1));
         await refreshActivityTaskObservations(ctx, false, "Agent-4", data);
-        await refreshActivityTaskObservations(ctx, false, "Agent-4", data);
+        dispose();
         const result = listFamiliarEvents(ctx).events;
         expect(result).toHaveLength(1);
         expect(result[0]?.kind).toBe("subagent_state");

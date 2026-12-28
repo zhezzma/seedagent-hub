@@ -17,7 +17,7 @@
     "views": [
       {
         "id": "session-notify",
-        "slot": "chat-header-action",
+        "slot": "session-settings",
         "mode": "bundle",
         "src": "./ui-src/notify-toggle.ts",
         "entry": "./ui/notify-toggle.mjs",

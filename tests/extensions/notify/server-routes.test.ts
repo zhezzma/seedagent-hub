@@ -123,9 +123,16 @@ describe('notify server routes', () => {
         expect(emitted).toHaveLength(0);
     });
 
-    it('GET /settings/sessions/:id 已删除', async () => {
+    it('GET /settings/sessions/:id reads effective state without changing it', async () => {
         const app = buildApp();
-        const res = await app.request('/api/extensions/notify/settings/sessions/sess-1');
-        expect(res.status).toBe(404);
+        const url = '/api/extensions/notify/settings/sessions/sess-1?agentId=agent-1';
+        const res = await app.request(url);
+        expect(res.status).toBe(200);
+        await expect(res.json()).resolves.toEqual({ ok: true, payload: { sessionId: 'sess-1', enabled: false } });
+        expect(emitted).toHaveLength(0);
+        await app.request(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: true }) });
+        const next = await app.request(url);
+        await expect(next.json()).resolves.toEqual({ ok: true, payload: { sessionId: 'sess-1', enabled: true } });
+        expect(emitted).toHaveLength(1);
     });
 });

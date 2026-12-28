@@ -91,7 +91,11 @@ it("reads only verifiable session and background agent states through host SDK",
         },
         events: {
             collect: async (agentId: string, parentSessionId: string) => agentId === "Agent" && parentSessionId === "Agent-4"
-                ? [{ event: "ext.subagent_state", data: { agents: [{ conversationId: "5", status: "completed" }] } }]
+                ? [
+                    { event: "ext.old_status", data: { agents: [{ conversationId: "5", status: "error" }] } },
+                    { event: "message_update", data: { backgroundWork: [{ conversationId: "5", status: "error" }] } },
+                    { event: "ext.another_provider", data: { backgroundWork: [{ conversationId: "5", status: "completed" }] } },
+                ]
                 : [],
         },
     } as unknown as ExtensionContext;

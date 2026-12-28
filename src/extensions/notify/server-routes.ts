@@ -6,7 +6,7 @@ import {
     shouldAutoNotifyForTarget,
 } from "./config.js";
 import { broadcastNotifyPayload } from "./delivery.js";
-import { emitNotifyStateEvent } from "./state-event.js";
+import { buildNotifyStatePayload, emitNotifyStateEvent } from "./state-event.js";
 
 /** 通知广播端点：POST /api/extensions/notify。 */
 interface NotifyRequestBody {
@@ -53,6 +53,9 @@ export function createNotifySettingsRoutes(): Hono {
     const app = new Hono();
 
     // 开关单个 session 的通知
+    app.get("/settings/sessions/:sessionId", (c: Context) =>
+        reply(c, buildNotifyStatePayload(c.req.param("sessionId") ?? "", c.req.query("agentId"))),
+    );
     app.post("/settings/sessions/:sessionId", async (c: Context) => {
         const sessionId = c.req.param("sessionId") ?? "";
         const agentId = c.req.query("agentId") ?? null;

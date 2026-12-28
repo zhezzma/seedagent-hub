@@ -282,18 +282,8 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         ]);
     });
 
-    it("仅陪伴精灵主会话拦截前台及省略 mode 的子代理调用", async () => {
-        const current = await ensureFamiliarSession({ agentId: "main", name: "Dot" }, h.ctx);
-        const conversationId = Number(current.sessionId.split("-").pop());
-        const handler = familiarExtension.hooks!.find(h => h.task === "pi.tool")!.handlers.beforeTool!;
-        const fire = (name: string, args: Record<string, unknown>, id = conversationId) => handler(
-            { type: "toolCall", id: "t1", name, arguments: args } as never,
-            { conversationId: id, __agentId: "main" } as never, BACKGROUND_CONTEXT);
-        await expect(fire("subagent", {})).resolves.toMatchObject({ block: expect.stringContaining("background") });
-        await expect(fire("subagent", { mode: "foreground", action: "resume" })).resolves.toMatchObject({ block: expect.stringContaining("background") });
-        await expect(fire("subagent", { mode: "background" })).resolves.toBeUndefined();
-        await expect(fire("subagent", {}, 999)).resolves.toBeUndefined();
-        await expect(fire("bash", {})).resolves.toBeUndefined();
+    it("不再通过工具拦截替其他扩展决定执行模式", () => {
+        expect(familiarExtension.hooks!.some(h => h.task === "pi.tool")).toBe(false);
     });
 
     it("独立存储于 extension-data/familiar：换绑智能体会清空旧聊天会话，但独立记忆、活动进度与文件账本完整保留", async () => {
@@ -382,6 +372,7 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         expect(promptForFamiliar).toContain("评审 Spaces 架构");
         expect(promptForFamiliar).toContain("偏好先自测再交付");
         expect(promptForFamiliar).toContain("workflow.md");
+        expect(promptForFamiliar).not.toContain("mode=background");
 
         const promptForRegular = await buildFamiliarRuntimeInstruction(encodeSessionId("coder", 999), h.ctx);
         expect(promptForRegular).toBeUndefined();
@@ -791,7 +782,10 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         const first = await ensureFamiliarSession({ agentId: "main" }, h.ctx);
         const [plan] = applyFamiliarWakeAction({ action: "create", title: "Old plan", prompt: "Review", runAt: new Date(Date.now() + 60_000).toISOString() }, h.ctx);
         const source = createFamiliarEventSource(h.ctx, { title: "Relay", kind: "message", policy: "record" });
-        const cancel = vi.fn().mockRejectedValueOnce(new Error("cancel failed")).mockResolvedValue(undefined);
+        const cancel = vi.fn().mockImplementationOnce(async () => {
+            expect(h.aborted).toContain(first.sessionId);
+            throw new Error("cancel failed");
+        }).mockResolvedValue(undefined);
         Object.defineProperty(h.ctx.sessions, "withSessionDocs", { value: cancel, configurable: true });
         await expect(rebindFamiliarAgent("coder", undefined, h.ctx)).rejects.toThrow(/cancel failed/);
         const config = readFamiliarConfig(h.ctx);
@@ -802,7 +796,7 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         expect(pendingState.sessionExists).toBe(true);
         expect(getExistingFamiliarRoute(pendingState)).toBeUndefined();
         expect(h.deleted).not.toContain(first.sessionId);
-        expect(h.aborted).not.toContain(first.sessionId);
+        expect(h.aborted).toContain(first.sessionId);
         expect(readFamiliarWakePlans(h.ctx).find(p => p.id === plan!.id)?.status).toBe("paused");
         expect(listFamiliarEvents(h.ctx).sources.find(s => s.id === source.id)?.enabled).toBe(false);
         await recoverFamiliarRetirement(h.ctx);
@@ -908,4 +902,44 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
         expect(readFamiliarConfig(h.ctx).memoryModel).toBeUndefined();
     });
 
+});
+
+describe("familiar native interaction mode and memory", () => {
+    let h: HarnessState;
+
+    beforeEach(() => {
+        h = createTestHarness();
+        activate(h.ctx);
+    });
+    afterEach(() => {
+        setFamiliarContext(undefined);
+    });
+
+    it("declares messaging as the origin's default without providing a private receiver or flush task", () => {
+        const manifest = JSON.parse(readFileSync(new URL("../../../src/extensions/familiar/package.json", import.meta.url), "utf8"));
+        const origin = manifest.pi.sessionOrigins.familiar;
+        expect(origin.defaultInteractionMode).toBe("messaging");
+        expect(origin.capabilities).not.toHaveProperty("messaging");
+        expect((familiarExtension.tasks ?? []).map(task => task.definition.name)).toEqual(["seed.familiar.wake"]);
+        expect(activate(h.ctx).contributions).not.toHaveProperty("messaging");
+    });
+    it("queries memory with the whole trailing user batch, not only the last message", async () => {
+        const ensured = await ensureFamiliarSession({ agentId: "main", name: "Dot" }, h.ctx);
+        const convId = Number(ensured.sessionId.split("-").pop());
+        const handler = familiarExtension.hooks!.find(reg => reg.task === "pi.generation")!.handlers.beforeRequest!;
+        const spy = vi.spyOn(familiarSessionModule, "buildFamiliarRuntimeInstruction");
+        try {
+            await handler({
+                messages: [
+                    { role: "system", content: "sys" },
+                    { role: "user", content: "第一句" },
+                    { role: "user", content: "第二句" },
+                    { role: "assistant", content: "旧回复" },
+                    { role: "user", content: "第三句" },
+                    { role: "user", content: "第四句" },
+                ],
+            } as never, { conversationId: convId, __agentId: "main" } as never, BACKGROUND_CONTEXT);
+            expect(spy).toHaveBeenCalledWith(ensured.sessionId, h.ctx, "第三句\n第四句");
+        } finally { spy.mockRestore(); }
+    });
 });

@@ -106,7 +106,7 @@ function createVoiceTestCtx(configInit?: Record<string, unknown>, rawConfig = fa
     const promptSpy = vi.fn(async (sessionId: string) => ({ sessionId, submission: { type: "input", status: "done", id: 1, conversationId: 1, entry: 2, answer: 3 } }));
     const steerSpy = vi.fn(async () => undefined);
     const abortSpy = vi.fn(async () => undefined);
-    const ensureSpy = vi.fn(async () => undefined);
+    const ensureSpy = vi.fn(async () => ({ snapshot: () => ({ busy: false, runningTools: [], compacting: false }) }));
     const sessionDetails = new Map<string, { id: string; ownerExtensionId?: string }>([
         ["coder-1", { id: "coder-1" }],
         ["coder-2", { id: "coder-2" }],
@@ -473,7 +473,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         await handler.onMessage?.(JSON.stringify({ type: "playback_progress", playedMs: 1200 }), client.ws);
         sttWs.emitMessage(JSON.stringify({ type: "TurnInfo", event: "StartOfTurn", transcript: "等一下" }));
         await Promise.resolve();
-        expect(abortSpy).toHaveBeenCalledWith("coder-1");
+        expect(abortSpy).toHaveBeenCalledWith("coder-1", { preservePendingMessages: true });
         const interruptFrame = ttsWs.sent.find((s): s is string => typeof s === "string" && s.includes('"type":"Interrupt"'));
         expect(interruptFrame).toContain('"value":1200');
 
@@ -544,6 +544,97 @@ describe("VoiceCallManager full-duplex orchestration", () => {
         mgr.disposeAll();
     });
 
+    it("times out incomplete handshake even if the agent starts running", async () => {
+        vi.useFakeTimers();
+        const { ctx } = createVoiceTestCtx();
+        const mgr = new VoiceCallManager(ctx);
+        try {
+            let emitAgentEvent: (ev: Record<string, unknown>) => void = () => {};
+            mgr.attachSessionObserver("coder", {
+                id: "coder-1",
+                observe: (fn: typeof emitAgentEvent) => { emitAgentEvent = fn; return () => {}; },
+            } as unknown as SessionObserverHandle);
+            const ticketRes = await mgr.issueTicket("coder-1", OWNER);
+            if (!ticketRes.ok) throw new Error("expected ticket");
+            const client = createFakeClientWs();
+            await mgr.createWebSocketHandler("/call", ticketRes.ticket).onOpen?.(client.ws);
+            emitAgentEvent({ type: "run_start" });
+            emitAgentEvent({ type: "tool_execution_start", toolCallId: "t1", toolName: "example" });
+            await vi.advanceTimersByTimeAsync(15_000);
+            expect(client.closed).toHaveLength(1);
+            expect(client.sent.some(s => typeof s === "string" && s.includes("连接语音服务超时"))).toBe(true);
+        } finally {
+            mgr.disposeAll();
+            vi.useRealTimers();
+        }
+    });
+
+    it("preserves speaking state if ASR becomes ready and speech starts before TTS readiness", async () => {
+        const { ctx, outbound } = createVoiceTestCtx();
+        const mgr = new VoiceCallManager(ctx);
+        try {
+            const ticketRes = await mgr.issueTicket("coder-1", OWNER);
+            if (!ticketRes.ok) throw new Error("expected ticket");
+            const client = createFakeClientWs();
+            await mgr.createWebSocketHandler("/call", ticketRes.ticket).onOpen?.(client.ws);
+            const [sttWs, ttsWs] = outbound as [FakeOutboundWs, FakeOutboundWs];
+            sttWs.emitOpen();
+            sttWs.emitMessage(JSON.stringify({ type: "Connected" }));
+            sttWs.emitMessage(JSON.stringify({ type: "TurnInfo", event: "StartOfTurn", transcript: "Hello" }));
+            const beforeReady = client.sent.length;
+            ttsWs.emitOpen();
+            ttsWs.emitMessage(JSON.stringify({ type: "Connected" }));
+            expect(client.sent.slice(beforeReady).some(s => typeof s === "string" && s.includes('"type":"ready"'))).toBe(true);
+            const states = client.sent.filter((s): s is string => typeof s === "string" && s.includes('"type":"state"'));
+            expect(JSON.parse(states.at(-1)!).state).toBe("user_speaking");
+        } finally {
+            mgr.disposeAll();
+        }
+    });
+
+    it("uses running tool snapshot at connect and does not replay prior assistant text", async () => {
+        const { ctx, outbound, abortSpy, steerSpy, ensureSpy } = createVoiceTestCtx();
+        ensureSpy.mockResolvedValue({snapshot: () => ({busy: true, runningTools: [{toolCallId:"existing",toolName:"task"}], compacting: false, streamingText:"Already displayed."})} as any);
+        const mgr = new VoiceCallManager(ctx);
+        const ticketRes = await mgr.issueTicket("coder-1", OWNER);
+        if (!ticketRes.ok) throw new Error("expected ticket");
+        const handler = mgr.createWebSocketHandler("/call", ticketRes.ticket);
+        const client = createFakeClientWs();
+        await handler.onOpen?.(client.ws);
+        const [sttWs,ttsWs] = outbound as [FakeOutboundWs,FakeOutboundWs];
+        sttWs.emitOpen(); sttWs.emitMessage(JSON.stringify({type:"Connected"}));
+        ttsWs.emitOpen(); ttsWs.emitMessage(JSON.stringify({type:"Connected"}));
+        expect(client.sent.some(s=>typeof s==="string" && s.includes('"state":"tool_running"'))).toBe(true);
+        expect(ttsWs.sent.some(s=>typeof s==="string" && s.includes("Already displayed."))).toBe(false);
+        sttWs.emitMessage(JSON.stringify({type:"TurnInfo",event:"StartOfTurn",transcript:"new question"}));
+        sttWs.emitMessage(JSON.stringify({type:"TurnInfo",event:"EndOfTurn",transcript:"new question"}));
+        await Promise.resolve();
+        expect(abortSpy).not.toHaveBeenCalled();
+        expect(steerSpy).toHaveBeenCalledWith("coder-1","new question");
+        mgr.disposeAll();
+    });
+
+    it("does not play a new run started while the user is speaking", async () => {
+        const { ctx, outbound } = createVoiceTestCtx();
+        const mgr = new VoiceCallManager(ctx);
+        let emitAgentEvent: (ev: Record<string, unknown>) => void = () => {};
+        mgr.attachSessionObserver("coder", {id:"coder-1",observe:(fn:typeof emitAgentEvent)=>{emitAgentEvent=fn;return ()=>{};}} as unknown as SessionObserverHandle);
+        const ticketRes = await mgr.issueTicket("coder-1", OWNER);
+        if (!ticketRes.ok) throw new Error("expected ticket");
+        const handler = mgr.createWebSocketHandler("/call", ticketRes.ticket);
+        const client = createFakeClientWs();
+        await handler.onOpen?.(client.ws);
+        const [sttWs,ttsWs] = outbound as [FakeOutboundWs,FakeOutboundWs];
+        sttWs.emitOpen(); sttWs.emitMessage(JSON.stringify({type:"Connected"}));
+        ttsWs.emitOpen(); ttsWs.emitMessage(JSON.stringify({type:"Connected"}));
+        sttWs.emitMessage(JSON.stringify({type:"TurnInfo",event:"StartOfTurn",transcript:"Wait"}));
+        emitAgentEvent({type:"run_start"});
+        emitAgentEvent({type:"message_end",entry:{model:[{role:"assistant",content:[{type:"text",text:"Do not speak yet."}]}]}});
+        expect(ttsWs.sent.some(s=>typeof s==="string" && s.includes("Do not speak yet."))).toBe(false);
+        expect(client.sent.some(s=>typeof s==="string" && s.includes('"state":"user_speaking"'))).toBe(true);
+        mgr.disposeAll();
+    });
+
     it("returns to listening after manual interrupt during tool_running when run_end arrives", async () => {
         const { ctx, outbound, abortSpy } = createVoiceTestCtx();
         const mgr = new VoiceCallManager(ctx);
@@ -573,7 +664,7 @@ describe("VoiceCallManager full-duplex orchestration", () => {
 
         await handler.onMessage?.(JSON.stringify({ type: "interrupt", playedMs: 0 }), client.ws);
         await Promise.resolve();
-        expect(abortSpy).toHaveBeenCalledWith("coder-1");
+        expect(abortSpy).toHaveBeenCalledWith("coder-1", { preservePendingMessages: true });
 
         const sentBeforeRunEnd = client.sent.length;
         emitAgentEvent({ type: "run_end" });
@@ -633,6 +724,8 @@ describe("VoiceCallManager full-duplex orchestration", () => {
             .filter((x): x is string => typeof x === "string")
             .some((s) => s.includes('"type":"clear_audio"'));
         expect(cleared).toBe(true);
+        sttWs.emitMessage(JSON.stringify({ type: "TurnInfo", event: "EndOfTurn", transcript: "停一下" }));
+        await Promise.resolve();
 
         emitAgentEvent({ type: "run_start" });
         emitAgentEvent({
