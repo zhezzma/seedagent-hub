@@ -251,7 +251,7 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
 .more-pop button:disabled{opacity:.45;}
 .more-pop button.danger{color:#d33a3a;}
 .post-actions{display:flex;align-items:center;gap:4px;margin-top:7px;}
-.post-action{display:flex;flex:none;align-items:center;justify-content:center;gap:4px;padding-inline:4px;min-height:40px;border-radius:10px;font-size:13px;font-weight:650;white-space:nowrap;}
+.post-action{display:flex;flex:none;align-items:center;justify-content:center;gap:4px;padding-inline:4px;min-height:40px;border-radius:10px;font-size:13px;font-weight:650;white-space:nowrap;cursor:pointer;}
 .post-time{min-width:0;margin-inline-start:auto;font-size:12px;line-height:1.2;text-align:end;color:var(--feed-muted);}
 .is-selected{color:#e5484d !important;}
 .empty{text-align:center;padding:64px 4px;color:var(--feed-muted);}
