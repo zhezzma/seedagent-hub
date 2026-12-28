@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,7 +7,7 @@ import { writeFamiliarConfig } from "@/extensions/familiar/config.js";
 import { setFamiliarContext } from "@/extensions/familiar/ctx.js";
 import {
     acceptExternalFamiliarEvent, createFamiliarEventSource, isEventWakeAuthorized,
-    listFamiliarEvents, pauseEventSourcesForAgent, setFamiliarEventSourceEnabled, readAuthorizedFamiliarEvent, recordFamiliarHostEvent,
+    listFamiliarEvents, pauseEventSourcesForAgent, setFamiliarEventSourceEnabled, readAuthorizedFamiliarEvent,
 } from "@/extensions/familiar/event-inbox.js";
 import { changeEventSourceEnabled, handleExternalFamiliarEvent } from "@/extensions/familiar/event-integration.js";
 import { createFamiliarRoutes } from "@/extensions/familiar/server-routes.js";
@@ -17,6 +17,7 @@ import { applyUpsertActivityTask } from "@/extensions/familiar/activity-tasks.js
 import { refreshActivityTaskObservations } from "@/extensions/familiar/activity-integration.js";
 import { createFamiliarSessionObserver } from "@/extensions/familiar/index.js";
 import { readBackgroundWorkEvent } from "@/shared/background-work-state.js";
+import { FAMILIAR_STATE_EVENT } from "@/extensions/familiar/types.js";
 
 describe("Familiar event inbox", () => {
     let dir: string;
@@ -30,11 +31,12 @@ describe("Familiar event inbox", () => {
         prompt = vi.fn(async () => {});
         notifyEnabled = true;
         ctx = {
-            paths: { dataDir: dir },
+            paths: { dataDir: dir, resolveWorkspaceDir: () => dir },
+            agents: { list: () => ["Agent"], load: () => ({ name: "Agent" }) },
             events: { broadcast: vi.fn(), dispatchNotification: deliver, shouldAutoNotify: async () => notifyEnabled, collect: async () => [] },
             sessions: {
                 prompt, withSessionDocs: async () => undefined,
-                info: async (id: string) => ({ id, agentId: "Agent" }),
+                info: async (id: string) => ({ id, agentId: "Agent", origin: { familiar: { agentId: "Agent", mode: "companion" } } }),
                 get: () => ({ isBusy: true }),
             },
             log: { warn: vi.fn() },
@@ -88,8 +90,9 @@ describe("Familiar event inbox", () => {
         const now = Date.now();
         const event = { sourceId: source.id, kind: "message", summary: "Mail arrived", occurredAt: now };
         expect(acceptExternalFamiliarEvent(ctx, { ...event, eventId: "first" }, now).event?.disposition).toBe("accepted");
+        const archive = createFamiliarEventSource(ctx, { title: "Archive", kind: "message", policy: "record" });
         for (let index = 0; index < 300; index++) {
-            recordFamiliarHostEvent(ctx, { sourceId: "host", key: String(index), kind: "session_state", summary: "Working", observedAt: now });
+            acceptExternalFamiliarEvent(ctx, { sourceId: archive.id, eventId: String(index), kind: "message", summary: "External update" }, now);
         }
         expect(listFamiliarEvents(ctx).events.some(e => e.sourceId === source.id)).toBe(false);
         expect(acceptExternalFamiliarEvent(ctx, { ...event, eventId: "second" }, now + 59_000).event?.disposition).toBe("skipped");
@@ -131,7 +134,7 @@ describe("Familiar event inbox", () => {
         expect(acceptExternalFamiliarEvent(ctx, { ...body, sourceId: record.id }, now).event?.disposition).toBe("recorded");
     });
 
-    it("bounds one source without blocking other sources or internal observations, then expires receipts", () => {
+    it("bounds one source without blocking other external sources, then expires receipts", () => {
         const full = createFamiliarEventSource(ctx, { title: "Busy relay", kind: "message", policy: "record" });
         const other = createFamiliarEventSource(ctx, { title: "Other relay", kind: "message", policy: "record" });
         const now = Date.now();
@@ -142,11 +145,8 @@ describe("Familiar event inbox", () => {
         const body = { sourceId: full.id, eventId: "new", kind: "message", summary: "Message" };
         expect(() => acceptExternalFamiliarEvent(ctx, body, now)).toThrow(/receipt limit/);
         expect(acceptExternalFamiliarEvent(ctx, { ...body, sourceId: other.id }, now).event?.disposition).toBe("recorded");
-        const before = JSON.parse(readFileSync(path, "utf8")).seen.length;
-        recordFamiliarHostEvent(ctx, { sourceId: "host", key: "state", kind: "session_state", summary: "Working", observedAt: now });
-        recordFamiliarHostEvent(ctx, { sourceId: "host", key: "state", kind: "session_state", summary: "Working", observedAt: now });
-        expect(JSON.parse(readFileSync(path, "utf8")).seen.length).toBe(before);
-        expect(listFamiliarEvents(ctx).events.filter(e => e.kind === "session_state")).toHaveLength(1);
+        expect(JSON.parse(readFileSync(path, "utf8")).seen).toHaveLength(1001);
+        expect(listFamiliarEvents(ctx).events).toHaveLength(1);
         expect(acceptExternalFamiliarEvent(ctx, body, now + 31 * 24 * 60 * 60_000).event?.disposition).toBe("recorded");
     });
     it("only schedules the saved instruction, never external summary, and cancels when source disabled", async () => {
@@ -176,7 +176,7 @@ describe("Familiar event inbox", () => {
         expect(() => acceptExternalFamiliarEvent(ctx, { sourceId: source.id, eventId: "late", kind: "message", summary: "Late" })).toThrow(/authorized/);
     });
 
-    it("records only real associated task state transitions and never dispatches a second prompt", async () => {
+    it("updates associated task state without creating an inbox event or second prompt", async () => {
         const { result: activity } = await mutateActivitiesState(state => {
             const created = applyCreateActivity(state, { title: "Work" });
             return { nextState: created.nextState, result: created.activity };
@@ -185,13 +185,42 @@ describe("Familiar event inbox", () => {
             const task = applyUpsertActivityTask(state, { activityId: activity.id, taskId: "work", title: "Work", source: { kind: "session", id: "Agent-4" } });
             return { ...task, result: task.task };
         }, ctx);
-        await refreshActivityTaskObservations(ctx, false, "Other-1");
+        expect(await refreshActivityTaskObservations(ctx, false, "Other-1")).toBe(false);
+        expect(await refreshActivityTaskObservations(ctx, false, "Agent-4")).toBe(true);
+        expect(await refreshActivityTaskObservations(ctx, false, "Agent-4")).toBe(false);
         expect(listFamiliarEvents(ctx).events).toHaveLength(0);
-        await refreshActivityTaskObservations(ctx, false, "Agent-4");
-        await refreshActivityTaskObservations(ctx, false, "Agent-4");
-        expect(listFamiliarEvents(ctx).events).toHaveLength(1);
+        expect(existsSync(join(dir, "events.json"))).toBe(false);
         expect(readActivitiesStateSync(ctx).activities[0]?.tasks?.[0]?.hostObserved?.state).toBe("working");
         expect(prompt).not.toHaveBeenCalled();
+    });
+
+    it("GET /events exposes only the three external types and retains their records and receipts", async () => {
+        const kinds = ["message", "task_update", "file_ready"];
+        const external = kinds.map(kind => {
+            const source = createFamiliarEventSource(ctx, { title: kind, kind, policy: "record" });
+            return acceptExternalFamiliarEvent(ctx, { sourceId: source.id, eventId: "first", kind, summary: "External update" }).event!;
+        });
+        const path = join(dir, "events.json");
+        const state = JSON.parse(readFileSync(path, "utf8"));
+        // Simulate already stored internal observations without generating any new ones.
+        for (const kind of ["session_state", "subagent_state", "wake_state"]) {
+            state.events.push({ id: kind, sourceId: "host", kind, summary: "Internal state", occurredAt: 1, receivedAt: 1, disposition: "recorded" });
+        }
+        const before = JSON.stringify(state);
+        writeFileSync(path, before);
+        const response = await createFamiliarRoutes().request("/events");
+        expect(response.status).toBe(200);
+        const payload = (await response.json() as { payload: ReturnType<typeof listFamiliarEvents> }).payload;
+        expect(payload.events).toEqual([...external].reverse());
+        expect(payload.sources).toEqual(state.sources);
+        expect(readFileSync(path, "utf8")).toBe(before);
+        const source = state.sources[0];
+        expect(acceptExternalFamiliarEvent(ctx, { sourceId: source.id, eventId: "first", kind: source.kind, summary: "External update" }).duplicate).toBe(true);
+        const next = acceptExternalFamiliarEvent(ctx, { sourceId: source.id, eventId: "next", kind: source.kind, summary: "Another update" }).event!;
+        const stored = JSON.parse(readFileSync(path, "utf8"));
+        expect(stored.events).toEqual([...external, next]);
+        expect(stored.seen.slice(0, 3)).toEqual(state.seen);
+        expect(stored.sources).toEqual(state.sources);
     });
 
     it("admin route verifies source and returns accepted/duplicate statuses", async () => {
@@ -227,13 +256,18 @@ describe("Familiar event inbox", () => {
         emit({ event: "message_update", data: event.data });
         expect(listFamiliarEvents(ctx).events).toHaveLength(0);
         emit(event);
-        await vi.waitFor(() => expect(listFamiliarEvents(ctx).events).toHaveLength(1));
-        await refreshActivityTaskObservations(ctx, false, "Agent-4", data);
+        await vi.waitFor(() => expect(ctx.events.broadcast).toHaveBeenCalledWith(expect.objectContaining({
+            event: FAMILIAR_STATE_EVENT,
+            data: expect.objectContaining({ activities: [expect.objectContaining({
+                id: activity.id, tasks: [expect.objectContaining({ id: "child", hostObserved: expect.objectContaining({ state: "completed" }) })],
+            })] }),
+        })));
+        expect(await refreshActivityTaskObservations(ctx, false, "Agent-4", data)).toBe(false);
         dispose();
-        const result = listFamiliarEvents(ctx).events;
-        expect(result).toHaveLength(1);
-        expect(result[0]?.kind).toBe("subagent_state");
-        expect(result[0]?.summary).toContain("completed");
+        expect(ctx.events.broadcast).toHaveBeenCalledTimes(1);
+        expect(readActivitiesStateSync(ctx).activities[0]?.tasks?.[0]?.hostObserved?.state).toBe("completed");
+        expect(listFamiliarEvents(ctx).events).toHaveLength(0);
+        expect(existsSync(join(dir, "events.json"))).toBe(false);
         expect(prompt).not.toHaveBeenCalled();
     });
 

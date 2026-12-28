@@ -27,7 +27,7 @@ export interface FamiliarEventSource {
 export interface FamiliarEvent {
     id: string;
     sourceId: string;
-    kind: ExternalKind | "session_state" | "subagent_state" | "wake_state";
+    kind: ExternalKind;
     summary: string;
     activityId?: string;
     occurredAt: number;
@@ -56,6 +56,7 @@ function read(ctx: ExtensionContext): EventState {
     if (!Array.isArray(state?.sources) || !Array.isArray(state.events) || !Array.isArray(state.seen)) {
         throw new Error("Invalid familiar events storage");
     }
+    state.events = state.events.filter(event => EXTERNAL_KINDS.includes(event.kind));
     return state;
 }
 function save(ctx: ExtensionContext, state: EventState): void {
@@ -143,7 +144,7 @@ export function acceptExternalFamiliarEvent(ctx: ExtensionContext, body: Record<
                 now - source.lastActionAt < (source.policy === "wake" ? 300_000 : 60_000) ? "skipped" : "accepted",
     };
     // External replay receipts expire only after a window much longer than the maximum age of an automatic event.
-    // Never evict a live receipt to accept a new event; host observations do not consume this pool.
+    // Never evict a live receipt to accept a new event.
     state.seen = state.seen.filter(receipt => now - receipt.receivedAt < DEDUP_WINDOW_MS);
     if (state.seen.some(receipt => receipt.id === event.id)) {
         return { event: state.events.find(e => e.id === event.id), source, duplicate: true };
@@ -164,18 +165,6 @@ export function finishFamiliarEvent(ctx: ExtensionContext, id: string, dispositi
     event.disposition = disposition;
     if (wakePlanId) event.wakePlanId = wakePlanId;
     save(ctx, state);
-}
-export function recordFamiliarHostEvent(ctx: ExtensionContext, input: {
-    sourceId: string; key: string; kind: "session_state" | "subagent_state" | "wake_state";
-    summary: string; activityId?: string; observedAt: number;
-}): void {
-    const state = read(ctx);
-    const event: FamiliarEvent = {
-        id: eventKey(input.sourceId, input.key), sourceId: input.sourceId, kind: input.kind,
-        summary: isUnsafeMemoryText(input.summary) ? "Host state changed" : input.summary.slice(0, 1000), activityId: input.activityId,
-        occurredAt: input.observedAt, receivedAt: Date.now(), disposition: "recorded",
-    };
-    if (!state.events.some(existing => existing.id === event.id)) appendEvent(ctx, state, event);
 }
 export const FAMILIAR_EVENT_INBOX_CHANGED = EVENT_NAME;
 

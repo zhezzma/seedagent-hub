@@ -12,7 +12,7 @@ import { writeFamiliarConfig } from "@/extensions/familiar/config.js";
 import { setFamiliarContext } from "@/extensions/familiar/ctx.js";
 import { manageFamiliarWake } from "@/extensions/familiar/activity-integration.js";
 import { applyCreateActivity, applyDeleteActivity, mutateActivitiesState } from "@/extensions/familiar/activity-store.js";
-import { acceptExternalFamiliarEvent, createFamiliarEventSource, readAuthorizedFamiliarEvent, recordFamiliarHostEvent } from "@/extensions/familiar/event-inbox.js";
+import { acceptExternalFamiliarEvent, createFamiliarEventSource, readAuthorizedFamiliarEvent } from "@/extensions/familiar/event-inbox.js";
 import {
     FamiliarWakeTask, FAMILIAR_WAKE_PREFIX, applyFamiliarWakeAction, readFamiliarWakePlans,
     reconcileFamiliarWakes, startFamiliarWakes, stopFamiliarWakes, pauseFamiliarWakesForAgent,
@@ -235,9 +235,10 @@ describe("familiar native durable wake", () => {
         }, ctx, source.id, source.authorizationId, event.id)).at(-1)!;
         expect(plan.eventId).toBe(event.id);
         await waitUntil(async () => (await tasks()).some(t => t.state.status === "sleeping"));
-        for (let i = 0; i < 300; i++) recordFamiliarHostEvent(ctx, {
-            sourceId: "native", key: String(i), kind: "wake_state", summary: "Other activity", observedAt: now,
-        });
+        const archive = createFamiliarEventSource(ctx, { title: "Archive", kind: "message", policy: "record" });
+        for (let i = 0; i < 300; i++) acceptExternalFamiliarEvent(ctx, {
+            sourceId: archive.id, eventId: String(i), kind: "message", summary: "External update",
+        }, now);
         expect(readAuthorizedFamiliarEvent(ctx, event.id)).toBeUndefined();
         now = plan.nextRunAt;
         await waitUntil(() => readFamiliarWakePlans(ctx)[0]?.status === "cancelled");

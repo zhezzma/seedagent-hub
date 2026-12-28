@@ -1,7 +1,6 @@
 import type { ExtensionContext } from "@seedagent/sdk";
 import type { BackgroundWorkStatus } from "../../shared/background-work-state.js";
 import { mutateActivitiesState, readActivitiesStateSync } from "./activity-store.js";
-import { recordFamiliarHostEvent } from "./event-inbox.js";
 import { applyObserveActivityTask, applyUpsertActivityTask, readActivityTaskHostState } from "./activity-tasks.js";
 import { applyFamiliarWakeAction, readFamiliarWakePlans, reconcileFamiliarWakes, type FamiliarWakeInput } from "./wake.js";
 
@@ -45,7 +44,7 @@ function observationKey(activityId: string, taskId: string, source: { kind: stri
     return JSON.stringify([activityId, taskId, source.kind, source.id, source.agentId, source.parentSessionId]);
 }
 /** Only called from unlocked routes, or with local schedules only after durable wake state changes. */
-export async function refreshActivityTaskObservations(ctx: ExtensionContext, schedulesOnly = false, sessionId?: string, backgroundWork?: ReadonlyMap<string, BackgroundWorkStatus>): Promise<void> {
+export async function refreshActivityTaskObservations(ctx: ExtensionContext, schedulesOnly = false, sessionId?: string, backgroundWork?: ReadonlyMap<string, BackgroundWorkStatus>): Promise<boolean> {
     const plans = new Map(readFamiliarWakePlans(ctx).map(plan => [plan.id, plan]));
     const snapshot = readActivitiesStateSync(ctx);
     const linked = snapshot.activities.flatMap(activity => (activity.tasks ?? []).flatMap(task => task.source ? [{ activityId: activity.id, task }] : []));
@@ -78,31 +77,17 @@ export async function refreshActivityTaskObservations(ctx: ExtensionContext, sch
             changes.push({ activityId, taskId: task.id, source, state, observedAt: started });
         }
     }
-    if (!changes.length) return;
-    const { result: recorded } = await mutateActivitiesState(state => {
+    if (!changes.length) return false;
+    const { changed } = await mutateActivitiesState(state => {
         let nextState = state;
-        const accepted: typeof changes = [];
         for (const change of changes) {
             if ((watermarks.get(observationKey(change.activityId, change.taskId, change.source)) ?? 0) > change.observedAt) continue;
             const previous = nextState.activities.find(a => a.id === change.activityId)?.tasks?.find(t => t.id === change.taskId);
             if (previous?.hostObserved?.state === change.state) continue;
             const mutation = applyObserveActivityTask(nextState, change);
             nextState = mutation.nextState;
-            if (mutation.changed) accepted.push(change);
         }
-        return { nextState, changed: nextState !== state, result: accepted };
+        return { nextState, changed: nextState !== state, result: undefined };
     }, ctx);
-    for (const change of recorded) {
-        const source = change.source;
-        try {
-            recordFamiliarHostEvent(ctx, {
-                sourceId: [source.kind, source.agentId, source.parentSessionId, source.id].join(":"),
-                key: JSON.stringify([change.activityId, change.taskId, change.state, change.observedAt]),
-                kind: source.kind === "schedule" ? "wake_state" : source.kind === "subagent" ? "subagent_state" : "session_state",
-                summary: change.taskId + ": " + change.state,
-                activityId: change.activityId,
-                observedAt: change.observedAt,
-            });
-        } catch (err) { ctx.log.warn(`[familiar] activity event recording failed: ${String(err)}`); }
-    }
+    return changed;
 }

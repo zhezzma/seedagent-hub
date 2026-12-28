@@ -568,7 +568,7 @@ onBeforeUnmount(() => {
                 </button>
             </div>
 
-            <!-- 胶囊分段导航：活动 / 计划 / 消息 / 文件 / 自定义 -->
+            <!-- 胶囊分段导航：活动 / 计划 / 事件 / 文件 / 自定义 -->
             <div class="w-full min-w-0 grid grid-cols-5 gap-0.5 rounded-full bg-base-200 p-0.5">
                 <button
                     type="button"
@@ -596,7 +596,7 @@ onBeforeUnmount(() => {
                     :class="activeTab === 'events' ? 'bg-base-100 shadow-sm text-base-content' : 'text-base-content/60 hover:text-base-content'"
                     @click="activeTab = 'events'"
                 >
-                    {{ tr("消息", "Messages") }}
+                    {{ tr("事件", "Events") }}
                 </button>
                 <button
                     type="button"

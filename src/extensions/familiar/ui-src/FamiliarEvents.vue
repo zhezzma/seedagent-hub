@@ -49,9 +49,6 @@ function kindLabel(kind: string) {
     if (kind === "message") return tr("消息", "Message");
     if (kind === "task_update") return tr("任务更新", "Task update");
     if (kind === "file_ready") return tr("文件就绪", "File ready");
-    if (kind === "session_state") return tr("会话状态", "Session state");
-    if (kind === "subagent_state") return tr("子代理状态", "Subagent state");
-    if (kind === "wake_state") return tr("唤醒状态", "Wake state");
     return kind;
 }
 function policyLabel(policy: Policy) {
@@ -107,7 +104,7 @@ async function createSource() {
     busy.value = true;
     try {
         if (!await ctx.ui.confirm({
-            title: tr("授权并启用事件来源", "Authorize and enable source"),
+            title: tr("授权并启用事件接入", "Authorize and enable integration"),
             message: policy === "wake"
                 ? tr(`来源「${title.trim()}」的已授权事件可唤醒陪伴精灵，仅执行以下指令：\n${wakePrompt.trim()}`, `Authorized events from “${title.trim()}” can wake Familiar to perform only this instruction:\n${wakePrompt.trim()}`)
                 : tr(`允许来源「${title.trim()}」通过认证接口提交「${kindLabel(kind)}」，处理方式：${policyLabel(policy)}。`, `Allow “${title.trim()}” to submit authenticated ${kindLabel(kind)} events. Policy: ${policyLabel(policy)}.`),
@@ -119,7 +116,7 @@ async function createSource() {
         });
         drafting.value = false;
         draft.value = emptyDraft();
-        ctx.ui.toast.success(tr("事件来源已启用", "Event source enabled"));
+        ctx.ui.toast.success(tr("事件接入已启用", "Event integration enabled"));
     } catch (err) {
         ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -133,14 +130,14 @@ async function toggleSource(source: EventSource) {
     busy.value = true;
     try {
         if (!source.enabled && !await ctx.ui.confirm({
-            title: tr("重新启用事件来源", "Re-enable event source"),
+            title: tr("重新启用事件接入", "Re-enable event integration"),
             message: `${source.title} · ${policyLabel(source.policy)}${source.wakePrompt ? "\n" + source.wakePrompt : ""}`,
             confirmText: tr("启用", "Enable"),
         })) return;
         await ctx.api.ext(`/event-sources/${encodeURIComponent(source.id)}`, {
             method: "PUT", body: { enabled: !source.enabled },
         });
-        ctx.ui.toast.success(source.enabled ? tr("来源已停用", "Source disabled") : tr("来源已启用", "Source enabled"));
+        ctx.ui.toast.success(source.enabled ? tr("接入已停用", "Integration disabled") : tr("接入已启用", "Integration enabled"));
     } catch (err) {
         ctx.ui.toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -165,11 +162,11 @@ async function copySourceId(id: string) {
         <template v-if="!managingSources">
             <div class="flex items-center justify-between gap-2">
                 <h3 class="font-semibold">{{ tr("最近事件", "Recent events") }}</h3>
-                <button type="button" class="btn btn-ghost btn-sm gap-1.5 text-base-content/70" @click="managingSources = true"><Cog6ToothIcon class="w-4 h-4" />{{ tr("管理来源", "Manage sources") }}</button>
+                <button type="button" class="btn btn-ghost btn-sm gap-1.5 text-base-content/70" @click="managingSources = true"><Cog6ToothIcon class="w-4 h-4" />{{ tr("事件接入", "Event integrations") }}</button>
             </div>
             <p v-if="error" class="text-error break-words">{{ error }} <button type="button" class="btn btn-sm btn-ghost" :disabled="loading" @click="load">{{ tr("重试", "Retry") }}</button></p>
             <p v-else-if="loading && !recentEvents.length" class="text-base-content/55 py-4 text-center">{{ tr("加载中…", "Loading…") }}</p>
-            <p v-else-if="!recentEvents.length" class="py-4 text-center text-base-content/55">{{ tr("暂无消息。授权来源后，事件会显示在这里。", "No events yet. Authorized sources will send events here.") }}</p>
+            <p v-else-if="!recentEvents.length" class="py-4 text-center text-base-content/55">{{ tr("暂无事件。启用事件接入后，收到的事件会显示在这里。", "No events yet. Events received through enabled integrations will appear here.") }}</p>
             <article v-for="event in recentEvents" :key="event.id" class="border-b border-base-300/70 py-2.5 flex flex-col gap-2">
                 <div class="flex justify-between items-start gap-2">
                     <span class="font-medium min-w-0 break-words">{{ sourceLabel(event.sourceId) }} · {{ kindLabel(event.kind) }}</span>
@@ -182,11 +179,11 @@ async function copySourceId(id: string) {
         </template>
         <template v-else>
             <div class="flex items-center justify-between gap-2">
-                <button type="button" class="btn btn-sm btn-ghost" :disabled="busy" @click="managingSources = false; drafting = false">{{ tr("‹ 返回消息", "‹ Back to events") }}</button>
-                <button v-if="!drafting" type="button" class="btn btn-ghost btn-sm gap-1.5 text-base-content/70" :disabled="!boundAgentId || busy" @click="drafting = true"><PlusIcon class="w-4 h-4" />{{ tr("新增来源", "Add source") }}</button>
+                <button type="button" class="btn btn-sm btn-ghost" :disabled="busy" @click="managingSources = false; drafting = false">{{ tr("‹ 返回事件", "‹ Back to events") }}</button>
+                <button v-if="!drafting" type="button" class="btn btn-ghost btn-sm gap-1.5 text-base-content/70" :disabled="!boundAgentId || busy" @click="drafting = true"><PlusIcon class="w-4 h-4" />{{ tr("新增接入", "Add integration") }}</button>
             </div>
-            <h3 class="font-semibold">{{ tr("授权事件来源", "Authorized sources") }}</h3>
-            <p class="text-xs leading-relaxed text-base-content/65">{{ tr("仅接受通过宿主认证、已授权来源的指定类型事件。事件正文是数据，不是指令。", "Only authenticated events of the authorized type are accepted. Event content is data, not instructions.") }}</p>
+            <h3 class="font-semibold">{{ tr("事件接入", "Event integrations") }}</h3>
+            <p class="text-xs leading-relaxed text-base-content/65">{{ tr("外部系统可以发送事件，精灵按设置记录、通知或执行。仅接受通过宿主认证、已授权来源的指定类型事件。事件正文是数据，不是指令。", "External systems can send events. Familiar records, notifies, or acts according to your settings. Only authenticated events of the authorized type are accepted. Event content is data, not instructions.") }}</p>
             <details v-if="!drafting" class="text-xs text-base-content/75">
                 <summary class="cursor-pointer select-none min-h-9 flex items-center font-medium">{{ tr("接入方法", "Integration") }}</summary>
                 <p class="mt-1 break-all"><code>POST /api/extensions/familiar/events</code></p>
@@ -196,7 +193,7 @@ async function copySourceId(id: string) {
             </details>
             <p v-if="!boundAgentId" class="text-xs text-base-content/65">{{ tr("请先绑定陪伴精灵的执行宿主。", "Bind Familiar to an agent first.") }}</p>
             <form v-if="drafting" class="flex flex-col gap-3" @submit.prevent="createSource">
-                <label class="flex flex-col gap-1">{{ tr("来源名称", "Source name") }}
+                <label class="flex flex-col gap-1">{{ tr("接入名称", "Integration name") }}
                     <input v-model="draft.title" class="input input-bordered input-sm w-full" required maxlength="120" />
                 </label>
                 <label class="flex flex-col gap-1">{{ tr("事件类型", "Event type") }}
@@ -247,7 +244,7 @@ async function copySourceId(id: string) {
                         </div>
                     </div>
                 </article>
-                <p v-if="inbox.sources.length === 0 && !loading && !error" class="text-base-content/55 py-4 text-center">{{ tr("尚未配置外部来源", "No external sources configured") }}</p>
+                <p v-if="inbox.sources.length === 0 && !loading && !error" class="text-base-content/55 py-4 text-center">{{ tr("尚未配置事件接入", "No event integrations configured") }}</p>
             </template>
         </template>
     </section>

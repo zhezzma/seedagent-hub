@@ -46,10 +46,10 @@ import {
     refreshFamiliarIdentity,
 } from "./session-manager.js";
 import { buildFamiliarWakeTool } from "./wake-tool.js";
-import { FamiliarWakeTask, pauseFamiliarWakesForAgent, readFamiliarWakePlans, startFamiliarWakes, stopFamiliarWakes } from "./wake.js";
+import { FamiliarWakeTask, pauseFamiliarWakesForAgent, startFamiliarWakes, stopFamiliarWakes } from "./wake.js";
 import { refreshActivityTaskObservations } from "./activity-integration.js";
 import { readBackgroundWorkEvent } from "../../shared/background-work-state.js";
-import { FAMILIAR_EVENT_INBOX_CHANGED, pauseEventSourcesForAgent, recordFamiliarHostEvent } from "./event-inbox.js";
+import { FAMILIAR_EVENT_INBOX_CHANGED, pauseEventSourcesForAgent } from "./event-inbox.js";
 import { readActivitiesStateSync } from "./activity-store.js";
 import { buildFamiliarActivityTool, buildFamiliarMemoryTool } from "./tools.js";
 import { FAMILIAR_EXTENSION_ID, FAMILIAR_ORIGIN_KEY, FAMILIAR_STATE_EVENT, hasFamiliarOrigin } from "./types.js";
@@ -204,13 +204,13 @@ export function createFamiliarSessionObserver(
             const backgroundWork = readBackgroundWorkEvent(event);
             if (!backgroundWork?.size || !hasLinkedTask(true)) return;
             // Only the common payload for linked conversations is consumed.
-            void refreshActivityTaskObservations(ctx, false, active.id, backgroundWork).catch(err => ctx.log.warn(`[familiar] background work event failed: ${String(err)}`));
+            void refreshActivityTaskObservations(ctx, false, active.id, backgroundWork).then(changed => changed ? broadcastFamiliarState(ctx) : undefined).catch(err => ctx.log.warn(`[familiar] background work event failed: ${String(err)}`));
         }, undefined, { client: false });
         const dispose = active.observe((event) => {
             if (event.type !== "run_end") return;
             // No model calls and no host locks held: reconcile only tasks related to this session.
             if (hasLinkedTask(false)) {
-                setImmediate(() => { if (peekFamiliarContext() === ctx) void refreshActivityTaskObservations(ctx, false, active.id).catch(err => ctx.log.warn(`[familiar] event observation failed: ${String(err)}`)); });
+                setImmediate(() => { if (peekFamiliarContext() === ctx) void refreshActivityTaskObservations(ctx, false, active.id).then(changed => changed ? broadcastFamiliarState(ctx) : undefined).catch(err => ctx.log.warn(`[familiar] event observation failed: ${String(err)}`)); });
             }
 
         });
@@ -285,11 +285,6 @@ export const activate = definePlugin((ctx: ExtensionContext): ExtensionActivatio
                 try {
                     await startFamiliarWakes(ctx, async () => {
                         await refreshActivityTaskObservations(ctx, true);
-                        for (const plan of readFamiliarWakePlans(ctx)) {
-                            if (plan.activityId || !plan.lastRun) continue;
-                            try { recordFamiliarHostEvent(ctx, { sourceId: "schedule:" + plan.id, key: JSON.stringify(plan.lastRun), kind: "wake_state", summary: plan.title + ": " + plan.lastRun.status, observedAt: plan.lastRun.at }); }
-                            catch (err) { ctx.log.warn(`[familiar] wake event recording failed: ${String(err)}`); }
-                        }
                         await broadcastFamiliarState(ctx);
                     });
                 } catch (err) { ctx.log.warn(`[familiar] wake initialization failed: ${String(err)}`); }
