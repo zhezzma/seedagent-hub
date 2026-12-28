@@ -53,13 +53,20 @@ export class BrowserManager {
  emit(t:Task){if(t.sessionId)this.ctx.events.emit(t.sessionId,"ext.browser_state",{taskId:t.id,revision:t.revision,changed:true},{agentId:t.agentId});else this.ctx.events.broadcast({event:"ext.browser_state",data:{taskId:t.id,revision:t.revision,changed:true}})}
  notifyRequest(row:LoginRequest){this.ctx.events.emit(row.sessionId,"ext.browser_state",{taskId:row.taskId,requestId:row.id,revision:row.revision,changed:true},{agentId:row.agentId})}
  async start(){for(const t of this.tasks().filter(t=>!terminal(t.state))){const clean=await this.cleaner(t);this.touch(t.id,x=>{x.state="lost";x.cleanupUncertain=!clean});this.onInvalidated?.(t,"stale")}
-  for(const t of this.tasks().filter(t=>terminal(t.state)&&t.cleanupUncertain!==false)){if(await this.cleaner(t))this.touch(t.id,x=>{x.cleanupUncertain=false;x.rssMb=null})}
+  for(const t of this.tasks().filter(t=>terminal(t.state)&&t.state!=="lost"&&t.cleanupUncertain!==false)){if(await this.cleaner(t))this.touch(t.id,x=>{x.cleanupUncertain=false;x.rssMb=null})}
+  await this.clearLost();
   this.timer=setInterval(()=>{if(this.ticking)return;this.ticking=true;void this.tick().catch(()=>{}).finally(()=>{this.ticking=false})},5000);this.timer.unref?.()
  }
  async dispose(){for(const drop of this.revocations.values())drop();this.revocations.clear();if(this.timer)clearInterval(this.timer);if(!await this.stopAll())throw new BrowserError("Some browser cleanup has not been confirmed",409)}
  private async tick(){
+  const initial=this.store.read(),active=initial.tasks.filter(t=>!terminal(t.state));
+  if(!active.length){
+   await this.clearLost(initial.tasks);
+   if(initial.requests.some(r=>!finished(r.state)||r.delivery==="pending"))await this.onTick?.();
+   return;
+  }
   const samples=new Map<string,{live:Live;host:boolean;rss:number|null}>();
-  for(const t of this.tasks().filter(t=>!terminal(t.state))){
+  for(const t of active){
    const live=this.live.get(t.id);if(!live||!live.driver.health()){if(t.state==="starting")continue;await this.stop(t.id,"lost");continue}
    if(live.lease&&(live.lease.expiresAt<=Date.now()||!this.permissions(live.lease.principal,"control",t))){await this.exclusive(t.id,async()=>{const current=this.live.get(t.id);if(current)current.lease=undefined;this.touch(t.id,x=>{x.control=x.sessionId?"agent":"human"});this.onInvalidated?.(t,"cancelled")});continue}
    if(t.control==="agent"&&t.sessionId&&!await this.scopeCurrent(t)){await this.exclusive(t.id,async()=>{this.onInvalidated?.(t,"stale")});continue}
@@ -88,7 +95,16 @@ export class BrowserManager {
    const candidate=latest.tasks.filter(t=>!terminal(t.state)&&t.control==="agent"&&!waiting(latest,t.id)).sort((a,b)=>a.lastActivity-b.lastActivity)[0];
    if(candidate)await this.stop(candidate.id,"stopped",(d,t)=>overBudget(d)&&t.control==="agent"&&!waiting(d,t.id)&&t.lastActivity===candidate.lastActivity);
   }
+  await this.clearLost();
   await this.onTick?.()
+ }
+ private async clearLost(tasks=this.tasks()){
+  for(const t of tasks.filter(t=>t.state==="lost"&&!t.dismissed)){
+   try{
+    const settled=t.cleanupUncertain===false?t:await this.retryCleanup(t.id);
+    if(settled.cleanupUncertain===false)await this.dismiss(t.id);
+   }catch{/* Unconfirmed cleanup or active siblings remain visible for the next tick. */}
+  }
  }
  exclusive<T>(id:string,op:()=>Promise<T>):Promise<T>{
   const current=this.locks.get(id)||Promise.resolve();const next=current.catch(()=>{}).then(op);const tail=next.catch(()=>{});this.locks.set(id,tail);void tail.finally(()=>{if(this.locks.get(id)===tail)this.locks.delete(id)});return next
@@ -414,6 +430,8 @@ export class BrowserManager {
   const interval=controller?100:480;
   if(last&&(now-last.last<interval||!controlled&&last.lastPassive!==undefined&&now-last.lastPassive<480))throw new BrowserError("Frame rate limited",429);
   this.frames.set(id,{last:now,lastPassive:controlled?last?.lastPassive:now});
+  // Frames are disposable; never queue old captures behind navigation or input.
+  if(this.locks.has(id))throw new BrowserError("Frame temporarily unavailable",409);
   return this.exclusive(id,async()=>{const t=this.task(id);this.assertPermission(p,"viewer",t);const driver=this.liveDriver(id).driver;
    const f=await driver.call<{bytes:string;generation:string;tabId:string;epoch:number;viewport:{width:number;height:number}}>("frame",{taskId:id});
    if(t.viewport.epoch!==f.epoch||t.tabId!==f.tabId||t.credentialFocus)await this.refreshFrameState(t,driver);
@@ -471,6 +489,7 @@ export class BrowserManager {
    // Existing identity-verified orphan cleanup. Missing or mismatched
    // process proof must remain uncertain, not be silently dismissed.
    const clean=await this.cleaner(t);
+   if(!clean&&t.cleanupUncertain===true&&t.rssMb===null)return t;
    return this.touch(id,x=>{x.cleanupUncertain=!clean;x.rssMb=null})
   })
  }

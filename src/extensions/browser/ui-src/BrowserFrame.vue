@@ -3,6 +3,8 @@ import { computed, ref, watch, onBeforeUnmount, onMounted } from "vue";
 import { useHostContext } from "@seedagent/sdk/ui";
 import { type Task, sameFrame, taskPath, apiPrefix, alive } from "./api";
 type FrameMeta={generation:string;epoch:number;tabId:string;width:number;height:number};
+// Worker screenshot allows 4500ms; include transport/decoding margin.
+const FRAME_TIMEOUT=6000;
 const props=withDefaults(defineProps<{task?:Task;interval?:number;alt?:string;resetKey?:string;dark?:boolean}>(),{interval:2000,alt:"浏览器实时预览"});
 const emit=defineEmits<{frame:[meta:FrameMeta];invalid:[];stale:[]}>();
 const ctx=useHostContext(),gateway=ctx.api.getBaseUrl();
@@ -34,7 +36,7 @@ async function poll(){
         if(!viewable(task))clear();
         timer=setTimeout(poll,props.interval);return;
     }
-    polling=true;const request=ctrl=new AbortController(),timeout=setTimeout(()=>request.abort(),2500);
+    polling=true;const request=ctrl=new AbortController(),timeout=setTimeout(()=>request.abort(),FRAME_TIMEOUT);
     let next="",rateLimitDelay=0;
     try{
         const r=await ctx.api.fetch(apiPrefix+taskPath(task.id,"/frame"),{method:"GET",cache:"no-store",signal:request.signal});
@@ -89,7 +91,7 @@ onMounted(()=>{
         if(!viewable(props.task)){invalidate();return;}
         const age=Date.now()-lastFrameAt;
         if(meta&&age>Math.max(2500,props.interval*2+500)){meta=undefined;emit("invalid");}
-        if(age>Math.max(3000,props.interval*2+500))interrupted.value=true;
+        if(age>Math.max(FRAME_TIMEOUT,props.interval*2+500))interrupted.value=true;
     },250);
     void poll();
 });

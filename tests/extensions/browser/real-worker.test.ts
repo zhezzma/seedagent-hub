@@ -53,6 +53,55 @@ describe.runIf(enabled)("real dedicated browser worker",()=>{
  },60000);
  afterAll(()=>{if(sharedRoot)rmSync(sharedRoot,{recursive:true,force:true})});
 
+ it("drops viewer frames during a real slow local navigation and recovers the new epoch",async()=>{
+  const root=mkdtempSync(join(tmpdir(),"seed-browser-frame-nav-"));
+  let entered!:()=>void;
+  const navigating=new Promise<void>(resolve=>entered=resolve);
+  const server=createServer((req,res)=>{
+   res.setHeader("Content-Type","text/html");
+   if(req.url==="/slow"){entered();setTimeout(()=>res.end("<html><body>New local page</body></html>"),3200)}
+   else res.end("<html><body>Initial local page</body></html>");
+  });
+  server.on("connection",socket=>socket.on("error",()=>socket.destroy()));
+  await new Promise<void>(r=>server.listen(0,"127.0.0.1",r));
+  const address=server.address();if(!address||typeof address==="string")throw Error("listen");
+  const origin="http://127.0.0.1:"+address.port;
+  const fixture={paths:{...ctx.paths,rootDir:root,dataDir:join(root,"data"),agentWorkspaceDir:()=>join(root,"workspace")},
+   config:{host:()=>({serverPort:18789})},events:{emit:vi.fn(),broadcast:vi.fn()},agents:{list:()=>[],isExtensionDisabled:()=>false},
+   host:{isShuttingDown:()=>false,isAuthPrincipalActive:()=>true,onAuthPrincipalRevoked:()=>()=>{},credentials:{assertReady:()=>false},runMaintenanceWork:(fn:()=>unknown)=>fn()}} as unknown as ExtensionContext;
+  const manager=new BrowserManager(fixture),owner={kind:"owner" as const,id:"fixture-owner",label:"Fixture owner"};
+  let nav:Promise<Task>|undefined;
+  let frame:Promise<unknown>|undefined;
+  try{
+   const profile=manager.newProfile("viewer fixture");
+   manager.store.mutate(d=>{d.settings={...sharedSettings};d.origins.push({id:"local-frame-fixture",origin,addresses:["127.0.0.1"],scope:{profileId:profile.id},expiresAt:Date.now()+60000,revision:1})});
+   const opened=await manager.open({agentId:"",sessionId:"",profileId:profile.id,branchId:0},origin);
+   const taken=await manager.takeover(opened.id,owner,opened.generation,opened.revision,"fixture-takeover");
+   const before=await manager.frame(opened.id,owner);
+   await new Promise(r=>setTimeout(r,150));
+   nav=manager.manual(opened.id,owner,opened.generation,taken.leaseId,"navigate",{action:"goto",url:origin+"/slow"},"fixture-nav");
+   await navigating;
+   frame=manager.frame(opened.id,owner).then(()=>({status:200}),e=>({status:e.status}));
+   const whileNavigating=await Promise.race([frame,new Promise(r=>setTimeout(()=>r("queued"),300))]);
+   expect(whileNavigating).toEqual({status:409});
+   await new Promise(r=>setTimeout(r,150));
+   await expect(manager.frame(opened.id,owner)).rejects.toMatchObject({status:409});
+   const after=await nav;
+   await new Promise(r=>setTimeout(r,150));
+   const recovered=await manager.frame(opened.id,owner);
+   expect(recovered.generation).toBe(opened.generation);
+   expect(recovered.tabId).toBe(after.tabId);
+   expect(recovered.viewport.epoch).toBe(after.viewport.epoch);
+   expect(recovered.viewport.epoch).toBeGreaterThan(before.viewport.epoch);
+   expect(recovered.bytes.length).toBeGreaterThan(100);
+  }finally{
+   await nav?.catch(()=>{});
+   await frame?.catch(()=>{});
+   await manager.dispose().catch(()=>{});
+   await new Promise<void>(r=>{server.close(()=>r());server.closeAllConnections()});
+   rmSync(root,{recursive:true,force:true});
+  }
+ },60000);
  it("real blank task shares no page data in chat until actual navigation",async()=>{
   const root=mkdtempSync(join(tmpdir(),"seed-browser-blank-"));
   let reads=0;

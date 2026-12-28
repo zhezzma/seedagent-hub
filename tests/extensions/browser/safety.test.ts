@@ -33,6 +33,80 @@ function fixture(){
  return {manager,login,task,row};
 }
 describe("browser lifecycle and telemetry",()=>{
+ it("hides confirmed lost records during startup but preserves stop history and receipts",async()=>{
+  const {manager:initial,task}=fixture(),cleaner=vi.fn(async()=>true);
+  const manager=new BrowserManager(initial.ctx,undefined,cleaner);
+  const profile=savedProfile(manager);
+  manager.store.mutate(d=>{
+   d.tasks[0]!.profileId=profile.id;d.tasks[0]!.profilePath=profile.path;d.tasks[0]!.requestId="original";
+   d.tasks.push({...task,id:"old-lost",state:"lost",cleanupUncertain:false},
+    {...task,id:"stopped",state:"stopped",cleanupUncertain:false});
+  });
+  try{
+   await manager.start();
+   expect(cleaner).toHaveBeenCalledTimes(1);
+   expect(manager.task("t")).toMatchObject({state:"lost",cleanupUncertain:false,dismissed:true,requestId:"original",profileId:profile.id});
+   expect(manager.task("old-lost")).toMatchObject({dismissed:true});
+   expect(manager.task("stopped")).not.toHaveProperty("dismissed");
+   expect(manager.store.read().profiles).toEqual([profile]);
+  }finally{await manager.dispose()}
+ });
+ it("retries lost cleanup on the existing tick, never hides uncertainty or rewrites unchanged failure",async()=>{
+  const {manager:initial}=fixture(),cleaner=vi.fn(async()=>false);
+  const manager=new BrowserManager(initial.ctx,undefined,cleaner);
+  const tick=()=> (manager as unknown as {tick():Promise<void>}).tick();
+  await tick(); // Missing live worker: normal stop marks lost, then verifier tries cleanup.
+  expect(manager.task("t")).toMatchObject({state:"lost",cleanupUncertain:true});
+  expect(manager.task("t")).not.toHaveProperty("dismissed");
+  const before=manager.store.read();
+  const emit=vi.mocked(manager.ctx.events.broadcast);emit.mockClear();
+  await tick();
+  expect(cleaner).toHaveBeenCalledTimes(2);
+  expect(manager.store.read()).toEqual(before);
+  expect(emit).not.toHaveBeenCalled();
+  cleaner.mockResolvedValueOnce(true);
+  await tick();
+  expect(manager.task("t")).toMatchObject({state:"lost",cleanupUncertain:false,dismissed:true});
+  const settled=manager.store.read();
+  await tick();expect(cleaner).toHaveBeenCalledTimes(3);
+  expect(manager.store.read()).toEqual(settled);
+ });
+ it("does not retry an uncertain lost sibling while a human-controlled profile remains active",async()=>{
+  const {manager:initial,task}=fixture(),cleaner=vi.fn(async()=>true);
+  const manager=new BrowserManager(initial.ctx,undefined,cleaner);
+  manager.store.mutate(d=>{
+   Object.assign(d.tasks[0]!,{state:"lost",cleanupUncertain:true});
+   d.tasks.push({...task,id:"active",taskId:"active",control:"human",rssMb:10});
+  });
+  const live=(manager as unknown as {live:Map<string,unknown>}).live;
+  const close=vi.fn(async()=>{});
+  live.set("active",{driver:{health:()=>true,rssMb:async()=>10,close}});
+  const tick=()=> (manager as unknown as {tick():Promise<void>}).tick();
+  await tick();
+  expect(cleaner).not.toHaveBeenCalled();
+  expect(close).not.toHaveBeenCalled();
+  expect(manager.task("active")).toMatchObject({state:"running",control:"human"});
+  expect(manager.task("t")).not.toHaveProperty("dismissed");
+  live.delete("active");manager.touch("active",t=>{t.state="stopped";t.cleanupUncertain=false});
+  await tick();
+  expect(cleaner).toHaveBeenCalledTimes(1);
+  expect(manager.task("t")).toMatchObject({dismissed:true,cleanupUncertain:false});
+  expect(manager.task("active")).not.toHaveProperty("dismissed");
+ });
+ it("idle tick reads once and preserves unrelated pending terminal notification delivery",async()=>{
+  const {manager,task,row}=fixture();
+  manager.store.mutate(d=>{d.tasks=[{...task,state:"lost",dismissed:true,cleanupUncertain:false}];d.requests=[]});
+  manager.onTick=vi.fn(async()=>{});
+  const read=vi.spyOn(manager.store,"read"),tick=()=> (manager as unknown as {tick():Promise<void>}).tick();
+  await tick();
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(manager.onTick).not.toHaveBeenCalled();
+  manager.store.mutate(d=>{d.requests.push({...row,state:"cancelled",delivery:"pending"})});read.mockClear();
+  await tick();
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(manager.onTick).toHaveBeenCalledTimes(1);
+  read.mockRestore();
+ });
  it.each([false,true])("retains failed shared launch unless close acknowledgement is confirmed (%s)",async(closed)=>{
   const {manager:initial}=fixture();
   const close=vi.fn(async()=>{});

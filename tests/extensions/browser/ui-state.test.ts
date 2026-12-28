@@ -115,10 +115,37 @@ it("a late heartbeat cannot clear or overwrite a newly acquired lease",async()=>
  pending=deferred();const third=beat();pending.reject(Error("current request"));await third;expect(invalidateLease).toHaveBeenCalledOnce();expect(refresh).toHaveBeenCalledOnce();
 });
 
+it("accepts a valid JPEG that takes longer than 2500ms but less than the worker screenshot budget",async()=>{
+ const s=ui("BrowserFrame.vue"),url={value:"previous"},interrupted={value:true};
+ const props={task:{id:"t",generation:"g",tabId:"tab",viewport:{epoch:2,width:100,height:80}},interval:125};
+ const revoked=vi.fn(),stale=vi.fn(),decode=vi.fn(async()=>{});
+ const headers=new Headers({"X-Browser-Generation":"g","X-Browser-Tab-Id":"tab","X-Browser-Viewport-Epoch":"2","X-Browser-Viewport-Width":"100","X-Browser-Viewport-Height":"80"});
+ const fetch=vi.fn((_path:string,options:{signal:AbortSignal})=>new Promise((resolve,reject)=>{
+  const timer=setTimeout(()=>resolve({ok:true,status:200,headers,blob:async()=>new Blob(["fixture"],{type:"image/jpeg"})}),3500);
+  options.signal.addEventListener("abort",()=>{clearTimeout(timer);reject(Error("aborted"))},{once:true});
+ }));
+ vi.useFakeTimers();
+ try{
+  const f=compile(section(s,"const FRAME_TIMEOUT=","const props=")+"let stopped=false,polling=false,seq=0,ctrl,timer,lastFrameAt=0,meta;"+section(s,"async function poll(","function loaded("),
+   {props,visible:()=>true,ctx:{api:{fetch}},apiPrefix:"",taskPath:()=>"/frame",setTimeout,clearTimeout,
+    url,interrupted,stale,sameFrame:(_t:unknown,h:Headers)=>h.get("X-Browser-Viewport-Epoch")==="2",
+    URL:{createObjectURL:()=>"new-frame",revokeObjectURL:revoked},Image:class {src="";decode=decode}},"({poll})");
+  const pending=f.poll();
+  await vi.advanceTimersByTimeAsync(2600);
+  expect(decode).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(900);
+  await pending;
+  expect(url.value).toBe("new-frame");
+  expect(interrupted.value).toBe(false);
+  expect(revoked).toHaveBeenCalledWith("previous");
+  expect(stale).not.toHaveBeenCalled();
+ }finally{vi.clearAllTimers();vi.useRealTimers()}
+});
+
 it("frame reconnect keeps one request and one next poll",async()=>{
  const s=ui("BrowserFrame.vue"),pending=deferred<{status:number}>(),fetch=vi.fn(()=>pending.promise);
  const handles=new Set<object>(),fakeSetTimeout=()=>{const h={};handles.add(h);return h;},fakeClearTimeout=(h:object)=>{handles.delete(h);};
- const f=compile("let stopped=false,polling=false,seq=0,ctrl,timer,lastFrameAt=0,meta;"+section(s,"async function poll(","function loaded(")+section(s,"const onOnline=","const notice="),
+ const f=compile(section(s,"const FRAME_TIMEOUT=","const props=")+"let stopped=false,polling=false,seq=0,ctrl,timer,lastFrameAt=0,meta;"+section(s,"async function poll(","function loaded(")+section(s,"const onOnline=","const notice="),
  {props:{task:{id:"t"},interval:125},visible:()=>true,online:{value:true},ctx:{api:{fetch}},apiPrefix:"",taskPath:()=>"/frame",setTimeout:fakeSetTimeout,clearTimeout:fakeClearTimeout},"({poll,onOnline})");
  const first=f.poll();f.onOnline();f.onOnline();expect(fetch).toHaveBeenCalledOnce();
  pending.resolve({status:503});await first;
