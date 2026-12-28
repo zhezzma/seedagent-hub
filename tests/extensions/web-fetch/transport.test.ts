@@ -242,8 +242,12 @@ describe("web-fetch native extension and actual HTTP/TLS proxy transport", () =>
         const authPrincipal=ctx.host.authPrincipal;
         ctx.host.authPrincipal=request=>request.headers.get("Authorization")==="Bearer paired"
             ? {kind:"device",id:"fixture-device",label:"Fixture"} : authPrincipal(request);
+        let declared:readonly string[]=[];
+        ctx.host.credentials.declareFiles=paths=>{declared=paths};
         const activation=activate(ctx);
+        expect(declared).toEqual(["config.json"]);
         expect(activation.extension?.tools?.map(t=>t.name)).toEqual(["web_fetch"]);
+        expect(activation.contributions?.toolCapabilities?.["public-web-fetch"]).toEqual(["web_fetch"]);
         const app=new Hono();
         activation.server!.mountRoutes!(app,"/api/extensions/web-fetch");
         const path="/api/extensions/web-fetch/settings";

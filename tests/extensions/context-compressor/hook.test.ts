@@ -16,6 +16,9 @@ import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 import type { ExtensionContext } from "@seedagent/sdk";
 
 const receipts: string[] = [];
+const toolsForCapability=vi.fn((capability:string, opts:{availableToolNames:ReadonlySet<string>})=>
+    (capability==="public-web-search"?["news_lookup"]:capability==="public-web-fetch"?["article_reader"]:[])
+        .filter(name=>opts.availableToolNames.has(name)));
 let extConfig: Record<string, unknown> = {};
 const dataDir = mkdtempSync(join(tmpdir(), "seedagent-cc-hook-"));
 
@@ -37,7 +40,9 @@ activate({
         host: () => ({ serverPort: 3000, disabledExtensions: [] }),
         onChange: () => () => {},
     },
+    host: { contracts: { toolsForCapability } },
     sessions: {
+        readAgentId: async () => "fixture-agent",
         postCustomMessage: async (_sessionId: string, _kind: string, content: string) => {
             receipts.push(content);
         },
@@ -112,7 +117,7 @@ describe("context-compressor afterTool", () => {
         purgeAll();
         updateCompressorConfig({
             enabled: true,
-            tools: { bash: true, grep: true, mcp: true, other: false },
+            tools: { bash: true, grep: true, mcp: true, web: true, other: false },
             llmReducer: false,
             reducerModel: "",
         });
@@ -166,13 +171,39 @@ describe("context-compressor afterTool", () => {
 
     it("MCP JSON 输出走 json 压缩器", async () => {
         const original = bigJson();
-        const result = await fireAfterTool("mcp_search", textResult(original));
+        const result = await fireAfterTool("mcp__fixture__search", textResult(original));
         expect(result).toBeDefined();
         const compressed = (result!.output as Array<{ type: string; text: string }>)[0]!.text;
         expect(compressed).toContain("（json");
         const hash = extractHash(compressed);
         expect(hash).toBeDefined();
         expect(retrieveOriginal(hash!)).toBe(original);
+    });
+
+    it("uses current Agent tool capability registration for web settings, and leaves MCP/search names in their own groups", async () => {
+        const selectedExtensions=[{name:"fixture-web"}];
+        const names=["article_reader","news_lookup","project_search","mcp__fixture__search"];
+        const api={agent:async()=>({tools:names.map(name=>({name})),extensions:selectedExtensions})};
+        const context={};
+        const text=bigLog();
+        updateCompressorConfig({tools:{web:false,grep:true,mcp:true,other:false}});
+        toolsForCapability.mockClear();
+        expect(await fireAfterTool("article_reader",textResult(text),api,context)).toBeUndefined();
+        expect(toolsForCapability).toHaveBeenCalledTimes(2);
+        const opts={agentId:"fixture-agent",availableToolNames:new Set(names),selectedExtensions};
+        expect(toolsForCapability).toHaveBeenCalledWith("public-web-search",opts);
+        expect(toolsForCapability).toHaveBeenCalledWith("public-web-fetch",opts);
+        expect(await fireAfterTool("project_search",textResult(text),api,context)).toBeUndefined();
+        toolsForCapability.mockClear();
+        expect(await fireAfterTool("mcp__fixture__search",textResult(text),api,context)).toBeDefined();
+        expect(toolsForCapability).not.toHaveBeenCalled();
+        updateCompressorConfig({tools:{web:true,grep:false,mcp:false,other:false}});
+        for(const name of ["article_reader","news_lookup"]){
+            const result=await fireAfterTool(name,textResult(text),api,context);
+            expect(result?.output[0]).toMatchObject({type:"text",text:expect.stringContaining("log")});
+        }
+        expect(await fireAfterTool("mcp__fixture__search",textResult(text),api,context)).toBeUndefined();
+        expect(await fireAfterTool("project_search",textResult(text),api,context)).toBeUndefined();
     });
 
     it("grep 输出走 search 压缩器（长匹配行截断）", async () => {

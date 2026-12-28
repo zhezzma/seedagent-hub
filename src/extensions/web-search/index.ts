@@ -1,7 +1,7 @@
 import { defineExtension, defineTool, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { definePlugin, type ExtensionContext } from "@seedagent/sdk";
 import { Type } from "typebox";
-import { readConfig, type Credentials } from "./config.js";
+import { CONFIG_FILE, readConfig, type Credentials } from "./config.js";
 import { DEFAULT_SEARCH_TIMEOUT_MS, MAX_RESULTS, PROVIDER_LABEL, searchWeb } from "./search.js";
 import { createSettingsRoutes } from "./settings-routes.js";
 
@@ -41,6 +41,7 @@ export function createWebSearchTool(credentials: Credentials, timeoutMs = DEFAUL
 }
 
 export const activate = definePlugin((ctx: ExtensionContext) => {
+    ctx.host.credentials.declareFiles([CONFIG_FILE]);
     const search = createWebSearchTool(ctx.host.credentials);
     return {
         extension: defineExtension({ name: "web-search", tools: [search] }),

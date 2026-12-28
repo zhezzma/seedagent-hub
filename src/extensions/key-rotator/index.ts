@@ -83,6 +83,7 @@ export const extension: Extension = defineExtension({
 });
 
 export const activate = definePlugin((ctx: ExtensionContext): ExtensionActivation => {
+    ctx.host.credentials.declareFiles(["key-rotator.json"]);
     activeLog = ctx.log;
     configureKeyRotatorRuntime({
         configFile: join(ctx.paths.dataDir, "key-rotator.json"),

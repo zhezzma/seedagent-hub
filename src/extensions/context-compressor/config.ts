@@ -8,7 +8,7 @@
  *   大 bash 日志交给小模型出回执，逐条引文验证后才替换（默认关）。
  *
  * 工具开关按组划分：bash（日志，含 powershell）/ grep（搜索）/ mcp（MCP 工具的 JSON 返回）
- * / web（web_search/web_fetch，网页与搜索结果低密度）/ other（其余工具，默认关——
+ * / web（网页搜索/读取能力，网页与搜索结果低密度）/ other（其余工具，默认关——
  * 保守起见未知工具不碰；read 在此组，压了会打偏 edit 行号）。
  * headroom_ 前缀工具（retrieve 自身）永不压缩（防自递归）。
  */
@@ -58,20 +58,15 @@ export const MIN_CHARS = 1200;
 export const OBSERVATION_MIN_BYTES = 10 * 1024;
 
 export type ToolGroup = keyof CompressorToolToggles;
-export type ToolGroupResolution = { group: ToolGroup } | { group: "never" };
+export type ToolGroupResolution = ToolGroup | "never";
 
-/** 工具名 → 开关组。headroom_ 前缀（本扩展工具）永不压缩。 */
-export function toolGroupOf(toolName: string): ToolGroupResolution {
-    if (toolName.startsWith("headroom_")) return { group: "never" };
-    // powershell 输出形态同 bash（命令日志），归 bash 组
-    if (toolName === "bash" || toolName === "powershell") return { group: "bash" };
-    // web 工具单列一组（web_search 名字含 search，须在 grep 判断前拦截）
-    if (toolName === "web_search" || toolName === "web_fetch") return { group: "web" };
-    if (/^grep/i.test(toolName) || /search/i.test(toolName)) return { group: "grep" };
-    // MCP 工具名前缀已改 mcp__<server>__<tool>（上游 createMcpToolName）；startsWith
-    // ("mcp_") 对新名也命中，改精确前缀防未来其它 mcp_ 开头的非 MCP 工具误入
-    if (toolName.startsWith("mcp__")) return { group: "mcp" };
-    return { group: "other" };
+/** Built-in groups and registered web capabilities, never name guesses for extensions. */
+export function toolGroupOf(toolName: string, webTools?: ReadonlySet<string>): ToolGroupResolution {
+    if (toolName.startsWith("headroom_")) return "never";
+    if (toolName === "bash" || toolName === "powershell") return "bash";
+    if (toolName === "grep") return "grep";
+    if (toolName.startsWith("mcp__")) return "mcp";
+    return webTools?.has(toolName) ? "web" : "other";
 }
 
 function coerceBoolean(value: unknown, fallback: boolean): boolean {
@@ -141,14 +136,3 @@ export function updateCompressorConfig(
         };
     });
 }
-
-/** 工具是否在压缩白名单内（组开关 + 全局开关共同裁决）。 */
-export function isToolCompressible(toolName: string): boolean {
-    const config = readConfig();
-    if (!config.enabled) return false;
-    const resolution = toolGroupOf(toolName);
-    if (resolution.group === "never") return false;
-    return config.tools[resolution.group];
-}
-
-

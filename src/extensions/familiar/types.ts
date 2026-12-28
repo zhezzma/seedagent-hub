@@ -274,9 +274,6 @@ export interface FamiliarCapabilitiesSummary {
     agentId: string;
     agentName: string;
     workspaceDir: string;
-    subagentsEnabled: boolean;
-
-    voiceCallEnabled: boolean;
     skillsCount: number;
     toolsCount: number;
 }

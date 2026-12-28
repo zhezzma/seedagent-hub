@@ -270,24 +270,22 @@ describe("context-compressor settings routes", () => {
     });
 });
 
-describe("toolGroupOf 工具组路由", () => {
-    it("powershell 归 bash 组（输出形态同命令日志）", () => {
-        expect(toolGroupOf("powershell")).toEqual({ group: "bash" });
-        expect(toolGroupOf("bash")).toEqual({ group: "bash" });
+describe("toolGroupOf", () => {
+    it("classifies built-in grep, shell and MCP names without guessing other names", () => {
+        expect(toolGroupOf("powershell")).toBe("bash");
+        expect(toolGroupOf("bash")).toBe("bash");
+        expect(toolGroupOf("grep")).toBe("grep");
+        expect(toolGroupOf("mcp__docs__search")).toBe("mcp");
+        expect(toolGroupOf("project_search")).toBe("other");
+        expect(toolGroupOf("read")).toBe("other");
+        expect(toolGroupOf("edit")).toBe("other");
+        expect(toolGroupOf("headroom_retrieve")).toBe("never");
     });
-
-    it("web_search/web_fetch 归 web 组（web_search 含 search 须在 grep 前拦截）", () => {
-        expect(toolGroupOf("web_search")).toEqual({ group: "web" });
-        expect(toolGroupOf("web_fetch")).toEqual({ group: "web" });
-    });
-
-    it("read 仍在 other 组（压了会打偏 edit 行号）", () => {
-        expect(toolGroupOf("read")).toEqual({ group: "other" });
-        expect(toolGroupOf("edit")).toEqual({ group: "other" });
-    });
-
-    it("grep 系仍归 grep 组，headroom_ 前缀永不压缩", () => {
-        expect(toolGroupOf("grep")).toEqual({ group: "grep" });
-        expect(toolGroupOf("headroom_retrieve")).toEqual({ group: "never" });
+    it("classifies actual registered web names irrespective of their spelling", () => {
+        const webTools=new Set(["article_reader","new_lookup"]);
+        expect(toolGroupOf("article_reader", webTools)).toBe("web");
+        expect(toolGroupOf("new_lookup", webTools)).toBe("web");
+        expect(toolGroupOf("web_search", webTools)).toBe("other");
+        expect(toolGroupOf("web_fetch", webTools)).toBe("other");
     });
 });

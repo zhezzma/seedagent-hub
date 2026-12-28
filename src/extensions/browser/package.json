@@ -5,6 +5,7 @@
   "description": "服务器专用浏览器：受控 Playwright Chromium、真实网页接管和独立登录授权。",
   "engines": { "seedagent": "^1.0.0" },
   "pi": {
+    "dataPolicy": { "sync": false, "backup": false },
     "credentialProtectionVersion": 2,
     "maintenanceBusy": true,
     "id": "browser",

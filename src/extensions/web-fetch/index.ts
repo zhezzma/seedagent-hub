@@ -1,7 +1,7 @@
 import { defineExtension, defineTool, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { definePlugin, type ExtensionContext } from "@seedagent/sdk";
 import { Type } from "typebox";
-import { defaultConfig, readConfig, type Credentials } from "./config.js";
+import { CONFIG_FILE, defaultConfig, readConfig, type Credentials } from "./config.js";
 import { DEFAULT_FETCH_TIMEOUT_MS, MAX_RAW_BODY_BYTES, MIN_RAW_BODY_BYTES, readBoundedBody } from "./body.js";
 import { extractTitle, htmlToTextBounded } from "./parser.js";
 import { FetchFailure, parseTarget } from "./network.js";
@@ -113,7 +113,12 @@ export function createWebFetchTool(options: { credentials?: Credentials; timeout
 }
 export { htmlToText } from "./parser.js";
 
-export const activate = definePlugin((ctx: ExtensionContext) => ({
-    extension: defineExtension({ name: "web-fetch", tools: [createWebFetchTool({ credentials: ctx.host.credentials })] }),
-    server: { mountRoutes: (app, basePath) => { app.route(basePath, createSettingsRoutes(ctx.host)); } },
-}));
+export const activate = definePlugin((ctx: ExtensionContext) => {
+    ctx.host.credentials.declareFiles([CONFIG_FILE]);
+    const fetchTool = createWebFetchTool({ credentials: ctx.host.credentials });
+    return {
+        extension: defineExtension({ name: "web-fetch", tools: [fetchTool] }),
+        contributions: { toolCapabilities: { "public-web-fetch": [fetchTool.name] } },
+        server: { mountRoutes: (app, basePath) => { app.route(basePath, createSettingsRoutes(ctx.host)); } },
+    };
+});

@@ -10,6 +10,7 @@ export function fixtureCredentials(root: string) {
         return resolve(root, match[1]!, "credential.json");
     }
     return {
+        declareFiles(paths: readonly string[]) { if (paths.length !== 1 || paths[0] !== "credentials/*/credential.json") throw new Error("Unexpected credential declaration"); },
         readJson<T=unknown>(relative: string): T | undefined {
             try { return JSON.parse(readFileSync(path(relative), "utf8")) as T; }
             catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }

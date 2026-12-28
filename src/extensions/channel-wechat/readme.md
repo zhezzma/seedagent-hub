@@ -33,7 +33,8 @@
 - `get_bot_qrcode` 改为 POST 并携带 `local_token_list`（最新优先）；登录轮询支持 `binded_redirect`（复用本地凭据，含未绑定账号）、`scaned_but_redirect`（IDC 切换轮询主机）、`need_verifycode` / `verify_code_blocked`（明确报错，配对码输入链路未实现）；
 - `base_info.bot_agent`、`iLink-App-Id` / `iLink-App-ClientVersion`（协议基线 2.4.9 编码值）请求头、uint64（message_id/msg_id/svr_id）无损 JSON 解析、`notifyStart` / `notifyStop`、getUpdates 外部中止信号与三分支响应处理（业务码错误不消费 msgs/buf）、getconfig 按用户缓存、CDN 上传重试（3 次 + 4xx 短路 + `x-error-message`）与 `upload_full_url`、入站 `media.full_url` 优先与 AES key 双格式兼容、入站媒体 100MB 上限；
 - `errcode -14` 按上游 session-guard 语义处理：暂停 1 小时后自动重试（出站 fail-fast），不销毁登录态；
-- 出站长文本按 4000 字符分片发送；peer 状态持久化在独立 SQLite（`<DATA_DIR>/extension-data/channel-wechat/state.sqlite`）。
+- 出站长文本按 4000 字符切片发送；每个 peer 的状态由扩展保存为 `<DATA_DIR>/extension-data/channel-wechat/peers/<UTF-8 十六进制 ID>/state.json`，通过宿主凭据文件接口按配置加密。
+- 不兼容旧 `state.sqlite` 及其 SQLite 附属文件，不读取、迁移或回退。旧数据存在时明确拒绝；移走旧库及附属文件后需要重新扫码登录。若需留存旧数据，可先移到数据目录外。
 
 ### 安全与创建配置
 

@@ -46,7 +46,7 @@ import {
 } from "@seedagent/sdk";
 import { SecretVault } from "./vault.js";
 import { clearLoaderFileCache, loadCredentials, readInvalidationEpoch } from "./loader.js";
-import { configureCredentialsDir, credentialsDir, credentialsStore } from "./paths.js";
+import { configureCredentialsDir, credentialsDir, credentialsStore, credentialRelativePath } from "./paths.js";
 import { createSecretVaultRoutes } from "./server-routes.js";
 
 /** 判断路径是否指向 credentials 目录下的 credential.json */
@@ -435,6 +435,7 @@ export const extension: Extension = defineExtension({
 });
 
 export function activate(ctx: ExtensionContext): ExtensionActivation {
+    ctx.host.credentials.declareFiles([credentialRelativePath("*")]);
     configureCredentialsDir(ctx.paths.dataDir, ctx.host.credentials);
     activeWarn = (message) => {
         try {

@@ -1,66 +1,62 @@
-import { chmodSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { setWechatContext } from '@/extensions/channel-wechat/ctx.js';
-import {
-    createChannelWechatStore,
-    defaultChannelWechatDbPath,
-    type ChannelWechatStore,
-} from '@/extensions/channel-wechat/store.js';
+import { dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createChannelWechatStore, type ChannelWechatStore } from '@/extensions/channel-wechat/store.js';
 
-const FAKE_DATA_DIR = join(tmpdir(), 'seedagent-wechat-data-dir');
-setWechatContext({ paths: { dataDir: FAKE_DATA_DIR } } as any);
+function fakeCredentials(dataDir: string) {
+    return {
+        declareFiles: vi.fn((_paths: readonly string[]) => {}),
+        readJson<T>(path: string): T | undefined {
+            const file = join(dataDir, path);
+            return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as T : undefined;
+        },
+        writeJson(path: string, value: unknown): void {
+            const file = join(dataDir, path);
+            mkdirSync(dirname(file), {recursive: true});
+            writeFileSync(file, JSON.stringify(value));
+        },
+    };
+}
 
-describe('channel-wechat independent SQLite store', () => {
+describe('channel-wechat independent JSON store', () => {
     let tempDir: string;
-    let dbPath: string;
+    let credentials: ReturnType<typeof fakeCredentials>;
     const openStores: ChannelWechatStore[] = [];
 
-    function openStore(customPath = dbPath): ChannelWechatStore {
-        const store = createChannelWechatStore({ dbPath: customPath, credentials: { sealValue: (_scope, raw) => raw, openValue: (_scope, raw) => raw } });
+    function openStore(): ChannelWechatStore {
+        const store = createChannelWechatStore({ dataDir: tempDir, credentials });
         openStores.push(store);
         return store;
     }
-
     beforeEach(() => {
         tempDir = mkdtempSync(join(tmpdir(), 'channel-wechat-store-'));
-        dbPath = join(tempDir, 'nested', 'state.sqlite');
+        credentials = fakeCredentials(tempDir);
     });
-
     afterEach(() => {
-        while (openStores.length > 0) {
-            openStores.pop()?.close();
-        }
+        for (const store of openStores.splice(0)) store.close();
         rmSync(tempDir, { recursive: true, force: true });
     });
 
-    it('defaultChannelWechatDbPath 落在 ctx.paths.dataDir/state.sqlite', () => {
-        expect(defaultChannelWechatDbPath()).toBe(
-            join(FAKE_DATA_DIR, 'state.sqlite'),
-        );
+    it('declares only peer files, leaves an empty store empty', async () => {
+        const store = openStore();
+        expect(credentials.declareFiles).toHaveBeenCalledWith(['peers/*/state.json']);
+        expect(await store.getState()).toEqual({});
+        expect(await store.listPeerStates()).toEqual([]);
+        expect(await store.getPeerCurrentAgent('peer-1')).toBeUndefined();
+        expect(readdirSync(tempDir)).toEqual([]);
+        mkdirSync(join(tempDir, 'peers', '61'), {recursive:true});
+        expect(await store.listPeerStates()).toEqual([]);
     });
 
-    it('自动建目录与表、启用 WAL/busy_timeout、在 POSIX 上收紧文件权限为 0600', async () => {
-        const store = openStore();
-        expect(existsSync(dbPath)).toBe(true);
-
-        if (process.platform !== 'win32') {
-            expect(statSync(dbPath).mode & 0o777).toBe(0o600);
-            expect(statSync(join(tempDir, 'nested')).mode & 0o777).toBe(0o700);
-        }
-
-        await expect(store.getState()).resolves.toEqual({});
-        await expect(store.listPeerStates()).resolves.toEqual([]);
-        await expect(store.getPeerCurrentAgent('peer-1')).resolves.toBeUndefined();
-
-        const inspectDb = new DatabaseSync(dbPath, { readOnly: true });
-        try {
-            const journalMode = inspectDb.prepare('PRAGMA journal_mode;').get() as { journal_mode: string };
-            expect(journalMode.journal_mode.toLowerCase()).toBe('wal');
-        } finally {
-            inspectDb.close();
+    it('rejects old SQLite and sidecar data without writing or reading it', () => {
+        for (const file of ['state.sqlite','state.sqlite-wal','state.sqlite-shm','state.sqlite-journal']) {
+            const path = join(tempDir, file);
+            writeFileSync(path, 'synthetic old data');
+            expect(() => openStore()).toThrow('Old WeChat SQLite data');
+            expect(readFileSync(path, 'utf8')).toBe('synthetic old data');
+            expect(credentials.declareFiles).not.toHaveBeenCalled();
+            rmSync(path);
         }
     });
 
@@ -81,7 +77,7 @@ describe('channel-wechat independent SQLite store', () => {
         await store1.clearPeerAgentSession('peer-1', 'coder');
         store1.close();
 
-        // 以全新 store 实例重开同一 SQLite 文件，验证重启恢复
+        // 以全新 store 实例重开同一 JSON 文件，验证重启恢复
         const store2 = openStore();
         await expect(store2.getPeerCurrentAgent('peer-1')).resolves.toBe('wx-a1b2c3d4');
         await expect(store2.getPeerAgentSession('peer-1', 'wx-a1b2c3d4')).resolves.toBe('sess-1');
@@ -107,47 +103,40 @@ describe('channel-wechat independent SQLite store', () => {
         expect(typeof full['peer-1']?.updatedAt).toBe('number');
     });
 
-    it('uses the host codec for every row read and write, including derived fields and rollback', async () => {
-        const sealed = new Map<string, {scope: string; raw: string}>();
-        let sequence = 0;
-        let unavailable = false;
-        const credentials = {
-            sealValue(scope: string, raw: string) {
-                if (unavailable) throw Error('synthetic credential failure');
-                const token = `encrypted-${++sequence}`;
-                sealed.set(token, {scope, raw});
-                return token;
-            },
-            openValue(scope: string, raw: string) {
-                const decoded = sealed.get(raw);
-                if (!decoded || decoded.scope !== scope) throw Error('invalid credential row');
-                return decoded.raw;
-            },
-        };
-        const store = createChannelWechatStore({ dbPath, credentials });
-        openStores.push(store);
+    it('uses the host credential interface for all reads and writes; preserves prior data on failure', async () => {
+        const store = openStore();
+        const read = vi.spyOn(credentials, 'readJson');
+        const write = vi.spyOn(credentials, 'writeJson');
         await store.savePeerLoginAccount('a', {accountId: 'bot', token: 'SYNTHETIC_SECRET', baseUrl: 'https://example.test'});
         await store.setLastSeenContextToken('a', 'SYNTHETIC_CONTEXT');
         await store.setPeerAgentSession('a', 'agent', 'session');
         await store.clearPeerAgentSession('a', 'agent');
         await store.checkAndRememberProcessedMessage('a', 'message');
+        expect(read).toHaveBeenCalledWith('peers/61/state.json');
+        expect(write).toHaveBeenCalledTimes(5);
         expect(await store.getLastSeenContextToken('a')).toBe('SYNTHETIC_CONTEXT');
         expect((await store.listPeerStates())[0]?.state.loginAccount?.token).toBe('SYNTHETIC_SECRET');
-        const inspect = new DatabaseSync(dbPath);
-        try {
-            const disk = inspect.prepare('SELECT state_json FROM peers').get() as {state_json: string};
-            expect(disk.state_json).toMatch(/^encrypted-/);
-            unavailable = true;
-            await expect(store.saveGetUpdatesBuf('a', 'cursor')).rejects.toThrow('synthetic credential failure');
-            expect(inspect.prepare('SELECT state_json FROM peers').get()).toEqual(disk);
-            inspect.prepare('UPDATE peers SET state_json=?').run('{"loginAccount":{"token":"plaintext"}}');
-            await expect(store.getState()).rejects.toThrow('invalid credential row');
-            await expect(store.setPeerCurrentAgent('a', 'agent')).rejects.toThrow('invalid credential row');
-        } finally { inspect.close(); }
+        write.mockImplementationOnce(() => { throw Error('synthetic credential failure'); });
+        await expect(store.saveGetUpdatesBuf('a', 'cursor')).rejects.toThrow('synthetic credential failure');
+        expect(await store.getGetUpdatesBuf('a')).toBeUndefined();
+        read.mockImplementationOnce(() => { throw Error('invalid credential file'); });
+        await expect(store.getState()).rejects.toThrow('invalid credential file');
+    });
+
+    it('stores opaque peer IDs independently, including case differences and path characters', async () => {
+        const store = openStore();
+        for (const id of ['A', 'a', '../somewhere', '测试']) await store.setPeerCurrentAgent(id, id);
+        expect(await store.getPeerCurrentAgent('A')).toBe('A');
+        expect(await store.getPeerCurrentAgent('a')).toBe('a');
+        expect(await store.getPeerCurrentAgent('../somewhere')).toBe('../somewhere');
+        expect(await store.getPeerCurrentAgent('测试')).toBe('测试');
+        expect(readdirSync(tempDir)).toEqual(['peers']);
+        expect(readdirSync(join(tempDir,'peers'))).toHaveLength(4);
+        expect((await store.listPeerStates()).map(x => x.peerUserId)).toEqual(['../somewhere','A','a','测试']);
     });
 
     it('checkAndRememberProcessedMessage 保留最近 100 条去重键并淘汰最旧条目', async () => {
-        const store = openStore(':memory:');
+        const store = openStore();
         for (let i = 0; i < 105; i += 1) {
             await expect(store.checkAndRememberProcessedMessage('peer-1', `k-${i}`)).resolves.toBe(false);
         }
@@ -194,19 +183,10 @@ describe('channel-wechat independent SQLite store', () => {
             baseUrl: 'https://a.example.test',
         });
 
-        // 通过 SQLite BEFORE UPDATE 触发器确定性注入写失败（不受 root 权限或平台 chmod 差异影响）
-        const saboteur = new DatabaseSync(dbPath);
-        try {
-            saboteur.exec(`
-                CREATE TRIGGER fail_peers_update
-                BEFORE UPDATE ON peers
-                BEGIN
-                    SELECT RAISE(ABORT, 'simulated disk write failure');
-                END;
-            `);
-        } finally {
-            saboteur.close();
-        }
+        // 通过 JSON BEFORE UPDATE 触发器确定性注入写失败（不受 root 权限或平台 chmod 差异影响）
+        const write = vi.spyOn(credentials, 'writeJson').mockImplementation(() => {
+            throw Error('simulated disk write failure');
+        });
 
         await expect(store.setPeerCurrentAgent('peer-1', 'agent-b')).rejects.toThrow('simulated disk write failure');
         await expect(
@@ -226,13 +206,14 @@ describe('channel-wechat independent SQLite store', () => {
         expect(stateAfterFail['peer-1']?.loginAccount?.accountId).toBe('bot-a');
         expect(stateAfterFail['peer-1']?.dedupe).toEqual([]);
 
+        write.mockRestore();
         store.close();
         const reopened = openStore();
         await expect(reopened.getPeerCurrentAgent('peer-1')).resolves.toBe('agent-a');
         expect((await reopened.getState())['peer-1']?.dedupe).toEqual([]);
     });
 
-    it('close() 幂等释放 SQLite 句柄，关闭后读写显式报错且文件可干净移除', async () => {
+    it('close() 幂等释放 JSON 句柄，关闭后读写显式报错且文件可干净移除', async () => {
         const store = openStore();
         await store.setPeerCurrentAgent('peer-1', 'agent-1');
 
@@ -245,33 +226,15 @@ describe('channel-wechat independent SQLite store', () => {
 
         // 释放后可无锁删除库文件及目录
         rmSync(tempDir, { recursive: true, force: true });
-        expect(existsSync(dbPath)).toBe(false);
+        expect(existsSync(tempDir)).toBe(false);
     });
 
-    it('外部放宽权限或重建伴生文件（inode 变化）后，下次事务写入自动重新收紧为 0600', async () => {
-        if (process.platform === 'win32') return;
-        const store = openStore();
-        await store.setPeerCurrentAgent('peer-1', 'agent-1');
-        expect(statSync(dbPath).mode & 0o777).toBe(0o600);
-
-        // 1) 同 inode 权限被外部放宽为 0644 → 下次写入重新收紧为 0600
-        chmodSync(dbPath, 0o644);
-        expect(statSync(dbPath).mode & 0o777).toBe(0o644);
-        await store.setPeerCurrentAgent('peer-1', 'agent-2');
-        expect(statSync(dbPath).mode & 0o777).toBe(0o600);
-
-        // 2) 若存在 -wal，放宽其权限并验证重收紧；即使外部用新文件替换也能按 inode/mode 捕获
-        const walPath = `${dbPath}-wal`;
-        if (existsSync(walPath)) {
-            chmodSync(walPath, 0o644);
-            await store.setPeerCurrentAgent('peer-1', 'agent-3');
-            expect(statSync(walPath).mode & 0o777).toBe(0o600);
-        } else {
-            // 无 -wal 时放一个新伴生文件模拟外部创建
-            writeFileSync(walPath, '');
-            chmodSync(walPath, 0o644);
-            await store.setPeerCurrentAgent('peer-1', 'agent-3');
-            expect(statSync(walPath).mode & 0o777).toBe(0o600);
-        }
+    it('overlapping calls in one process keep all fields and dedupe exactly once', async () => {
+        const first = openStore(), second = openStore();
+        await Promise.all([first.setPeerCurrentAgent('peer', 'agent'), second.saveGetUpdatesBuf('peer', 'cursor'), first.setLastSeenContextToken('peer','context')]);
+        expect(await second.getPeerCurrentAgent('peer')).toBe('agent');
+        expect(await first.getGetUpdatesBuf('peer')).toBe('cursor');
+        expect(await second.getLastSeenContextToken('peer')).toBe('context');
+        expect(await Promise.all([first.checkAndRememberProcessedMessage('peer','one'),second.checkAndRememberProcessedMessage('peer','one')])).toEqual([false,true]);
     });
 });

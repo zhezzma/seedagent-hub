@@ -38,7 +38,9 @@ describe("web-search extension (real local provider HTTP fixture)", () => {
     beforeEach(async () => {
         root = mkdtempSync(join(tmpdir(), "web-search-test-"));
         ctx = createMockExtensionContext({ id: "web-search", dataRoot: root });
+        const declare=vi.spyOn(ctx.host.credentials,"declareFiles");
         const activation = activate(ctx);
+        expect(declare).toHaveBeenCalledExactlyOnceWith(["config.json"]);
         expect(activation.extension?.name).toBe("web-search");
         expect(activation.extension?.tools?.map(tool => tool.name)).toEqual(["web_search"]);
         expect(activation.contributions?.toolCapabilities?.["public-web-search"]).toEqual(["web_search"]);

@@ -41,9 +41,9 @@ const savedSnapshot = ref("");
 
 const toolToggles = computed(() => [
     { key: "bash" as const, model: bash, label: tr("压缩 bash 输出（日志/构建/测试）", "Compress bash output (logs/build/test)") },
-    { key: "grep" as const, model: grep, label: tr("压缩 grep / 搜索结果", "Compress grep / search results") },
+    { key: "grep" as const, model: grep, label: tr("压缩 grep 搜索结果", "Compress grep results") },
     { key: "mcp" as const, model: mcp, label: tr("压缩 MCP 工具输出（JSON）", "Compress MCP tool output (JSON)") },
-    { key: "web" as const, model: web, label: tr("压缩 web 工具输出（web_search / web_fetch）", "Compress web tool output (web_search / web_fetch)") },
+    { key: "web" as const, model: web, label: tr("压缩网页搜索和读取结果", "Compress web search and fetch results") },
     { key: "other" as const, model: other, label: tr("压缩其他工具输出（保守，默认关）", "Compress other tool output (conservative, off by default)") },
 ]);
 

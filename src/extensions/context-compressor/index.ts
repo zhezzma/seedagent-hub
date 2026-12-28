@@ -37,7 +37,7 @@ import {
 import { configureCcrStore, purgeAll, storeOriginal } from "./ccr-store.js";
 import {
     configureCompressorConfig,
-    isToolCompressible,
+    toolGroupOf,
     MIN_CHARS,
     OBSERVATION_MIN_BYTES,
     readConfig,
@@ -146,14 +146,32 @@ async function afterTool(
     context?: Context,
 ): Promise<ToolExecutionResult | undefined> {
     try {
-        if (!isToolCompressible(call.name)) return undefined;
+        const config = readConfig();
+        if (!config.enabled) return undefined;
         // 错误结果不压：错误信息本身就是高价值短文本
         if (result.isError === true) return undefined;
 
         const text = joinTextOutput(result.output);
         if (text === undefined || text.length < MIN_CHARS) return undefined;
 
-        const outcome = compressViaRouter(call.name, text);
+        let group = toolGroupOf(call.name);
+        if (group === "other" && configuredCtx && api && context) {
+            const [agentId, agent] = await Promise.all([
+                configuredCtx.sessions.readAgentId(api, context),
+                api.agent(context),
+            ]);
+            if (agentId && agent.extensions) {
+                const opts = { agentId, availableToolNames: new Set(agent.tools.map(tool => tool.name)), selectedExtensions: agent.extensions };
+                const contracts = configuredCtx.host.contracts;
+                const webTools = new Set([
+                    ...contracts.toolsForCapability("public-web-search", opts),
+                    ...contracts.toolsForCapability("public-web-fetch", opts),
+                ]);
+                group = toolGroupOf(call.name, webTools);
+            }
+        }
+        if (group === "never" || !config.tools[group]) return undefined;
+        const outcome = compressViaRouter(group, text);
         if (outcome) {
             const hash = await storeOriginal(text, { toolName: call.name, kind: outcome.kind });
             if (hash === undefined) return undefined;

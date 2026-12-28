@@ -4,6 +4,7 @@ import { writeFileAtomicSync } from "../../../src/shared/atomic-write.js";
 
 export function fixtureCredentials(file: string) {
     return {
+        declareFiles(paths: readonly string[]) { if (paths.length !== 1 || paths[0] !== "key-rotator.json") throw new Error("Unexpected credential declaration"); },
         readJson<T=unknown>(relative: string): T | undefined {
             if (relative !== "key-rotator.json") throw new Error("Unexpected fixture path");
             try { return JSON.parse(readFileSync(file, "utf8")) as T; }

@@ -1,6 +1,5 @@
-import { chmodSync, mkdirSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { lstatSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { getWechatContext } from './ctx.js';
 import type { ExtensionContext } from '@seedagent/sdk';
 import type {
@@ -9,14 +8,10 @@ import type {
     ChannelWechatState,
 } from './types.js';
 
-export const CHANNEL_WECHAT_EXTENSION_ID = 'channel-wechat';
-export const CHANNEL_WECHAT_DB_FILENAME = 'state.sqlite';
-
 export interface ChannelWechatStoreOptions {
-    /** 自定义 SQLite 路径（如临时目录路径或 `:memory:`）；默认落 `<DATA_DIR>/extension-data/channel-wechat/state.sqlite`。 */
-    dbPath?: string;
-    /** Test injection; production always uses the host credential codec. */
-    credentials?: Pick<ExtensionContext['host']['credentials'], 'sealValue' | 'openValue'>;
+    dataDir?: string;
+    /** Test injection; production always uses the host credential storage. */
+    credentials?: Pick<ExtensionContext['host']['credentials'], 'declareFiles' | 'readJson' | 'writeJson'>;
 }
 
 export interface ChannelWechatStore {
@@ -36,10 +31,6 @@ export interface ChannelWechatStore {
     close(): void;
 }
 
-export function defaultChannelWechatDbPath(): string {
-    return join(getWechatContext().paths.dataDir, CHANNEL_WECHAT_DB_FILENAME);
-}
-
 function createEmptyPeerState(): ChannelWechatPeerState {
     return {
         loginAccount: undefined,
@@ -51,10 +42,9 @@ function createEmptyPeerState(): ChannelWechatPeerState {
     };
 }
 
-function parsePeerState(rawJson: string): ChannelWechatPeerState {
-    const parsed: unknown = JSON.parse(rawJson);
+function parsePeerState(parsed: unknown): ChannelWechatPeerState {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('Corrupted channel-wechat peer state row: expected JSON object');
+        throw new Error('Corrupted channel-wechat peer state: expected JSON object');
     }
     const record = parsed as Record<string, unknown>;
     const peer = createEmptyPeerState();
@@ -89,153 +79,84 @@ function parsePeerState(rawJson: string): ChannelWechatPeerState {
     return peer;
 }
 
-function tightenDbPermissions(dbPath: string, tightenedFiles: Map<string, number>): void {
-    if (process.platform === 'win32') return;
-    if (dbPath === ':memory:' || dbPath.startsWith('file::memory:')) return;
-    for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
-        let st: ReturnType<typeof statSync>;
-        try {
-            st = statSync(file);
-        } catch (error) {
-            if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
-            throw error;
-        }
-        if (tightenedFiles.get(file) !== st.ino || (st.mode & 0o777) !== 0o600) {
-            try {
-                chmodSync(file, 0o600);
-            } catch (error) {
-                if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
-                throw error;
-            }
-            tightenedFiles.set(file, st.ino);
-        }
+// Encode opaque peer IDs reversibly without case or path ambiguities.
+function peerFile(peerUserId: string): string {
+    const hex = Buffer.from(peerUserId, 'utf8').toString('hex');
+    if (!hex || hex.length > 240 || Buffer.from(hex, 'hex').toString('utf8') !== peerUserId) {
+        throw new Error('Invalid WeChat peer ID');
     }
+    return `peers/${hex}/state.json`;
 }
 
-function openDatabase(dbPath: string, tightenedFiles: Map<string, number>): DatabaseSync {
-    const isMemory = dbPath === ':memory:' || dbPath.startsWith('file::memory:');
-    if (!isMemory) {
-        mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
-    }
-    const db = new DatabaseSync(dbPath);
-    try {
-        db.exec('PRAGMA journal_mode = WAL;');
-        db.exec('PRAGMA busy_timeout = 5000;');
-        db.exec(`
-            CREATE TABLE IF NOT EXISTS peers (
-                peer_user_id TEXT PRIMARY KEY,
-                state_json TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-        `);
-        tightenDbPermissions(dbPath, tightenedFiles);
-        return db;
-    } catch (error) {
-        try {
-            db.close();
-        } catch {
-            // 保留初始化原始错误
-        }
-        throw error;
-    }
+function isMissing(error: unknown): boolean {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT';
 }
 
-/**
- * channel-wechat 独立 SQLite 状态存储（`extension-data/channel-wechat/state.sqlite`）。
- *
- * 所有读写直通 SQLite 事务，单一真相，无跨 Agent 分片扫描与写失败内存降级 fallback。
- */
 export function createChannelWechatStore(options?: ChannelWechatStoreOptions): ChannelWechatStore {
-    const dbPath = options?.dbPath ?? defaultChannelWechatDbPath();
+    const dataDir = options?.dataDir ?? getWechatContext().paths.dataDir;
     const credentials = options?.credentials ?? getWechatContext().host.credentials;
-    const tightenedFiles = new Map<string, number>();
-    const db = openDatabase(dbPath, tightenedFiles);
+    // No migration or fallback: existing SQLite needs explicit user action.
+    for (const name of ['state.sqlite', 'state.sqlite-wal', 'state.sqlite-shm', 'state.sqlite-journal']) {
+        try {
+            lstatSync(join(dataDir, name));
+            throw new Error('Old WeChat SQLite data is not supported; retain it outside the data directory before signing in again');
+        } catch (error) {
+            if (!isMissing(error)) throw error;
+        }
+    }
+    credentials.declareFiles(['peers/*/state.json']);
     let closed = false;
 
-    const selectAllStmt = db.prepare(
-        'SELECT peer_user_id, state_json FROM peers ORDER BY peer_user_id ASC',
-    );
-    const selectOneStmt = db.prepare(
-        'SELECT state_json FROM peers WHERE peer_user_id = ?',
-    );
-    const upsertStmt = db.prepare(`
-        INSERT INTO peers (peer_user_id, state_json, updated_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(peer_user_id) DO UPDATE SET
-            state_json = excluded.state_json,
-            updated_at = excluded.updated_at
-    `);
-
     function assertOpen(): void {
-        if (closed) {
-            throw new Error('ChannelWechatStore is closed');
-        }
+        if (closed) throw new Error('ChannelWechatStore is closed');
     }
 
     function readPeerRow(peerUserId: string): ChannelWechatPeerState | undefined {
         assertOpen();
-        const row = selectOneStmt.get(peerUserId) as { state_json: string } | undefined;
-        return row ? decodePeer(peerUserId, row.state_json) : undefined;
-    }
-
-    function decodePeer(peerUserId: string, raw: string): ChannelWechatPeerState {
-        return parsePeerState(credentials.openValue(`peer/${peerUserId}`, raw));
+        const value = credentials.readJson(peerFile(peerUserId));
+        return value === undefined ? undefined : parsePeerState(value);
     }
 
     function persistPeer(peerUserId: string, peer: ChannelWechatPeerState): void {
-        const raw = credentials.sealValue(`peer/${peerUserId}`, JSON.stringify(peer));
-        upsertStmt.run(peerUserId, raw, peer.updatedAt!);
+        peer.updatedAt = Math.max(Date.now(), (peer.updatedAt ?? 0) + 1);
+        credentials.writeJson(peerFile(peerUserId), peer);
     }
 
-    function runInTransaction<T>(fn: () => T): T {
+    // Both SDK calls are synchronous, and writes use the host atomic writer.
+    // The service's exclusive data-directory lifetime lock covers other processes.
+    function mutatePeer(peerUserId: string, mutate: (peer: ChannelWechatPeerState) => void): void {
+        const peer = readPeerRow(peerUserId) ?? createEmptyPeerState();
+        mutate(peer);
+        persistPeer(peerUserId, peer);
+    }
+
+    function listPeers(): Array<{ peerUserId: string; state: ChannelWechatPeerState }> {
         assertOpen();
-        db.exec('BEGIN IMMEDIATE');
+        const dir = join(dataDir, 'peers');
+        let names: string[];
         try {
-            const result = fn();
-            db.exec('COMMIT');
-            // 首次写入或外部重建可能新生成 -wal/-shm 伴生文件（含 bot token），确保权限同样收紧为 0600；
-            // tightenedFiles 记录各文件 inode，仅在 ino 变化或 mode !== 0o600 时才 chmodSync，避免高频写权限调用。
-            tightenDbPermissions(dbPath, tightenedFiles);
-            return result;
+            const st = lstatSync(dir);
+            if (!st.isDirectory() || st.isSymbolicLink()) throw new Error('Invalid WeChat peer directory');
+            names = readdirSync(dir);
         } catch (error) {
-            try {
-                db.exec('ROLLBACK');
-            } catch {
-                // 事务未激活（如 BEGIN IMMEDIATE 阶段失败）时保留原始错误
-            }
+            if (isMissing(error)) return [];
             throw error;
         }
-    }
-
-    function mutatePeer(
-        peerUserId: string,
-        mutate: (peer: ChannelWechatPeerState) => void,
-    ): void {
-        runInTransaction(() => {
-            const peer = readPeerRow(peerUserId) ?? createEmptyPeerState();
-            mutate(peer);
-            peer.updatedAt = Math.max(Date.now(), (peer.updatedAt ?? 0) + 1);
-            persistPeer(peerUserId, peer);
+        return names.filter(name => /^[0-9a-f]+$/.test(name)).sort().flatMap(name => {
+            const peerUserId = Buffer.from(name, 'hex').toString('utf8');
+            if (peerFile(peerUserId) !== `peers/${name}/state.json`) throw new Error('Invalid WeChat peer file');
+            const state = readPeerRow(peerUserId);
+            // A failed first write may have created the directory but no committed JSON.
+            return state === undefined ? [] : [{ peerUserId, state }];
         });
     }
 
     return {
         async getState(): Promise<ChannelWechatState> {
-            assertOpen();
-            const rows = selectAllStmt.all() as Array<{ peer_user_id: string; state_json: string }>;
-            const state: ChannelWechatState = {};
-            for (const row of rows) {
-                state[row.peer_user_id] = decodePeer(row.peer_user_id, row.state_json);
-            }
-            return state;
+            return Object.fromEntries(listPeers().map(({peerUserId, state}) => [peerUserId, state]));
         },
         async listPeerStates(): Promise<Array<{ peerUserId: string; state: ChannelWechatPeerState }>> {
-            assertOpen();
-            const rows = selectAllStmt.all() as Array<{ peer_user_id: string; state_json: string }>;
-            return rows.map((row) => ({
-                peerUserId: row.peer_user_id,
-                state: decodePeer(row.peer_user_id, row.state_json),
-            }));
+            return listPeers();
         },
         async savePeerLoginAccount(peerUserId: string, account: ChannelWechatLoginAccount): Promise<void> {
             mutatePeer(peerUserId, (peer) => {
@@ -259,13 +180,10 @@ export function createChannelWechatStore(options?: ChannelWechatStoreOptions): C
             return readPeerRow(peerUserId)?.peerAgentSessions[agentId];
         },
         async clearPeerAgentSession(peerUserId: string, agentId: string): Promise<void> {
-            runInTransaction(() => {
-                const peer = readPeerRow(peerUserId);
-                if (!peer || !(agentId in peer.peerAgentSessions)) return;
-                delete peer.peerAgentSessions[agentId];
-                peer.updatedAt = Math.max(Date.now(), (peer.updatedAt ?? 0) + 1);
-                persistPeer(peerUserId, peer);
-            });
+            const peer = readPeerRow(peerUserId);
+            if (!peer || !Object.hasOwn(peer.peerAgentSessions, agentId)) return;
+            delete peer.peerAgentSessions[agentId];
+            persistPeer(peerUserId, peer);
         },
         async setLastSeenContextToken(peerUserId: string, token: string): Promise<void> {
             mutatePeer(peerUserId, (peer) => {
@@ -284,19 +202,15 @@ export function createChannelWechatStore(options?: ChannelWechatStoreOptions): C
             return readPeerRow(peerUserId)?.getUpdatesBuf;
         },
         async checkAndRememberProcessedMessage(peerUserId: string, dedupeKey: string): Promise<boolean> {
-            return runInTransaction(() => {
-                const peer = readPeerRow(peerUserId) ?? createEmptyPeerState();
-                if (peer.dedupe.includes(dedupeKey)) return true;
-                peer.dedupe = [...peer.dedupe, dedupeKey].slice(-100);
-                peer.updatedAt = Math.max(Date.now(), (peer.updatedAt ?? 0) + 1);
-                persistPeer(peerUserId, peer);
-                return false;
-            });
+            const peer = readPeerRow(peerUserId) ?? createEmptyPeerState();
+            if (peer.dedupe.includes(dedupeKey)) return true;
+            peer.dedupe = [...peer.dedupe, dedupeKey].slice(-100);
+            persistPeer(peerUserId, peer);
+            return false;
         },
         close(): void {
             if (closed) return;
             closed = true;
-            db.close();
         },
     };
 }

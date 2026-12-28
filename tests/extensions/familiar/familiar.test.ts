@@ -139,11 +139,6 @@ function createTestHarness(): HarnessState {
             isExtensionDisabled: () => false,
             getSkills: async () => [{ name: "s1", description: "d", filePath: "/s1", content: "" }],
             getTools: async () => [{ name: "bash" }, { name: "read" }],
-            getExtensionCatalogGlobal: () => [
-                { id: "subagents", name: "subagents", version: "1.0.0", source: "official", dirPath: "", tags: [], views: [], hasEntry: true },
-                { id: "scheduler", name: "scheduler", version: "1.0.0", source: "official", dirPath: "", tags: [], views: [], hasEntry: true },
-                { id: "voice-call", name: "voice-call", version: "1.0.0", source: "official", dirPath: "", tags: [], views: [], hasEntry: true },
-            ],
         },
         sessions: {
             new: async (agentId: string) => {
@@ -858,7 +853,13 @@ describe("familiar extension — 独立存储、隐藏原生会话与换绑隔�
 
         const stateRes = await app.request(path + "/state");
         expect(stateRes.status).toBe(200);
-        expect((await stateRes.json()).payload.config.memoryModel).toEqual({ provider: "alpha", modelId: "a-mini" });
+        const state = (await stateRes.json()).payload;
+        expect(state.config.memoryModel).toEqual({ provider: "alpha", modelId: "a-mini" });
+        expect(state.capabilities).toEqual({
+            agentId: "main", agentName: h.ctx.agents.getDisplayName("main"),
+            workspaceDir: h.ctx.paths.resolveWorkspaceDir(h.ctx.agents.load("main")),
+            skillsCount: 1, toolsCount: 2,
+        });
 
         // 非法值被拒绝（控制字符 / 缺字段 / provider 含斜杠 / 超长）
         for (const bad of [

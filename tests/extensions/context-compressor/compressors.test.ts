@@ -167,7 +167,7 @@ describe("compressSearch", () => {
 
 describe("compressViaRouter", () => {
     it("JSON 文本路由到 json 压缩器", () => {
-        const outcome = compressViaRouter("mcp_search", bigJsonArray(80, 40));
+        const outcome = compressViaRouter("mcp", bigJsonArray(80, 40));
         expect(outcome).toBeDefined();
         expect(outcome!.kind).toBe("json");
     });
@@ -190,9 +190,9 @@ describe("compressViaRouter", () => {
         expect(outcome!.kind).toBe("search");
     });
 
-    it("web_search 输出复用 toolGroupOf 排除 grep 组，走 log 压缩器而非 search", () => {
+    it("web 分类走 log 压缩器而非 search", () => {
         const lines = Array.from({ length: 600 }, (_, i) => `Result ${i}: web snippet ${"x".repeat(30)}`);
-        const outcome = compressViaRouter("web_search", lines.join("\n"));
+        const outcome = compressViaRouter("web", lines.join("\n"));
         expect(outcome).toBeDefined();
         expect(outcome!.kind).toBe("log");
     });
@@ -201,7 +201,7 @@ describe("compressViaRouter", () => {
         // 25 条极小条目：折叠摘要比原文还大，ratio 红线必须拦下
         const tiny = JSON.stringify(Array.from({ length: 25 }, (_, i) => ({ id: i })));
         expect(tiny.length).toBeGreaterThan(0);
-        const outcome = compressViaRouter("mcp_list", tiny);
+        const outcome = compressViaRouter("mcp", tiny);
         expect(outcome).toBeUndefined();
     });
 
@@ -211,7 +211,7 @@ describe("compressViaRouter", () => {
 
     it("防重入：已含 headroom 系标记的文本直接放行", () => {
         const marked = `${bigJsonArray(80, 40)}\n\n[headroom:v2] 已压缩 hash=a1b2c3d4e5f60718`;
-        expect(compressViaRouter("mcp_search", marked)).toBeUndefined();
+        expect(compressViaRouter("mcp", marked)).toBeUndefined();
         expect(compressViaRouter("bash", "log\n[headroom] 旧版标记 hash=a1b2c3d4e5f60718")).toBeUndefined();
         expect(compressViaRouter("bash", "[headroom:receipt]\nschema=x")).toBeUndefined();
     });

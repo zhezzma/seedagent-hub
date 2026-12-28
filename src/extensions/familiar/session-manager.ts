@@ -327,9 +327,6 @@ export async function buildCapabilitiesSummary(
     if (!agentId || !ctx.agents.has(agentId)) return undefined;
     try {
         const cfg = ctx.agents.load(agentId);
-        const catalog = ctx.agents.getExtensionCatalogGlobal();
-        const isExtActive = (id: string) =>
-            catalog.some((e) => e.id === id) && !ctx.agents.isExtensionDisabled(id, agentId);
         const [skills, tools] = await Promise.all([
             ctx.agents.getSkills(agentId).catch(() => []),
             ctx.agents.getTools(agentId).catch(() => []),
@@ -338,9 +335,6 @@ export async function buildCapabilitiesSummary(
             agentId,
             agentName: ctx.agents.getDisplayName(agentId) || agentId,
             workspaceDir: ctx.paths.resolveWorkspaceDir(cfg),
-            subagentsEnabled: isExtActive("subagents"),
-
-            voiceCallEnabled: isExtActive("voice-call"),
             skillsCount: skills.length,
             toolsCount: tools.length,
         };
