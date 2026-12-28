@@ -16,14 +16,18 @@ export interface Task extends Scope {id:string;branchId:number;generation:string
 export type Principal = HostAuthPrincipal;
 export type RequestState="pending"|"claimed"|"intent"|"completed"|"cancelled"|"expired"|"stale"|"uncertain";
 export type Outcome="completed"|"cancelled"|"expired"|"stale"|"uncertain";
-export interface FormProof {challenge:string;origin:string;tabId:string;epoch:number;expiresAt:number}
-export interface LoginRequest {id:string;taskId:string;sessionId:string;agentId:string;branchId:number;nativeTaskId:number;generation:string;tabId:string;epoch:number;origin:string;challenge?:string;mode:"manual"|"login";state:RequestState;revision:number;expiresAt:number;claimId?:string;claimedBy?:string;delivery?:"pending"|"sent"|"closed"|"failed";deliveryAttempts?:number;terminalRevision?:number}
+export type LoginFields="username"|"password"|"both";
+export type LoginTarget={tabId:string;epoch:number;usernameRef:string;passwordRef?:string}|{tabId:string;epoch:number;usernameRef?:string;passwordRef:string};
+export const LOGIN_FIELD_REASONS=["missing_ref","duplicate_ref","wrong_type","unavailable","different_form","one_time_code","new_password"] as const;
+export interface LoginFieldIssue {field?:"username"|"password";reason:typeof LOGIN_FIELD_REASONS[number]}
+export interface FormProof {challenge:string;origin:string;tabId:string;epoch:number;originEpoch:number;expiresAt:number;fields:LoginFields;automatic:boolean}
+export interface LoginRequest {id:string;taskId:string;sessionId:string;agentId:string;branchId:number;nativeTaskId:number;generation:string;tabId:string;epoch:number;origin:string;challenge?:string;fields?:LoginFields;automatic?:boolean;originEpoch?:number;mode:"manual"|"login";state:RequestState;revision:number;expiresAt:number;claimId?:string;claimedBy?:string;delivery?:"pending"|"sent"|"closed"|"failed";deliveryAttempts?:number;terminalRevision?:number}
 export interface Account {id:string;profileId:string;origin:string;label:string;username:string;password:string;auto:boolean}
 export interface Frame {bytes:Buffer;generation:string;tabId:string;viewport:Viewport}
-export interface WorkerSnapshot {tabId:string;epoch:number;origin:string;title:string;elements:Array<{ref:string;role:string;text:string;secret?:true;filled?:boolean}>}
+export interface WorkerSnapshot {tabId:string;epoch:number;origin:string;title:string;text:string;loginTargets?:{usernameRefs:string[];passwordRefs:string[]};elements:Array<{ref:string;role:string;text:string;secret?:true;filled?:boolean;type?:string;name?:string;label?:string;placeholder?:string;autocomplete?:string}>}
 export interface WorkerResult {tabs:Tab[];tabId?:string;viewport:Viewport;credentialFocus?:boolean;editTarget?:string|null}
 export interface BrowserDriver { call<T>(operation:string,args?:Record<string,unknown>,timeout?:number):Promise<T>; close():Promise<void>; readonly pid?:number; readonly startTime:number; health():boolean; rssMb():Promise<number|null> }
-export class BrowserError extends Error { constructor(message:string,readonly status=400,readonly code?:string){super(message);this.name="BrowserError"} }
+export class BrowserError extends Error { constructor(message:string,readonly status=400,readonly code?:string,readonly loginFieldIssue?:LoginFieldIssue){super(message);this.name="BrowserError"} }
 export const principalKey=(p:Principal)=>p.kind==="owner"?"owner":"device:"+p.id;
 export function scoped(scope:GrantScope,target:Scope):boolean {return scope.all===true||Boolean((scope.taskId||scope.agentId||scope.profileId)&&(!scope.taskId||scope.taskId===target.taskId)&&(!scope.agentId||scope.agentId===target.agentId)&&(!scope.profileId||scope.profileId===target.profileId))}
 export function permitted(grants:readonly Grant[],principal:Principal,permission:Permission,target:Scope,now=Date.now()):boolean {

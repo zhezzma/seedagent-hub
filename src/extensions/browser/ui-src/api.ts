@@ -1,4 +1,5 @@
 import type { ExtensionHostContext } from "@seedagent/sdk/ui";
+import type { LoginFields } from "../types";
 import { onBeforeUnmount, onMounted, ref, watch, type Ref } from "vue";
 
 export type NetworkDenial = { host:string; reason:string; at:number };
@@ -12,7 +13,7 @@ export type Task = {
 };
 export type PendingLogin = {
     id:string;taskId:string;sessionId?:string;state:string;origin?:string;revision:number;
-    expiresAt:number;canClaim:boolean;claimId?:string;mode?:"manual"|"login";control?:"agent"|"human";canFillOnce?:boolean;canSave?:boolean;canUseSaved?:boolean; savedAccounts?:{id:string;label:string;usernameMasked:string}[];
+    expiresAt:number;canClaim:boolean;claimId?:string;mode?:"manual"|"login";fields?:LoginFields;control?:"agent"|"human";canFillOnce?:boolean;canSave?:boolean;canUseSaved?:boolean;canResumePassword?:boolean; savedAccounts?:{id:string;label:string;usernameMasked:string}[];
 };
 export type Status = {
     vendor:{installed:boolean;version?:string;chromiumRevision?:string;installing:boolean;checking:boolean;statusText:string;installButtonLabel:string;latest?:string};

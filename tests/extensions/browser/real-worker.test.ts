@@ -13,7 +13,7 @@ import {encodeSessionId,type ExtensionContext} from "@seedagent/sdk";
 import {BrowserManager} from "../../../src/extensions/browser/manager.js";
 import {BrowserLogin} from "../../../src/extensions/browser/login.js";
 import {createBrowserTool} from "../../../src/extensions/browser/tool.js";
-import {DEFAULT_SETTINGS,type Scope,type OriginGrant,type Task,type Settings,type WorkerResult} from "../../../src/extensions/browser/types.js";
+import {DEFAULT_SETTINGS,type Scope,type OriginGrant,type Task,type Settings,type WorkerResult,type WorkerSnapshot,type FormProof} from "../../../src/extensions/browser/types.js";
 const pexec=promisify(execFile);
 const executable=process.env.SEED_BROWSER_TEST_EXECUTABLE;
 const packagePath=process.env.SEED_BROWSER_TEST_PLAYWRIGHT;
@@ -179,7 +179,16 @@ describe.runIf(enabled)("real dedicated browser worker",()=>{
   inner.on("connection",s=>s.on("error",()=>s.destroy()));
   await new Promise<void>(r=>inner.listen(0,"127.0.0.1",r));const a=inner.address();if(!a||typeof a==="string")throw Error("listen");
   const innerOrigin="http://127.0.0.1:"+a.port;
-  const outer=createServer((_req,res)=>{outerRequests++;if(_req.url==="/filled"){filled=true;res.end("ok");return}if(_req.url==="/submit"){submitted++;res.end("ok");return}if(_req.url==="/login"){res.setHeader("content-type","text/html");res.end('<form method="post" action="/submit"><input type="text" autocomplete="username"><input type="password" oninput="fetch(&quot;/filled&quot;)"><input type="submit" value="Sign in"></form>');return}if(_req.url?.startsWith("/input?")){outerInput=new URL(_req.url,origin).searchParams.get("v")??"";res.end("ok");return}res.setHeader("content-type","text/html");res.end('<html><body style="margin:0"><div>Visible fixture text</div><input style="position:absolute;left:30px;top:35px;width:225px;height:40px" oninput="fetch(&quot;/input?v=&quot;+encodeURIComponent(this.value))"><div style="display:none">Hidden fixture token</div><div style="opacity:0">Transparent fixture token</div><iframe style="position:absolute;left:100px;top:100px;width:500px;height:300px;border:0" src="'+innerOrigin+'"></iframe></body></html>')});
+  const pages:Record<string,string>={
+   "/identifier":'<h1>Sign in</h1><label for="account">Email address or phone<span hidden>Hidden label token</span></label><input id="account" name="identifier" type="email"><input name="search"><button>Next</button>',
+   "/invalid-policy":'<form method="post" action="/submit"><input type="password"><button>Sign in</button></form>',
+   "/split-label":'<form><label for="reflected"><span>synthetic-</span><span>local-only</span></label><input id="reflected" type="password" name="single"><span id="part-one">synthetic-</span><span id="part-two">local-only</span><input type="password" name="multiple" aria-labelledby="part-one part-two"></form>',
+   "/static-login":'<form method="post" action="/submit"><input type="text" autocomplete="username"><input type="password"><input type="submit" value="Sign in"></form>',
+   "/password":'<form method="post" action="/submit"><input type="password" name="chosen" autocomplete="current-password"><input type="password" name="reset" autocomplete="new-password"><button type="button" onclick="this.form.action=&quot;http://invalid.example/&quot;">Change</button></form>',
+   "/override":'<form method="post" action="/submit"><input type="password"><button formaction="http://invalid.example/">Sign in</button></form>',
+   "/saved-password":'<main><a href="/identifier" aria-label="Selected account; switch account">synthetic-id@example.invalid</a><div hidden>wrong-id@example.invalid</div><input type="password" name="Passwd" autocomplete="current-password webauthn" oninput="fetch(&quot;/filled&quot;)"><label><input type="checkbox">Show password</label><input type="text" name="otp" autocomplete="one-time-code"><input type="password" name="disabled" disabled><input type="password" name="readonly" readonly></main>',
+  };
+  const outer=createServer((_req,res)=>{outerRequests++;const html=pages[_req.url??""];if(html){res.setHeader("content-type","text/html");if(_req.url==="/static-login")res.setHeader("Content-Security-Policy","script-src 'none'; frame-src 'none'; object-src 'none'");if(_req.url==="/invalid-policy")res.setHeader("Content-Security-Policy","script-src\u00a0'none'; frame-src 'none'; object-src 'none'");res.end(html);return}if(_req.url==="/filled"){filled=true;res.end("ok");return}if(_req.url==="/submit"){submitted++;res.end("ok");return}if(_req.url==="/login"){res.setHeader("content-type","text/html");res.end('<form method="post" action="/submit"><input type="text" autocomplete="username"><input type="password" oninput="fetch(&quot;/filled&quot;)"><input type="submit" value="Sign in"></form>');return}if(_req.url?.startsWith("/input?")){outerInput=new URL(_req.url,origin).searchParams.get("v")??"";res.end("ok");return}res.setHeader("content-type","text/html");res.end('<html><body style="margin:0"><div>Visible fixture text</div><input style="position:absolute;left:30px;top:35px;width:225px;height:40px" oninput="fetch(&quot;/input?v=&quot;+encodeURIComponent(this.value))"><div style="display:none">Hidden fixture token</div><div style="opacity:0">Transparent fixture token</div><iframe style="position:absolute;left:100px;top:100px;width:500px;height:300px;border:0" src="'+innerOrigin+'"></iframe></body></html>')});
   outer.on("connection",s=>s.on("error",()=>s.destroy()));
   await new Promise<void>(r=>outer.listen(0,"127.0.0.1",r));const b=outer.address();if(!b||typeof b==="string")throw Error("listen");
   const origin="http://127.0.0.1:"+b.port;
@@ -237,6 +246,8 @@ describe.runIf(enabled)("real dedicated browser worker",()=>{
    type FormSnapshot={tabId:string;epoch:number;elements:{role:string;ref:string;secret?:boolean;filled?:boolean}[]};
    const ordinary=await driver.call<FormSnapshot>("snapshot",{credentials:false});
    expect(ordinary.elements.filter(e=>e.role==="input")).toHaveLength(1);
+   const trusted=await driver.call<FormSnapshot>("snapshot",{credentials:false,credentialTargets:true});
+   expect(trusted.elements.filter(e=>e.secret)).toHaveLength(1);
    const form=await driver.call<FormSnapshot>("snapshot",{credentials:true});
    const user=form.elements.find(e=>e.role==="input"&&!e.secret),pwd=form.elements.find(e=>e.secret);
    expect.soft(pwd).toBeDefined();expect(user).toBeDefined();
@@ -249,11 +260,15 @@ describe.runIf(enabled)("real dedicated browser worker",()=>{
    const projection=JSON.stringify(await driver.call("snapshot",{credentials:true}));
    expect(projection).not.toContain("synthetic-direct-only");expect(projection).not.toContain("fixture-user");
    await driver.call("navigate",{action:"goto",url:origin+"/login"});filled=false;
-   const beforeFill=await driver.call<FormSnapshot>("snapshot");
+   const beforeFill=await driver.call<FormSnapshot>("snapshot",{credentialTargets:true});
    const oldSubmit=beforeFill.elements.find(e=>e.role==="button");expect(oldSubmit).toBeDefined();
-   const challenge=await driver.call<{challenge:string}>("detectForm",{allowLoopback:true});
-   await driver.call("validateForm",{challenge:challenge.challenge});
-   const entry=await driver.call<{outcome:string}>("fillLogin",{challenge:challenge.challenge,username:"fixture-local-user",password:"synthetic-local-only"});
+   const challenge=await driver.call<FormProof>("proveLogin",{tabId:beforeFill.tabId,epoch:beforeFill.epoch,usernameRef:beforeFill.elements.find(e=>e.role==="input"&&!e.secret)!.ref,passwordRef:beforeFill.elements.find(e=>e.secret)!.ref,loopbackOrigin:origin});
+   expect(challenge.automatic).toBe(false);
+   expect(await driver.call("fillLogin",{challenge:challenge.challenge,username:"synthetic-user",password:"synthetic-auto-blocked",automatic:true})).toEqual({outcome:"stale"});
+   expect(filled).toBe(false);
+   const confirmed=await driver.call<FormProof>("proveLogin",{tabId:beforeFill.tabId,epoch:beforeFill.epoch,usernameRef:beforeFill.elements.find(e=>e.role==="input"&&!e.secret)!.ref,passwordRef:beforeFill.elements.find(e=>e.secret)!.ref,loopbackOrigin:origin});
+   await driver.call("validateForm",{challenge:confirmed.challenge});
+   const entry=await driver.call<{outcome:string}>("fillLogin",{challenge:confirmed.challenge,username:"fixture-local-user",password:"synthetic-local-only"});
    expect(entry.outcome).toBe("completed");
    for(let i=0;i<25&&!filled;i++)await new Promise(r=>setTimeout(r,50));
    expect(filled).toBe(true);expect(submitted).toBe(0);
@@ -268,6 +283,78 @@ describe.runIf(enabled)("real dedicated browser worker",()=>{
    expect(submit).toBeDefined();
    await driver.call("action",{type:"click",tabId:postFill.tabId,epoch:postFill.epoch,ref:submit!.ref});
    await vi.waitFor(()=>expect(submitted).toBe(1));
+   await driver.call("navigate",{action:"goto",url:origin+"/split-label"});
+   const reflected=await driver.call<WorkerSnapshot>("snapshot",{credentialTargets:true});
+   expect(reflected.elements.filter(el=>el.secret)).toMatchObject([
+    {name:"single",label:"[redacted]",text:"[redacted]"},
+    {name:"multiple",label:"[redacted]",text:"[redacted]"},
+   ]);
+   expect(JSON.stringify(reflected)).not.toContain("local-only");
+   await driver.call("navigate",{action:"goto",url:origin+"/static-login"});
+   const first=await driver.call<WorkerSnapshot>("snapshot",{credentialTargets:true});
+   const latest=await driver.call<WorkerSnapshot>("snapshot",{credentialTargets:true});
+   const staticBind={tabId:first.tabId,epoch:first.epoch,loopbackOrigin:origin};
+   expect(latest.epoch).toBe(first.epoch);
+   await expect(driver.call("proveLogin",{...staticBind,passwordRef:first.elements.find(el=>el.secret)!.ref})).rejects.toMatchObject({code:"browser_login_stale"});
+   const auto=await driver.call<FormProof>("proveLogin",{...staticBind,usernameRef:latest.elements.find(el=>el.role==="input"&&!el.secret)!.ref,passwordRef:latest.elements.find(el=>el.secret)!.ref});
+   expect(auto).toMatchObject({fields:"both",automatic:true});
+   expect(await driver.call("fillLogin",{challenge:auto.challenge,username:"synthetic-auto-id",password:"synthetic-auto-secret",automatic:true})).toEqual({outcome:"completed"});
+   expect(submitted).toBe(1);
+   const peer=await driver.call<WorkerResult>("tab",{action:"new",url:origin+"/static-login"});
+   const peerSnapshot=await driver.call<WorkerSnapshot>("snapshot",{credentialTargets:true});
+   expect(peerSnapshot.tabId).not.toBe(first.tabId);
+   await expect(driver.call("proveLogin",{...staticBind,passwordRef:latest.elements.find(el=>el.secret)!.ref})).rejects.toMatchObject({code:"browser_login_stale"});
+   const peerProof=await driver.call<FormProof>("proveLogin",{tabId:peerSnapshot.tabId,epoch:peerSnapshot.epoch,passwordRef:peerSnapshot.elements.find(el=>el.secret)!.ref,loopbackOrigin:origin});
+   expect(peerProof.automatic).toBe(false);
+   await driver.call("tab",{action:"close",tabId:peer.tabId});
+   await driver.call("navigate",{action:"goto",url:origin+"/invalid-policy"});
+   const invalid=await driver.call<WorkerSnapshot>("snapshot",{credentialTargets:true});
+   const invalidProof=await driver.call<FormProof>("proveLogin",{tabId:invalid.tabId,epoch:invalid.epoch,passwordRef:invalid.elements.find(el=>el.secret)!.ref,loopbackOrigin:origin});
+   expect(invalidProof.automatic).toBe(false);
+   await driver.call("navigate",{action:"goto",url:origin+"/identifier"});
+   const identifier=await driver.call<WorkerSnapshot>("snapshot",{credentialTargets:true});
+   const account=identifier.elements.find(el=>el.name==="identifier")!;
+   expect(account).toMatchObject({type:"email",label:"Email address or phone",filled:false});
+   const bind={tabId:identifier.tabId,epoch:identifier.epoch,loopbackOrigin:origin};
+   await expect(driver.call("proveLogin",{...bind,passwordRef:account.ref})).rejects.toMatchObject({code:"browser_login_fields",loginFieldIssue:{field:"password",reason:"wrong_type"}});
+   const identifierProof=await driver.call<FormProof>("proveLogin",{...bind,usernameRef:account.ref});
+   expect(identifierProof).toMatchObject({fields:"username",automatic:false});
+   expect(await driver.call("fillLogin",{challenge:identifierProof.challenge,username:"synthetic-id@example.invalid"})).toEqual({outcome:"completed"});
+   expect((await driver.call<WorkerSnapshot>("snapshot",{credentialTargets:true})).elements.filter(el=>el.role==="input").map(el=>el.filled)).toEqual([true,false]);
+   await driver.call("navigate",{action:"goto",url:origin+"/password"});
+   const password=await driver.call<WorkerSnapshot>("snapshot",{credentialTargets:true});
+   const pwdRef=password.elements.find(el=>el.name==="chosen")!.ref;
+   const passwordBind={tabId:password.tabId,epoch:password.epoch,loopbackOrigin:origin};
+   await expect(driver.call("proveLogin",{...bind,usernameRef:account.ref})).rejects.toMatchObject({code:"browser_login_stale"});
+   expect(password.loginTargets?.passwordRefs).toEqual([pwdRef]);
+   await expect(driver.call("proveLogin",{...passwordBind,passwordRef:password.elements.find(el=>el.name==="reset")!.ref})).rejects.toMatchObject({code:"browser_login_fields",loginFieldIssue:{field:"password",reason:"new_password"}});
+   const passwordProof=await driver.call<FormProof>("proveLogin",{...passwordBind,passwordRef:pwdRef});
+   expect(passwordProof).toMatchObject({originEpoch:identifierProof.originEpoch,fields:"password",automatic:false});
+   await driver.call("action",{...passwordBind,type:"click",ref:password.elements.find(el=>el.role==="button")!.ref});
+   expect(await driver.call("fillLogin",{challenge:passwordProof.challenge,password:"synthetic-stale-only"})).toEqual({outcome:"stale"});
+   expect((await driver.call<WorkerSnapshot>("snapshot",{credentialTargets:true})).elements.find(el=>el.name==="chosen")?.filled).toBe(false);
+   const beforeSavedSubmit=submitted;
+   await driver.call("navigate",{action:"goto",url:origin+"/saved-password"});
+   expect((await driver.call<WorkerSnapshot>("snapshot")).loginTargets).toBeUndefined();
+   const savedPassword=await driver.call<WorkerSnapshot>("snapshot",{credentialTargets:true}),savedBind={tabId:savedPassword.tabId,epoch:savedPassword.epoch,passwordRef:savedPassword.elements.find(el=>el.name==="Passwd")!.ref,loopbackOrigin:origin};
+   expect(savedPassword.loginTargets).toEqual({usernameRefs:[],passwordRefs:[savedBind.passwordRef]});
+   const selectedAccount=savedPassword.elements.find(el=>el.text==="Selected account; switch account")!;
+   await expect(driver.call("proveLogin",{...savedBind,usernameRef:selectedAccount.ref})).rejects.toMatchObject({code:"browser_login_fields",loginFieldIssue:{field:"username",reason:"wrong_type"}});
+   await expect(driver.call("proveLogin",{...savedBind,passwordRef:savedPassword.elements.find(el=>el.name==="otp")!.ref})).rejects.toMatchObject({code:"browser_login_fields",loginFieldIssue:{field:"password",reason:"one_time_code"}});
+   await expect(driver.call("proveLogin",{...savedBind,passwordRef:savedPassword.elements.find(el=>el.name==="readonly")!.ref})).rejects.toMatchObject({code:"browser_login_fields",loginFieldIssue:{field:"password",reason:"unavailable"}});
+   const wrong=await driver.call<FormProof>("proveLogin",savedBind);
+   expect(wrong.fields).toBe("password");
+   expect(wrong.automatic).toBe(false); // No native POST or script-blocking policy.
+   expect(await driver.call("validateForm",{challenge:wrong.challenge,expectedUsername:"wrong-id@example.invalid"})).toMatchObject({matchesSavedAccount:false});
+   expect(await driver.call("fillLogin",{challenge:wrong.challenge,automatic:"saved-password",expectedUsername:"wrong-id@example.invalid",password:"synthetic-must-not-fill"})).toEqual({outcome:"stale"});
+   const noFill=await driver.call<WorkerSnapshot>("snapshot",{credentialTargets:true});expect(noFill.elements.find(el=>el.secret)?.filled).toBe(false);
+   const matched=await driver.call<FormProof>("proveLogin",{...savedBind,epoch:noFill.epoch,passwordRef:noFill.elements.find(el=>el.secret)!.ref});
+   expect(await driver.call("validateForm",{challenge:matched.challenge,expectedUsername:"synthetic-id@example.invalid"})).toMatchObject({matchesSavedAccount:true});
+   expect(await driver.call("fillLogin",{challenge:matched.challenge,automatic:"saved-password",expectedUsername:"synthetic-id@example.invalid",password:"synthetic-saved-secret"})).toEqual({outcome:"completed"});
+   expect((await driver.call<WorkerSnapshot>("snapshot",{credentialTargets:true})).elements.find(el=>el.secret)?.filled).toBe(true);expect(submitted).toBe(beforeSavedSubmit);
+   await driver.call("navigate",{action:"goto",url:origin+"/override"});
+   const override=await driver.call<WorkerSnapshot>("snapshot",{credentialTargets:true});
+   await expect(driver.call("proveLogin",{tabId:override.tabId,epoch:override.epoch,loopbackOrigin:origin,passwordRef:override.elements.find(el=>el.secret)!.ref})).rejects.toMatchObject({code:"browser_login_unsafe"});
    // The real Chromium loopback request goes through the scoped proxy, not an
    // implicit Chromium loopback bypass. After revoke it may render a local 403,
    // but it must not contact the fixture again.

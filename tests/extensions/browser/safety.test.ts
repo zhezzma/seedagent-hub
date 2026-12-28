@@ -29,7 +29,7 @@ function fixture(){
  const ctx={paths:{dataDir:dir},config:{host:()=>({serverPort:18789})},events:{emit:vi.fn(),broadcast:vi.fn()},host:{isAuthPrincipalActive:()=>true,isShuttingDown:()=>false,credentials:{assertReady:()=>false},runMaintenanceWork:(f:()=>unknown)=>f(),onAuthPrincipalRevoked:()=>()=>{}},agents:{isExtensionDisabled:()=>false}} as unknown as ExtensionContext;
  const manager=new BrowserManager(ctx),login=new BrowserLogin(ctx,manager);
  const task:Task={...scope,id:"t",branchId:1,generation:"g",revision:1,state:"running",control:"agent",tabs:[],tabId:"tab",viewport:{width:100,height:100,epoch:1},rssMb:null,lastActivity:Date.now(),createdAt:Date.now(),profilePath:"unused",launchKey:"key"};
- const row:LoginRequest={id:"r",taskId:"t",sessionId:"",agentId:"a",branchId:1,nativeTaskId:1,generation:"g",tabId:"tab",epoch:1,origin:"https://fixture.example",challenge:"challenge",mode:"login",state:"claimed",revision:1,claimId:"claim",claimedBy:"owner",expiresAt:Date.now()+60000};
+ const row:LoginRequest={id:"r",taskId:"t",sessionId:"",agentId:"a",branchId:1,nativeTaskId:1,generation:"g",tabId:"tab",epoch:1,origin:"https://fixture.example",challenge:"challenge",fields:"password",automatic:true,originEpoch:1,mode:"login",state:"claimed",revision:1,claimId:"claim",claimedBy:"owner",expiresAt:Date.now()+60000};
  manager.store.mutate(d=>{d.settings.trust="trusted-host";d.tasks.push(task);d.requests.push(row)});
  return {manager,login,task,row};
 }
@@ -348,22 +348,26 @@ describe("browser safety boundaries",()=>{
   expect((await p).state).toBe("uncertain");
   expect((await login.resolve("r",{principal:owner},args)).state).toBe("uncertain");expect(fills).toBe(1);
  });
- it("synchronizes a newer form epoch before parking and checks it again before handing back",async()=>{
-  const {manager,login,task,row}=fixture();
-  const sessionId=encodeSessionId("a",1 as never);
-  manager.store.mutate(d=>{d.requests=[];d.settings.modelEnabled=d.settings.modelCredentials=true;Object.assign(d.tasks[0]!,{sessionId,control:"agent",tabs:[{id:"tab",url:row.origin,title:"",epoch:1}]})});
+ it.each([
+  {code:"browser_login_stale",next:"snapshot"},
+  {code:"browser_login_fields",next:"snapshot_and_reselect",issue:{field:"username",reason:"wrong_type"} as const},
+  {code:"browser_login_fields",next:"snapshot_and_reselect",issue:{field:"password",reason:"unavailable"} as const},
+  {code:"browser_login_fields",next:"check_page_step",issue:{field:"password",reason:"one_time_code"} as const},
+  {code:"browser_login_unsafe",next:"stop_login_attempt"},
+ ])("reports $code/$next without opening a login card",async({code,next,issue})=>{
+  const {manager,login,row}=fixture(),sessionId=encodeSessionId("a",1 as never);
+  manager.store.mutate(d=>{d.requests=[];d.settings.modelEnabled=true;Object.assign(d.tasks[0]!,{sessionId,tabs:[{id:"tab",url:row.origin,title:"",epoch:1}]})});
+  Object.assign(manager.ctx,{sessions:{readAgentId:async()=>"a",resolveSessionScopeId:async()=>1,readMeta:async()=>({activeConversationId:1})}});
   vi.spyOn(manager,"scopeCurrent").mockResolvedValue(true);
-  const updated={tabId:"tab",viewport:{...task.viewport,epoch:3},tabs:[{id:"tab",url:row.origin,title:"",epoch:3}]};
-  vi.spyOn(manager,"privateCall").mockImplementation(async(_id,op)=>{
-   if(op==="detectForm")return {...row,epoch:3} as never;
-   if(op==="state")return updated as never;
-   return (op==="validateForm"?{valid:true}:{outcome:"completed"}) as never;
-  });
-  const pending=await login.create(manager.task("t"),1,"new-form","login");
-  expect(manager.task("t").viewport.epoch).toBe(3);
-  const claim=login.claim(pending.id,owner,pending.revision);
-  await login.resolve(claim.id,{principal:owner},{mode:"once",claimId:claim.claimId,revision:claim.revision,password:"synthetic-only"});
-  expect(manager.task("t").control).toBe("agent");
+  vi.spyOn(manager,"privateCall").mockRejectedValue(new BrowserError("Target rejected",409,code,issue));
+  const commit=vi.fn(),tool=createBrowserTool(manager.ctx,manager,login);
+  const api={conversationId:1,callId:"changed",taskId:9,commit} as never;
+  const result=await tool.execute({action:"wait",mode:"login",taskId:"t",tabId:"tab",epoch:1,usernameRef:"account-link",passwordRef:"pwd"},api,{} as never) as {isError:boolean;output:{text:string}[]};
+  expect(result.isError).toBe(true);
+  const report=JSON.parse(result.output[0]!.text);
+  expect(report).toMatchObject({error:code,next,loginCardOpened:false,...(issue?{issue}:{})});
+  if(issue?.reason==="wrong_type")expect(report.message).toContain("完全省略 usernameRef");
+  expect(commit).not.toHaveBeenCalled();expect(login.rows()).toEqual([]);
  });
  it.each([false,true])("manual takeover of a trusted form releases explicitly (navigation: %s)",async navigate=>{
   const {manager,login,task}=fixture();
@@ -382,7 +386,7 @@ describe("browser safety boundaries",()=>{
   manager.store.mutate(d=>{
    d.settings.modelEnabled=d.settings.modelCredentials=true;
    d.tasks[0]!.sessionId=d.requests[0]!.sessionId=encodeSessionId("a",1 as never);
-   if(mode==="auto")d.requests[0]!.state="pending";
+   if(mode==="auto")Object.assign(d.requests[0]!,{state:"pending",fields:"both"});
   });
   Object.assign(manager.ctx.host.credentials,{assertReady:()=>true,writeJson:vi.fn(),readJson:()=>[{id:"local",profileId:"p",origin:"https://fixture.example",username:"fixture",password:"synthetic-only",auto:true}]});
   vi.spyOn(manager,"scopeCurrent").mockResolvedValue(true);
@@ -397,6 +401,69 @@ describe("browser safety boundaries",()=>{
   manager.touch("t",t=>{t.control="human"});
   await resolve();expect(manager.task("t").control).toBe("human");
   expect(call.mock.calls.map(c=>c[1])).toEqual(["validateForm","fillLogin"]);
+ });
+ it.each(["saved","once"] as const)("split login never switches to another automatic account after %s username choice",async mode=>{
+  const {manager,login,row}=fixture();
+  const accounts=[
+   {id:"selected",profileId:"p",origin:row.origin,label:"Selected",username:"chosen-example",password:"synthetic-selected",auto:false},
+   {id:"other",profileId:"p",origin:row.origin,label:"Other",username:"other-example",password:"synthetic-other",auto:true},
+  ];
+  manager.store.mutate(d=>{d.requests[0]!.fields="username";d.requests[0]!.automatic=false});
+  Object.assign(manager.ctx.host.credentials,{assertReady:()=>true,readJson:()=>accounts});
+  const call=vi.spyOn(manager,"privateCall").mockImplementation(async(_id,op)=>(op==="validateForm"?{valid:true}:{outcome:"completed"}) as never);
+  expect((await login.resolve("r",{principal:owner},{mode,claimId:"claim",revision:1,...(mode==="saved"?{accountId:"selected"}:{username:"chosen-example"})})).state).toBe("completed");
+  expect(call.mock.calls[1]?.[2]).toEqual({challenge:"challenge",username:"chosen-example"});
+  manager.store.mutate(d=>d.requests.push({...row,id:"step2",epoch:2,state:"pending",challenge:"second",claimId:undefined,claimedBy:undefined}));
+  expect((await login.autoFill("step2")).state).toBe("pending");
+  expect(login.detail(login.row("step2"),owner).savedAccounts.map(a=>a.id)).toEqual(mode==="saved"?["selected"]:[]);
+  const claim=login.claim("step2",owner,1),confirm={mode:"saved",claimId:claim.claimId,revision:claim.revision};
+  await expect(login.resolve("step2",{principal:owner},{...confirm,accountId:"other"})).rejects.toThrow(/Saved account/);
+  if(mode==="saved"){
+   expect((await login.resolve("step2",{principal:owner},{...confirm,accountId:"selected"})).state).toBe("completed");
+   expect(call.mock.calls.at(-1)?.[2]).toEqual({challenge:"second",password:"synthetic-selected"});
+  }
+ });
+ it("does not auto-fill a saved password when the page cannot verify the account; the trusted card takes over",async()=>{
+  const {manager,login,row,task}=fixture();
+  const accounts=[
+   {id:"selected",profileId:"p",origin:row.origin,username:"selected-example",password:"synthetic-selected",auto:true},
+   {id:"other",profileId:"p",origin:row.origin,username:"other-example",password:"synthetic-other",auto:true},
+  ];
+  Object.assign(manager.ctx.host.credentials,{assertReady:()=>true,readJson:()=>accounts});
+  const invoke=vi.spyOn(manager,"privateCall").mockImplementation(async(_id,op)=>(op==="validateForm"?{valid:true}:{outcome:"completed"}) as never);
+  const expiresAt=Date.now()+60000;
+  manager.store.mutate(d=>Object.assign(d.requests[0]!,{fields:"username",expiresAt}));
+  await login.resolve("r",{principal:owner},{mode:"saved",accountId:"selected",claimId:"claim",revision:1});
+  manager.onInvalidated?.(task,"stale"); // a background state refresh can observe same-origin navigation
+  const put=(id:string,originEpoch=1)=>manager.store.mutate(d=>d.requests.push({...row,id,state:"pending",claimId:undefined,claimedBy:undefined,originEpoch,expiresAt:Date.now()+10000}));
+  put("password1");
+  expect((await login.autoFill("password1"))).toMatchObject({state:"pending"});
+  expect(login.detail(login.row("password1"),owner).canClaim).toBe(true);
+  put("retry");
+  expect((await login.autoFill("retry"))).toMatchObject({state:"pending"});
+  expect(login.detail(login.row("retry"),owner).canClaim).toBe(true);
+  put("different-origin-epoch",3);
+  expect(login.detail(login.row("different-origin-epoch"),owner).savedAccounts.map(a=>a.id)).toEqual(["selected","other"]);
+  const freeze=vi.spyOn(Date,"now").mockReturnValue(expiresAt+1);
+  try{put("expired");expect(login.detail(login.row("expired"),owner).savedAccounts.map(a=>a.id)).toEqual(["selected","other"])}finally{freeze.mockRestore()}
+  expect(invoke.mock.calls.filter(c=>c[1]==="fillLogin")).toHaveLength(1);
+ });
+ it("uses the shorter live host timeout rather than the worker launch-time deadline",async()=>{
+  const {manager,login,task,row}=fixture();
+  manager.store.mutate(d=>{d.requests=[];d.settings.loginMinutes=1;d.settings.modelEnabled=true});
+  vi.spyOn(manager,"scopeCurrent").mockResolvedValue(true);
+  vi.spyOn(manager,"privateCall").mockResolvedValue({challenge:"updated",tabId:row.tabId,origin:row.origin,epoch:1,originEpoch:1,fields:"password",automatic:false,expiresAt:Date.now()+900000} as never);
+  const value=await login.create(task,1,"shorter",{mode:"login",target:{tabId:"tab",epoch:1,passwordRef:"pwd"}});
+  expect(value.expiresAt).toBeLessThanOrEqual(Date.now()+60000);
+ });
+ it("parks automatic replay on a JS-only destination even with a unique matching account",async()=>{
+  const {manager,login,row}=fixture();
+  manager.store.mutate(d=>Object.assign(d.requests[0]!,{state:"pending",automatic:false,fields:"both"}));
+  Object.assign(manager.ctx.host.credentials,{assertReady:()=>true,readJson:()=>[{id:"local",profileId:"p",origin:row.origin,username:"fixture",password:"synthetic-only",auto:true}]});
+  const call=vi.spyOn(manager,"privateCall");
+  expect(await login.autoFill("r")).toMatchObject({state:"pending"});
+  expect(login.detail(login.row("r"),owner)).toMatchObject({canClaim:true});
+  expect(call).not.toHaveBeenCalled();
  });
  it("keeps confirmed form fill completed when optional account save fails",async()=>{
   const {manager,login}=fixture();
@@ -418,8 +485,8 @@ describe("browser safety boundaries",()=>{
   const sessionId=encodeSessionId("a",1 as never);
   manager.store.mutate(d=>{d.requests=[];d.settings.modelEnabled=true;Object.assign(d.tasks[0]!,{sessionId,agentId:"a",branchId:1,control:"agent",tabs:[{id:"tab",url:"https://fixture.example",title:"",epoch:1}]})});
   vi.spyOn(manager,"scopeCurrent").mockResolvedValue(true);
-  vi.spyOn(manager,"privateCall").mockImplementation(async(_id,op)=>op==="detectForm"?{challenge:"challenge",expiresAt:Date.now()+60000,origin:"https://fixture.example",tabId:"tab",epoch:1} as never:{valid:true} as never);
-  const pending=await login.create(manager.task("t"),1,"wait-call","login");
+  vi.spyOn(manager,"privateCall").mockImplementation(async(_id,op)=>op==="proveLogin"?{challenge:"challenge",expiresAt:Date.now()+60000,origin:"https://fixture.example",tabId:"tab",epoch:1,originEpoch:1,fields:"both",automatic:true} as never:{valid:true} as never);
+  const pending=await login.create(manager.task("t"),1,"wait-call",{mode:"login",target:{tabId:"tab",epoch:1,passwordRef:"pwd"}});
   expect(pending.state).toBe("pending");
   expect(manager.task("t").control).toBe("agent");
   await expect(manager.agent("t",{agentId:"a",sessionId,branchId:1},"snapshot",{tabId:"tab"})).rejects.toMatchObject({code:"browser_request_pending"});
@@ -436,22 +503,20 @@ describe("browser safety boundaries",()=>{
   Object.assign(manager.ctx as unknown as {sessions:unknown},{sessions:{readAgentId:async()=>"a",resolveSessionScopeId:async()=>1,readMeta:async()=>({activeConversationId:1})}});
   vi.spyOn(manager,"scopeCurrent").mockResolvedValue(true);
   vi.spyOn(manager,"privateCall").mockImplementation(async(_id,op)=>{
-   if(op==="detectForm")return {challenge:"challenge",expiresAt:Date.now()+60000,origin:"https://fixture.example",tabId:"tab",epoch:1} as never;
+   if(op==="proveLogin")return {challenge:"challenge",expiresAt:Date.now()+60000,origin:"https://fixture.example",tabId:"tab",epoch:1,originEpoch:1,fields:"both",automatic:true} as never;
    if(op==="state")return {tabId:"tab",tabs:[],viewport:{width:100,height:100,epoch:1}} as never;
    return (op==="validateForm"?{valid:true}:{outcome:"completed"}) as never;
   });
   const api={conversationId:1,callId:"login-call",taskId:9,commit:async(fn:(tx:unknown)=>unknown)=>fn({appendEntry:async()=>{}})} as never;
   const tool=createBrowserTool(manager.ctx,manager,login);
   expect(tool.description).toContain("secret-vault");
-  expect(tool.description).toContain("不要等待用户输入密码");
+  expect(tool.description).toContain("不要在聊天或工具参数中索要、传递密码或验证码");
   expect(tool.description).toContain("浏览器登录卡");
   expect(tool.description).toContain("可信宿主表单");
-  expect(tool.description).toContain("wait login 忽略 timeoutMs");
   expect(tool.description).toContain("filled:true/false");
-  const result=await tool.execute({action:"wait",mode:"login",taskId:"t"},api,{} as never) as {output:{text:string}[]};
+  const result=await tool.execute({action:"wait",mode:"login",taskId:"t",tabId:"tab",epoch:1,usernameRef:"user",passwordRef:"pwd"},api,{} as never) as {output:{text:string}[]};
   const value=JSON.parse(result.output[0]!.text);
-  expect(value).toMatchObject({outcome:"completed",control:"agent",filled:true,submitted:false,verified:false,meaning:"fields_filled_not_submitted_or_verified",next:"snapshot_and_click_submit"});
-  expect(value.message).toContain("点击登录");
+  expect(value).toMatchObject({outcome:"completed",control:"agent",filled:["username","password"],submitted:false,verified:false,next:"snapshot"});
   expect(JSON.stringify(value)).not.toContain("synthetic-only");
  });
  it("cancelling or expiring a login wait keeps control agent and clears the pending block",async()=>{
@@ -470,7 +535,7 @@ describe("browser safety boundaries",()=>{
  });
  it("cancels the exact login request when its conversation card cannot commit",async()=>{
   const {manager,login}=fixture();const sessionId=encodeSessionId("a",1 as never);
-  manager.store.mutate(d=>{d.settings.modelEnabled=true;Object.assign(d.tasks[0]!,{sessionId,agentId:"a",branchId:1,control:"agent",tabs:[{id:"tab",url:"https://fixture.example",title:"",epoch:1}]})});
+  manager.store.mutate(d=>{d.settings.modelEnabled=true;d.requests=[];Object.assign(d.tasks[0]!,{sessionId,agentId:"a",branchId:1,control:"agent",tabs:[{id:"tab",url:"https://fixture.example",title:"",epoch:1}]})});
   Object.assign(manager.ctx as unknown as {sessions:unknown},{sessions:{readAgentId:async()=>"a",resolveSessionScopeId:async()=>1,readMeta:async()=>({activeConversationId:1})}});
   vi.spyOn(manager,"scopeCurrent").mockResolvedValue(true);
   const tool=createBrowserTool(manager.ctx,manager,login);
@@ -478,8 +543,27 @@ describe("browser safety boundaries",()=>{
   const result=await tool.execute({action:"wait",mode:"manual",taskId:"t"},api,{} as never);
   expect(result).toMatchObject({isError:true});
   expect(login.rows().find(r=>r.nativeTaskId===9)).toMatchObject({state:"cancelled",sessionId,branchId:1,taskId:"t"});
-  expect(login.row("r").state).toBe("claimed");
+  expect(login.rows()).toHaveLength(1);
   expect(manager.task("t").control).toBe("agent");
+ });
+ it.each(["pending","intent"] as const)("closes the exact login request when automatic filling throws in %s",async(state)=>{
+  const {manager,login}=fixture();
+  const sessionId=encodeSessionId("a",1 as never);
+  manager.store.mutate(d=>{d.settings.modelEnabled=true;d.requests=[];Object.assign(d.tasks[0]!,{sessionId,agentId:"a",branchId:1,control:"agent",tabs:[{id:"tab",url:"https://fixture.example",title:"",epoch:1}]})});
+  Object.assign(manager.ctx as unknown as {sessions:unknown},{sessions:{readAgentId:async()=>"a",resolveSessionScopeId:async()=>1,readMeta:async()=>({activeConversationId:1})}});
+  vi.spyOn(manager,"scopeCurrent").mockResolvedValue(true);
+  vi.spyOn(manager,"privateCall").mockResolvedValue({challenge:"challenge",expiresAt:Date.now()+60000,origin:"https://fixture.example",tabId:"tab",epoch:1,originEpoch:1,fields:"both",automatic:true} as never);
+  vi.spyOn(login,"autoFill").mockImplementation(async id=>{
+   if(state==="intent")manager.store.mutate(d=>{d.requests.find(r=>r.id===id)!.state="intent"});
+   throw Error("Synthetic automatic fill failure");
+  });
+  const commit=vi.fn();
+  const tool=createBrowserTool(manager.ctx,manager,login);
+  const result=await tool.execute({action:"wait",mode:"login",taskId:"t",tabId:"tab",epoch:1,usernameRef:"user",passwordRef:"pwd"},{conversationId:1,callId:"failed-auto",taskId:9,commit} as never,{} as never);
+  expect(result).toMatchObject({isError:true});
+  expect(commit).not.toHaveBeenCalled();
+  expect(login.rows()).toHaveLength(1);
+  expect(login.rows()[0]).toMatchObject({state:state==="intent"?"uncertain":"cancelled",sessionId,taskId:"t"});
  });
  it("model stop returns actual unconfirmed cleanup instead of stopped",async()=>{
   const {manager,login}=fixture();const sessionId=encodeSessionId("a",1 as never);

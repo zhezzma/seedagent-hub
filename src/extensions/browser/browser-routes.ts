@@ -65,7 +65,11 @@ export function createBrowserRoutes(ctx:ExtensionContext,manager:BrowserManager,
  app.get("/settings",c=>{owner(c);return reply(c,{settings:manager.settings()})});
  app.put("/settings",async c=>{owner(c);const input=await body(c);owner(c);const old=manager.settings(),next=validatedSettings(input,old);
   if(manager.busy()&&(next.driver!==old.driver||next.executablePath!==old.executablePath||next.workerUid!==old.workerUid||next.workerGid!==old.workerGid))throw new BrowserError("Stop browsers before changing driver",409);
-  if(next.trust!==old.trust&&next.trust==="manual-only"){for(const r of login.rows().filter(r=>!finished(r.state)))login.finish(r.id,r.state==="intent"?"uncertain":"cancelled")}
+  const trustDisabled=next.trust!==old.trust&&next.trust==="manual-only",modelDisabled=old.modelEnabled&&!next.modelEnabled;
+  if(trustDisabled||modelDisabled){
+   login.clearPendingPasswords();
+   for(const r of login.rows().filter(r=>!finished(r.state)&&(trustDisabled||r.mode==="login"&&r.sessionId)))login.finish(r.id,r.state==="intent"?"uncertain":"cancelled");
+  }
   manager.store.mutate(d=>{d.settings=next});return reply(c,{settings:next})
  });
  app.post("/settings/launch-test",async c=>{owner(c);if(manager.busy())throw new BrowserError("Stop browsers before launch test",409);

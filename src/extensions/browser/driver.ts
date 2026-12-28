@@ -8,7 +8,7 @@ import {writeFileAtomicSync} from "../../shared/atomic-write.js";
 import {killProcessTree} from "../../shared/process-tree.js";
 import {resolveDriver,minimalEnv,packagePath,runtimePath} from "./installer.js";
 import {WORKER_SOURCE} from "./worker-source.js";
-import {BrowserError,type BrowserDriver,type Settings,type Profile,type Task} from "./types.js";
+import {BrowserError,LOGIN_FIELD_REASONS,type BrowserDriver,type Settings,type Profile,type Task} from "./types.js";
 import {prepareWorkerDirectory,profileWorker,verifyProfile} from "./profiles.js";
 const pexec=promisify(execFile);
 type Proc={pid:number;parent:number;created:number;rss:number;cmd:string;argv?:string[];exe:string};
@@ -85,11 +85,14 @@ export class IpcDriver implements BrowserDriver {
  startTime:number;
  constructor(child:ChildProcess,created:number,onStage?:(stage:string)=>void,private readonly extraStripPaths:readonly (string|undefined)[]=[]){
   this.child=child;this.startTime=created;
-  child.on("message",(raw:unknown)=>{if(!raw||typeof raw!=="object")return;const row=raw as {id?:string;ok?:boolean;result?:unknown;stage?:string;error?:unknown;status?:unknown;code?:unknown};if(row.stage&&["driver-loading","chromium-starting","chromium-started","page-ready","navigating","ready"].includes(row.stage)){onStage?.(row.stage);return;}const p=typeof row.id==="string"?this.pending.get(row.id):undefined;if(!p)return;this.pending.delete(row.id!);clearTimeout(p.timer);if(row.ok){if(JSON.stringify(row.result??null).length>2*1024*1024)p.reject(new BrowserError("Browser response too large",503));else p.resolve(row.result)}else{
+  child.on("message",(raw:unknown)=>{if(!raw||typeof raw!=="object")return;const row=raw as {id?:string;ok?:boolean;result?:unknown;stage?:string;error?:unknown;status?:unknown;code?:unknown;loginFieldIssue?:{reason?:unknown;field?:unknown}};if(row.stage&&["driver-loading","chromium-starting","chromium-started","page-ready","navigating","ready"].includes(row.stage)){onStage?.(row.stage);return;}const p=typeof row.id==="string"?this.pending.get(row.id):undefined;if(!p)return;this.pending.delete(row.id!);clearTimeout(p.timer);if(row.ok){if(JSON.stringify(row.result??null).length>2*1024*1024)p.reject(new BrowserError("Browser response too large",503));else p.resolve(row.result)}else{
    const status=typeof row.status==="number"&&[400,403,409,429,503].includes(row.status)?row.status:409;
    const code=typeof row.code==="string"&&/^[a-z0-9_]{1,64}$/.test(row.code)?row.code:undefined;
    const msg=status===503&&code==="browser_launch_failed"?(sanitizeWorkerError(row.error,this.extraStripPaths)||"Browser startup failed"):(typeof row.error==="string"&&(status===400||(status===409&&(code==="browser_stale_element"||code==="browser_input_rejected")))?(sanitizeWorkerError(row.error,this.extraStripPaths)||"Invalid browser request"):"Browser operation changed, was blocked, or failed");
-   p.reject(new BrowserError(msg,status,code));
+   const issue=code==="browser_login_fields"?row.loginFieldIssue:undefined;
+   const reason=LOGIN_FIELD_REASONS.find(value=>value===issue?.reason);
+   const field=issue?.field==="username"||issue?.field==="password"?issue.field:undefined;
+   p.reject(new BrowserError(msg,status,code,reason?{reason,field}:undefined));
   }});
   const end=()=>{this.dead=true;for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(new BrowserError("Browser worker disconnected",503))}this.pending.clear()};
   child.once("exit",end);child.once("error",end);child.once("disconnect",end)

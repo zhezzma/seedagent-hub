@@ -25,6 +25,7 @@ export class BrowserManager {
  private receiptKey=randomBytes(32);
  private ticking=false;
  onInvalidated?:(task:Task,reason:"stale"|"cancelled"|"uncertain")=>void;
+ onLoginContextChanged?:(taskId:string)=>void;
  onTick?:()=>Promise<void>;
  constructor(readonly ctx:ExtensionContext,private readonly launcher=launchDriver,private readonly cleaner:(t:Task)=>Promise<boolean>=cleanupOrphan,private readonly available:(p:string)=>Promise<boolean>=profileAvailable){
   this.store=new BrowserStore(ctx.paths.dataDir);
@@ -68,7 +69,7 @@ export class BrowserManager {
   for(const t of active){
    const live=this.live.get(t.id);if(!live||!live.driver.health()){if(t.state==="starting")continue;await this.stop(t.id,"lost");continue}
    if(live.lease&&(live.lease.expiresAt<=Date.now()||!this.permissions(live.lease.principal,"control",t))){await this.exclusive(t.id,async()=>{const current=this.live.get(t.id);if(current)current.lease=undefined;this.touch(t.id,x=>{x.control=x.sessionId?"agent":"human"});this.onInvalidated?.(t,"cancelled")});continue}
-   if(t.control==="agent"&&t.sessionId&&!await this.scopeCurrent(t)){await this.exclusive(t.id,async()=>{this.onInvalidated?.(t,"stale")});continue}
+   if(t.control==="agent"&&t.sessionId&&!await this.scopeCurrent(t)){await this.exclusive(t.id,async()=>{this.onLoginContextChanged?.(t.id);this.onInvalidated?.(t,"stale")});continue}
    const host=!live.group||live.group.hostTaskId===t.id;
    const rss=host?await live.driver.rssMb():0;
    samples.set(t.id,{live,host,rss});
@@ -291,7 +292,7 @@ export class BrowserManager {
   if(lease&&lease.expiresAt>Date.now())throw new BrowserError("Browser is currently controlled by a user",409);
   if(await this.scopeCurrent(t))throw new BrowserError("Task belongs to a different session/branch",403);
   if(!await this.scopeCurrent(scope))throw new BrowserError("Browser session changed",409);
-  this.onInvalidated?.(t,"stale");
+  this.onLoginContextChanged?.(t.id);this.onInvalidated?.(t,"stale");
   return this.touch(t.id,x=>{x.branchId=scope.branchId;x.control="agent"});
  }
  async adopt(id:string,scope:{agentId:string;sessionId:string;branchId:number}):Promise<Task>{
@@ -322,9 +323,11 @@ export class BrowserManager {
    if(t.control==="human")throw new BrowserError("浏览器已由用户接管",409);
    if(op==="navigate"&&typeof args.url==="string"){args.url=normalizeAddress(String(args.url));await authorizeOrigin(args.url as string,t,()=>this.store.read().origins,this.forbiddenPorts);}
    if(op==="tab"&&typeof args.url==="string"){args.url=normalizeAddress(String(args.url));await authorizeOrigin(args.url as string,t,()=>this.store.read().origins,this.forbiddenPorts);}
-   if(!await this.scopeCurrent(t))throw new BrowserError("Browser session or authorization changed",409);this.assertAgentCurrent(this.task(id),t);
+   if(!await this.scopeCurrent(t)){this.onLoginContextChanged?.(id);throw new BrowserError("Browser session or authorization changed",409)}this.assertAgentCurrent(this.task(id),t);
    if(op==="snapshot"||op==="action")args={...args,credentials:this.settings().modelCredentials===true};
+   if(op==="snapshot")args={...args,credentialTargets:this.settings().trust==="trusted-host"};
    const driver=this.liveDriver(id).driver;let result:T,info:WorkerResult|undefined;
+   if(op==="navigate"||op==="tab"||op==="action"&&args.type==="fill")this.onLoginContextChanged?.(id);
    try{result=await driver.call<T>(op,{...args,taskId:id},op==="navigate"?35000:12000)}
    catch(err){
     // Element/frame checks happen before dispatch: nothing was clicked or typed,
@@ -343,7 +346,7 @@ export class BrowserManager {
    // The action already succeeded. A failed follow-up state refresh must not
    // turn it into an uncertain task.
    try{info=await driver.call<WorkerResult>("state",{taskId:id})}catch{info=result&&typeof result==="object"&&"viewport" in result&&"tabs" in result?result as unknown as WorkerResult:undefined}
-   if(!await this.scopeCurrent(t)){if(info)this.touch(id,x=>this.applyWorker(x,info));this.touch(id,x=>{x.needsObservation=true});this.onInvalidated?.(t,"stale");throw new BrowserError("Session changed; browser action result uncertain",409)}
+   if(!await this.scopeCurrent(t)){if(info)this.touch(id,x=>this.applyWorker(x,info));this.touch(id,x=>{x.needsObservation=true});this.onLoginContextChanged?.(id);this.onInvalidated?.(t,"stale");throw new BrowserError("Session changed; browser action result uncertain",409)}
    if(info)this.touch(id,x=>this.applyWorker(x,info));return result
   })
  }
@@ -359,7 +362,7 @@ export class BrowserManager {
     this.touch(id,x=>{this.applyWorker(x,info);x.needsObservation=false});
    }
    const lease:Lease={id:randomUUID(),requestId,principal:p,expiresAt:Date.now()+30000,receipts:new Map()};
-   l.lease=lease;const task=this.touch(id,x=>{x.control="human"});return {leaseId:lease.id,task}
+   l.lease=lease;this.onLoginContextChanged?.(id);const task=this.touch(id,x=>{x.control="human"});return {leaseId:lease.id,task}
   })
  }
  private verifyLease(t:Task,p:Principal,generation:string,leaseId:string,data?:BrowserData){
@@ -448,11 +451,6 @@ export class BrowserManager {
    viewerTask();
    return {bytes:Buffer.from(f.bytes,"base64"),generation:f.generation,tabId:f.tabId,viewport:{...f.viewport,epoch:f.epoch}}
   })}finally{if(group)group.capturing=false}
- }
- // Login callers already hold the task lock. Never persist the worker's edit target.
- async syncLoginPage(id:string){
-  const info=await this.privateCall<WorkerResult>(id,"state",{});
-  return this.touch(id,t=>this.applyWorker(t,info));
  }
  async privateCall<T>(id:string,op:string,args:Record<string,unknown>){return this.liveDriver(id).driver.call<T>(op,{...args,taskId:id})}
  async revokeDevice(deviceId:string){for(const t of this.tasks().filter(t=>!terminal(t.state))){const l=this.live.get(t.id);if(l?.lease?.principal.kind==="device"&&l.lease.principal.id===deviceId&&!this.permissions(l.lease.principal,"control",t)){await this.exclusive(t.id,async()=>{l.lease=undefined;this.touch(t.id,x=>{x.control=x.sessionId?"agent":"human"});this.onInvalidated?.(t,"cancelled")})}}}

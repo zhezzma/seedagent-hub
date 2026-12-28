@@ -173,7 +173,7 @@ async function saveSettings(){if(!draft.value||!status.value)return;for(const ke
 function editAccount(a:Account){editing.value=a.id;label.value=a.label;}
 function renameAccount(a:Account){void mutate(async()=>{await put(ctx,"/accounts/"+encodeURIComponent(a.id),{label:label.value.trim()});editing.value=undefined;});}
 async function removeAccount(a:Account){if(!await ctx.ui.confirm({message:"删除保存的账号？网站当前登录状态不会自动注销。",danger:true}))return;await mutate(()=>del(ctx,"/accounts/"+encodeURIComponent(a.id)));}
-async function setAuto(a:Account,value:boolean){if(value&&!await ctx.ui.confirm({message:"允许此账号仅在当前 profile 的精确网站 origin 自动填写？不会自动提交。"}))return;await mutate(()=>put(ctx,"/accounts/"+encodeURIComponent(a.id),{auto:value}));}
+async function setAuto(a:Account,value:boolean){if(value&&!await ctx.ui.confirm({message:"允许此账号在当前资料的精确网站中自动填写？分步登录中核对到同一账号后，密码页不会再次询问。网页脚本可能在填写时处理输入，浏览器不会点击提交。"}))return;await mutate(()=>put(ctx,"/accounts/"+encodeURIComponent(a.id),{auto:value}));}
 function setPermission(p:Grant["permissions"][number],v:boolean){permissions.value=v?Array.from(new Set([...permissions.value,p])):permissions.value.filter(x=>x!==p);}
 function startGrant(g?:Grant){
     editingGrant.value=g;newGrant.value=true;grantDevice.value=g?.deviceId??"";grantAll.value=!!g?.scope.all;

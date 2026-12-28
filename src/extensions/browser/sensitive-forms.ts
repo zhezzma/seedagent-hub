@@ -13,9 +13,10 @@ type Field = {
  defaultValue?:string|boolean;options?:{value:string;label:string}[];showWhen?:Condition;maxLength?:number;placeholder?:string;
 };
 type Form = {title:string;description?:string;info?:string;note?:string;submitLabel:string;fields:Field[]};
-type Claim = {kind:"login";id:string;claimId:string;revision:number}|{kind:"account";id?:string};
+type Claim = {kind:"login";id:string;claimId:string;revision:number;resumeExpiresAt?:number}|{kind:"account";id?:string};
 type Ticket = {id:string;principal:string;expiresAt:number;form:Form;claim:Claim};
 const autoLabel="自动使用此登录信息";
+const resumeUnavailable={message:"本次暂留的密码已过期或失效，未向网页填写。请关闭并重新打开表单，再输入凭据。",close:false};
 const when=(...values:string[]):Condition=>({field:"mode",values});
 const credentialFields=(condition?:Condition):Field[]=>[
  {id:"username",type:"text",label:"用户名",maxLength:512,showWhen:condition},
@@ -70,22 +71,27 @@ export function mountBrowserSensitiveForms(app:Hono,ctx:ExtensionContext,manager
   if(match[1]==="login"){
    const row=login.row(rowId),d=login.detail(row,a.principal);
    if(!d.canClaim||!d.origin||d.mode!=="login"||(!d.canFillOnce&&!d.canUseSaved)||d.expiresAt<=now)throw new BrowserError("Login request no longer available",409);
-   const r=login.claim(rowId,a.principal,d.revision),current=login.detail(r,a.principal);
-   if(!current.origin||current.origin!==d.origin||!r.claimId)throw new BrowserError("Login request changed",409);
+   const r=login.claim(rowId,a.principal,d.revision),current=login.detail(r,a.principal,true);
+   if(!current.origin||current.origin!==d.origin||!r.claimId||!current.fields)throw new BrowserError("Login request changed",409);
    const options:{value:string;label:string}[]=[];
+   if(current.resume)options.push({value:"resume",label:"使用本次已输入的密码"});
    if(current.canFillOnce)options.push({value:"once",label:"仅本次填写"});
    if(current.canSave)options.push({value:"save",label:"保存并填写"});
    if(current.canUseSaved&&current.savedAccounts.length)options.push({value:"saved",label:"使用已保存账号"});
    if(!options.length)throw new BrowserError("Login request no longer available",409);
-   const preferred=options.find(x=>x.value==="save")?.value??options.find(x=>x.value==="saved")?.value??options[0]!.value;
+   const preferred=current.resume?"resume":current.preferSaved?"saved":current.fields!=="both"&&current.canFillOnce?"once":options.find(x=>x.value==="save")?.value??options.find(x=>x.value==="saved")?.value??options[0]!.value;
    const modeField:Field={id:"mode",type:"select",label:"登录方式",required:true,options,defaultValue:preferred};
    const fields:Field[]=[modeField];
    if(current.canUseSaved&&current.savedAccounts.length)fields.push({id:"accountId",type:"select",label:"选择账号",required:true,showWhen:when("saved"),options:current.savedAccounts.map(x=>({value:x.id,label:x.label+" · "+x.usernameMasked})),defaultValue:current.savedAccounts.length===1?current.savedAccounts[0]!.id:""});
    if(current.canSave)fields.push({id:"auto",type:"checkbox",label:autoLabel,defaultValue:true,showWhen:when("save")});
-   const secretModes=options.filter(x=>x.value!=="saved").map(x=>x.value);
-   if(current.canFillOnce)fields.push(...credentialFields(when(...secretModes)));
-   form={title:current.canFillOnce?"添加密码":"使用服务器已保存账号",info:"实际网站\n"+current.origin,submitLabel:"确认填写",fields,note:"填写密码不等于批准提交表单、付款或其他操作。",...(!current.canFillOnce?{description:"当前请求只允许批准服务器使用已保存的匹配账号。"}:{}),};
-   claim={kind:"login",id:rowId,claimId:r.claimId,revision:r.revision};
+   if(current.canFillOnce){
+    const [username,password]=credentialFields(when(...options.filter(x=>x.value==="once"||x.value==="save").map(x=>x.value)));
+    fields.push({...username!,required:true},password!);
+   }
+   const title=current.fields==="password"&&(current.resume||current.preferSaved)?"确认填写密码":"填写账号和密码";
+   const description=current.fields==="username"?"一次输入账号和密码。此步只向网页填写账号；仅本次填写的密码会暂留在内存，到密码页确认后使用，不会保存。":current.fields==="password"?"此步只向网页填写密码。继续前请确认网站当前选择的账号。":undefined;
+   form={title,description,info:"实际网站\n"+current.origin+(current.resume?"\n本次输入的账号："+current.resume.usernameMasked:""),submitLabel:"确认填写",fields,...(current.requiresConfirmation?{note:"无法核验网页脚本的提交目标。网页脚本可能在填写时立即处理输入，请仅在信任此网站时确认。浏览器不会点击提交。"}:{}),};
+   claim={kind:"login",id:rowId,claimId:r.claimId,revision:r.revision,resumeExpiresAt:current.resume?.expiresAt};
    expiresAt=Math.min(expiresAt,r.expiresAt);
   }else{
    requireAccount(a);
@@ -111,7 +117,12 @@ export function mountBrowserSensitiveForms(app:Hono,ctx:ExtensionContext,manager
   if(t.claim.kind==="login"){
    const claim=t.claim,row=login.row(claim.id);
    if(row.state!=="claimed"||row.claimId!==claim.claimId||row.revision!==claim.revision)throw new BrowserError("Login claim changed",409);
-   const r=await login.resolve(claim.id,a,{...values,claimId:claim.claimId,revision:claim.revision,requestId:randomUUID()});
+   if(values.mode==="resume"&&(claim.resumeExpiresAt??0)<=Date.now())return reply(c,resumeUnavailable);
+   let r;
+   try{r=await login.resolve(claim.id,a,{...values,claimId:claim.claimId,revision:claim.revision,requestId:randomUUID()},true)}catch(err){
+    if(err instanceof BrowserError&&err.code==="browser_login_resume_unavailable"){auth(c);return reply(c,resumeUnavailable)}
+    throw err;
+   }
    auth(c);
    if(r.state==="completed")return reply(c,r.warning?{message:r.warning,close:false}:{close:true});
    const message=r.state==="stale"?"真实页面或登录表单已变化，未继续填写。":r.state==="uncertain"?"浏览器无法确认填写效果；请检查实际页面，不会自动重试。":"登录请求已结束，请查看当前任务。";
