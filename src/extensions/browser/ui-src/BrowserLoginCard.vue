@@ -31,10 +31,11 @@ const note=computed(()=>{
     const p=pending.value;if(!p)return "";
     if(p.state==="completed"){
         if(verification.value)return "网站是否放行，仍需核对页面。";
-        return p.mode==="manual"?"已确认完成网站登录并交还控制权。":p.control==="agent"?"已填入当前字段并交还 AI，浏览器未点击提交。":"表单已填入，当前由用户控制，请在查看器内提交。";
+        return (p.warning?p.warning+" ":p.accountSaved===true?"账号已保存。":p.accountSaved===false?"账号未保存。":"")+(p.mode==="manual"?"已确认完成网站登录并交还控制权。":p.control==="agent"?"已填入当前字段并交还 AI，浏览器未点击提交。":"表单已填入，当前由用户控制，请在查看器内提交。");
     }
-    if(p.state==="uncertain")return "请检查实际页面，不会自动重试。";
-    if(p.state==="cancelled"||p.state==="expired"||p.state==="stale")return "";
+    if(p.warning&&p.state!=="completed")return (p.accountSaved===true?"账号已保存。":p.accountSaved===false?"账号未保存。":"")+p.warning;
+    if(p.state==="uncertain")return (p.accountSaved===true?"账号已保存，本次未启用自动使用。":p.accountSaved===false?"账号未保存。":"")+"请检查实际页面，不会自动重试。";
+    if(p.state==="cancelled"||p.state==="expired"||p.state==="stale")return p.accountSaved===true?"账号已保存；未继续填写。":p.accountSaved===false?"账号未保存。":"";
     if(verification.value)return p.canClaim?"请接管原网页，手动完成验证后交还给 AI。":"当前设备无法处理此请求。";
     if(p.canClaim&&p.canResumePassword)return "确认使用本次已输入的密码，无需重输。";
     return p.canClaim&&!p.canFillOnce&&!p.canUseSaved&&p.mode!=="manual"?"此请求暂无可用的可信表单。":"";

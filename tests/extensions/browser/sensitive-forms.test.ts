@@ -14,8 +14,8 @@ const roots:string[]=[],logins:BrowserLogin[]=[];
 afterEach(()=>{for(const login of logins.splice(0))login.clearPendingPasswords();for(const p of roots.splice(0))rmSync(p,{recursive:true,force:true})});
 function fixture(encrypted=false){
  const dir=mkdtempSync(join(tmpdir(),"seed-form-test-"));roots.push(dir);
- const readJson=vi.fn(()=>[]),writeJson=vi.fn();
- const ctx={paths:{dataDir:dir},config:{host:()=>({serverPort:18789})},events:{emit:vi.fn(),broadcast:vi.fn()},host:{isAuthPrincipalActive:()=>true,isShuttingDown:()=>false,credentials:{assertReady:()=>encrypted,readJson,writeJson},runMaintenanceWork:(f:()=>unknown)=>f(),onAuthPrincipalRevoked:()=>()=>{}},agents:{isExtensionDisabled:()=>false}} as unknown as ExtensionContext;
+ const readJson=vi.fn(()=>[]),writeJson=vi.fn(),log={info:vi.fn(),warn:vi.fn()};
+ const ctx={log,paths:{dataDir:dir},config:{host:()=>({serverPort:18789})},events:{emit:vi.fn(),broadcast:vi.fn()},host:{isAuthPrincipalActive:()=>true,isShuttingDown:()=>false,credentials:{assertReady:()=>encrypted,readJson,writeJson},runMaintenanceWork:(f:()=>unknown)=>f(),onAuthPrincipalRevoked:()=>()=>{}},agents:{isExtensionDisabled:()=>false}} as unknown as ExtensionContext;
  const manager=new BrowserManager(ctx),login=new BrowserLogin(ctx,manager);logins.push(login);
  const task:Task={id:"t",taskId:"t",agentId:"a",sessionId:"",profileId:"p",branchId:1,generation:"g",revision:1,state:"running",control:"agent",tabs:[],tabId:"tab",viewport:{width:100,height:100,epoch:1},rssMb:null,lastActivity:Date.now(),createdAt:Date.now(),profilePath:"unused",launchKey:"key"};
  const row:LoginRequest={id:"r",taskId:"t",sessionId:"",agentId:"a",branchId:1,nativeTaskId:1,generation:"g",tabId:"tab",epoch:1,origin:"https://fixture.example",challenge:"challenge",fields:"both",automatic:true,originEpoch:1,mode:"login",state:"pending",revision:1,expiresAt:Date.now()+60000};
@@ -40,10 +40,72 @@ function fixture(encrypted=false){
   proof={...proof,...changes};const current=manager.touch(task.id,t=>{t.tabId=proof.tabId;t.viewport.epoch=proof.epoch});
   return login.create(current,2,String(++steps),{mode:"login",target:{tabId:proof.tabId,epoch:proof.epoch,passwordRef:"pwd"}});
  };
- return {login,manager,row,post,scope,writeJson,next,get fills(){return fills},setIdentityMatch(v:boolean){matchesSavedAccount=v},setPrincipal(p:Principal){principal=p},setViewer(v:boolean){viewer=v}};
+ return {login,manager,row,post,scope,writeJson,next,log,get fills(){return fills},setIdentityMatch(v:boolean){matchesSavedAccount=v},setPrincipal(p:Principal){principal=p},setViewer(v:boolean){viewer=v}};
 }
 const values={mode:"once",username:"synthetic-user",password:"synthetic-only"};
 describe("browser sensitive-form adapter",()=>{
+ it.each(["once","save"] as const)("closes the consumed form on an uncertain %s result while leaving card state unchanged",async mode=>{
+  const f=fixture(mode==="save");
+  const submitted={...values,mode,...(mode==="save"?{auto:false}:{})};
+  const opened=await f.post("login:r","open"),{ticket}=(await opened.json()).payload;
+  const resolve=vi.spyOn(f.login,"resolve").mockImplementation(async()=>{
+   f.manager.store.mutate(d=>{d.requests[0]!.state="uncertain"});
+   return f.login.row("r");
+  });
+  const response=await f.post("login:r","submit",{ticket,values:submitted});
+  expect(response.status).toBe(200);
+  expect((await response.json()).payload).toMatchObject({close:true,message:expect.stringContaining("不会自动重试")});
+  expect(f.login.row("r").state).toBe("uncertain");
+  expect((await f.post("login:r","submit",{ticket,values})).status).toBe(409);
+  expect(resolve).toHaveBeenCalledTimes(1);
+  expect(f.fills).toBe(0);
+  expect(f.log.warn).toHaveBeenCalledExactlyOnceWith(`[browser] Credential form result=uncertain; account save=${mode==="save"?"confirmed":"not-requested"}.`);
+  expect(JSON.stringify(f.log.warn.mock.calls)).not.toContain(values.password);
+  expect(JSON.stringify(f.log.warn.mock.calls)).not.toContain(values.username);
+ });
+ it.each(["uncertain","completed"] as const)("stores explicitly approved credentials before a %s result, with automatic use off",async outcome=>{
+  const f=fixture(true);
+  const worker=vi.mocked(f.manager.privateCall);
+  const opened=await f.post("login:r","open"),{ticket}=(await opened.json()).payload;
+  worker.mockImplementation(async(_id,op)=>{
+   if(op==="validateForm")return {valid:true} as never;
+   if(op==="fillLogin"){expect(f.writeJson).toHaveBeenCalledTimes(1);return {outcome} as never}
+   throw Error("Unexpected fixture operation");
+  });
+  const response=await f.post("login:r","submit",{ticket,values:{...values,mode:"save",auto:outcome==="uncertain"}});
+  expect(response.status).toBe(200);
+  expect((await response.json()).payload.close).toBe(true);
+  expect(f.writeJson).toHaveBeenCalledTimes(1);
+  expect(f.writeJson.mock.calls[0]?.[1]).toEqual([expect.objectContaining({auto:false})]);
+  expect(f.login.row("r")).toMatchObject({state:outcome,accountSaved:true});
+  expect(f.login.detail(f.login.row("r"),{kind:"owner"})).toMatchObject({state:outcome,accountSaved:true});
+  expect(outcome==="uncertain"?f.log.warn:f.log.info).toHaveBeenCalledExactlyOnceWith(`[browser] Credential form result=${outcome}; account save=confirmed.`);
+ });
+ it.each(["during validation","already stale"] as const)("saves an explicitly approved account even when the form becomes stale %s",async where=>{
+  const f=fixture(true);
+  const {ticket}=(await (await f.post("login:r","open")).json()).payload;
+  const worker=vi.mocked(f.manager.privateCall);
+  worker.mockImplementation(async()=>{throw Error("Synthetic unavailable form")});
+  if(where==="already stale")f.login.finish("r","stale");
+  const response=await f.post("login:r","submit",{ticket,values:{...values,mode:"save",auto:true}});
+  expect(response.status).toBe(200);expect((await response.json()).payload.close).toBe(true);
+  expect(f.writeJson).toHaveBeenCalledTimes(1);
+  expect(f.writeJson.mock.calls[0]?.[1]).toEqual([expect.objectContaining({auto:false})]);
+  expect(f.login.row("r")).toMatchObject({state:"stale",accountSaved:true});
+  expect(worker.mock.calls.some(call=>call[1]==="fillLogin")).toBe(false);
+  expect((await f.post("login:r","submit",{ticket,values:{...values,mode:"save",auto:true}})).status).toBe(409);
+  expect(f.writeJson).toHaveBeenCalledTimes(1);
+ });
+ it.each(["stale","cancelled","expired","completed"] as const)("closes the submitted input dialog for terminal %s",async state=>{
+  const f=fixture();const {ticket}=(await (await f.post("login:r","open")).json()).payload;
+  vi.spyOn(f.login,"resolve").mockImplementation(async()=>{
+   f.manager.store.mutate(d=>{d.requests[0]!.state=state});
+   return f.login.row("r");
+  });
+  const response=await f.post("login:r","submit",{ticket,values});
+  expect(response.status).toBe(200);expect((await response.json()).payload.close).toBe(true);
+  expect(f.login.row("r").state).toBe(state);expect(f.fills).toBe(0);
+ });
  it("saved login option uses the checkbox for automatic use without changing its value or default",async()=>{
   const f=fixture(),detail=f.login.detail.bind(f.login);
   vi.spyOn(f.login,"detail").mockImplementation((...args)=>({...detail(...args),canSave:true}));
@@ -209,7 +271,7 @@ describe("browser sensitive-form adapter",()=>{
   try{
    const submitted=await f.post(id,"submit",{ticket,values:{mode:"resume"}});
    expect(submitted.status).toBe(200);
-   expect((await submitted.json()).payload.message).toContain("请关闭并重新打开表单");
+   expect((await submitted.json()).payload).toMatchObject({close:true,message:expect.stringContaining("请重新打开表单")});
    expect(f.fills).toBe(1);
    const fresh=(await (await f.post(id,"open")).json()).payload;
    expect(fresh.form.fields[0].defaultValue).toBe("once");
@@ -260,7 +322,7 @@ describe("browser sensitive-form adapter",()=>{
   const accountId=second.form.fields.find((x:{id:string})=>x.id==="accountId").defaultValue;
   expect((await f.post(id,"submit",{ticket:second.ticket,values:{mode:"saved",accountId}})).status).toBe(200);
   expect(call.mock.calls.at(-1)?.[2]).toEqual({challenge:next.challenge,password:values.password});
-  expect(f.writeJson).toHaveBeenCalledTimes(1);
+  expect(f.writeJson).toHaveBeenCalledTimes(auto?2:1);
  });
  it("uses an already-saved automatic account for a script-driven username step and its matched password step",async()=>{
   const f=fixture(true),call=vi.mocked(f.manager.privateCall);

@@ -289,10 +289,14 @@ describe.runIf(enabled)("real dedicated browser worker",()=>{
    const beforeFill=await driver.call<FormSnapshot>("snapshot",{credentialTargets:true});
    const oldSubmit=beforeFill.elements.find(e=>e.role==="button");expect(oldSubmit).toBeDefined();
    const challenge=await driver.call<FormProof>("proveLogin",{tabId:beforeFill.tabId,epoch:beforeFill.epoch,usernameRef:beforeFill.elements.find(e=>e.role==="input"&&!e.secret)!.ref,passwordRef:beforeFill.elements.find(e=>e.secret)!.ref,loopbackOrigin:origin});
-   expect(challenge.automatic).toBe(false);
-   expect(await driver.call("fillLogin",{challenge:challenge.challenge,username:"synthetic-user",password:"synthetic-auto-blocked",automatic:true})).toEqual({outcome:"stale"});
-   expect(filled).toBe(false);
-   const confirmed=await driver.call<FormProof>("proveLogin",{tabId:beforeFill.tabId,epoch:beforeFill.epoch,usernameRef:beforeFill.elements.find(e=>e.role==="input"&&!e.secret)!.ref,passwordRef:beforeFill.elements.find(e=>e.secret)!.ref,loopbackOrigin:origin});
+   expect(challenge.automatic).toBe(true);
+   // Owner-consent model: a verified same-origin submission target allows the
+   // automatic fill; display mode no longer gates it.
+   expect(await driver.call("fillLogin",{challenge:challenge.challenge,username:"synthetic-user",password:"synthetic-auto-blocked",automatic:true})).toEqual({outcome:"completed"});
+   await vi.waitFor(()=>expect(filled).toBe(true));
+   // The automatic fill clears snapshot refs before filling; prove the refreshed page.
+   const afterAuto=await driver.call<FormSnapshot>("snapshot",{credentialTargets:true});
+   const confirmed=await driver.call<FormProof>("proveLogin",{tabId:afterAuto.tabId,epoch:afterAuto.epoch,usernameRef:afterAuto.elements.find(e=>e.role==="input"&&!e.secret)!.ref,passwordRef:afterAuto.elements.find(e=>e.secret)!.ref,loopbackOrigin:origin});
    await driver.call("validateForm",{challenge:confirmed.challenge});
    const entry=await driver.call<{outcome:string}>("fillLogin",{challenge:confirmed.challenge,username:"fixture-local-user",password:"synthetic-local-only"});
    expect(entry.outcome).toBe("completed");
@@ -331,12 +335,12 @@ describe.runIf(enabled)("real dedicated browser worker",()=>{
    expect(peerSnapshot.tabId).not.toBe(first.tabId);
    await expect(driver.call("proveLogin",{...staticBind,passwordRef:latest.elements.find(el=>el.secret)!.ref})).rejects.toMatchObject({code:"browser_login_stale"});
    const peerProof=await driver.call<FormProof>("proveLogin",{tabId:peerSnapshot.tabId,epoch:peerSnapshot.epoch,passwordRef:peerSnapshot.elements.find(el=>el.secret)!.ref,loopbackOrigin:origin});
-   expect(peerProof.automatic).toBe(false);
+   expect(peerProof.automatic).toBe(true);
    await driver.call("tab",{action:"close",tabId:peer.tabId});
    await driver.call("navigate",{action:"goto",url:origin+"/invalid-policy"});
    const invalid=await driver.call<WorkerSnapshot>("snapshot",{credentialTargets:true});
    const invalidProof=await driver.call<FormProof>("proveLogin",{tabId:invalid.tabId,epoch:invalid.epoch,passwordRef:invalid.elements.find(el=>el.secret)!.ref,loopbackOrigin:origin});
-   expect(invalidProof.automatic).toBe(false);
+   expect(invalidProof.automatic).toBe(true);
    await driver.call("navigate",{action:"goto",url:origin+"/identifier"});
    const identifier=await driver.call<WorkerSnapshot>("snapshot",{credentialTargets:true});
    const account=identifier.elements.find(el=>el.name==="identifier")!;
@@ -355,7 +359,7 @@ describe.runIf(enabled)("real dedicated browser worker",()=>{
    expect(password.loginTargets?.passwordRefs).toEqual([pwdRef]);
    await expect(driver.call("proveLogin",{...passwordBind,passwordRef:password.elements.find(el=>el.name==="reset")!.ref})).rejects.toMatchObject({code:"browser_login_fields",loginFieldIssue:{field:"password",reason:"new_password"}});
    const passwordProof=await driver.call<FormProof>("proveLogin",{...passwordBind,passwordRef:pwdRef});
-   expect(passwordProof).toMatchObject({originEpoch:identifierProof.originEpoch,fields:"password",automatic:false});
+   expect(passwordProof).toMatchObject({originEpoch:identifierProof.originEpoch,fields:"password",automatic:true});
    await driver.call("action",{...passwordBind,type:"click",ref:password.elements.find(el=>el.role==="button")!.ref});
    expect(await driver.call("fillLogin",{challenge:passwordProof.challenge,password:"synthetic-stale-only"})).toEqual({outcome:"stale"});
    expect((await driver.call<WorkerSnapshot>("snapshot",{credentialTargets:true})).elements.find(el=>el.name==="chosen")?.filled).toBe(false);

@@ -67,7 +67,7 @@ export class BrowserLogin {
     if(t.tabId!==request.target.tabId)throw new BrowserError("Login tab changed",409,"browser_login_stale");
     const allowLoopback=this.manager.store.read().origins.some(g=>scoped(g.scope,t)&&g.origin===origin&&g.expiresAt>Date.now()&&["http://127.0.0.1","http://[::1]"].some(prefix=>origin.startsWith(prefix+":")||origin===prefix)&&g.addresses.every(ip=>ip==="127.0.0.1"||ip==="::1"));
     proof=await this.manager.privateCall<FormProof>(t.id,"proveLogin",{...request.target,loopbackOrigin:allowLoopback?origin:undefined});
-    if(proof.tabId!==t.tabId||proof.epoch!==request.target.epoch)throw new BrowserError("Login page changed",409,"browser_login_stale");
+    if(proof.tabId!==t.tabId)throw new BrowserError("Login page changed",409,"browser_login_stale");
    }
    if(!await this.manager.scopeCurrent(t)){this.clearPassword(t.id);throw new BrowserError("Session changed",409)}
    this.manager.assertAgentCurrent(this.manager.task(t.id),t);
@@ -170,7 +170,7 @@ export class BrowserLogin {
   const pending=trusted&&(!row.claimedBy||row.claimedBy===principalKey(p))?this.passwordFor(row,p):undefined;
   const resume=forSensitiveForm&&pending?{usernameMasked:pending.usernameMasked,expiresAt:Math.min(row.expiresAt,pending.expiresAt)}:undefined;
   const preferSaved=forSensitiveForm&&row.fields==="password"&&savedAccounts.length===1&&this.choice(row)?.accountId===savedAccounts[0]!.id;
-  return {...(row.warning?{warning:row.warning}:{}),id:row.id,taskId:row.taskId,sessionId:row.sessionId,profileId:view?task.profileId:undefined,state:row.state,origin:view?row.origin:undefined,revision:row.revision,expiresAt:row.expiresAt,mode:row.mode,purpose:row.purpose,fields:row.fields,requiresConfirmation:trusted&&row.automatic!==true,control:view?task.control:undefined,canClaim,canFillOnce:trusted,canSave:encrypted&&p.kind==="owner",canUseSaved:encrypted&&savedAccounts.length>0,savedAccounts,canResumePassword:!!pending,resume,preferSaved,claimId:view&&row.claimedBy===principalKey(p)?row.claimId:undefined}
+  return {...(row.warning?{warning:row.warning}:{}),id:row.id,taskId:row.taskId,sessionId:row.sessionId,profileId:view?task.profileId:undefined,accountSaved:view?row.accountSaved:undefined,state:row.state,origin:view?row.origin:undefined,revision:row.revision,expiresAt:row.expiresAt,mode:row.mode,purpose:row.purpose,fields:row.fields,requiresConfirmation:trusted&&row.automatic!==true,control:view?task.control:undefined,canClaim,canFillOnce:trusted,canSave:encrypted&&p.kind==="owner",canUseSaved:encrypted&&savedAccounts.length>0,savedAccounts,canResumePassword:!!pending,resume,preferSaved,claimId:view&&row.claimedBy===principalKey(p)?row.claimId:undefined}
  }
  private trusted(p:SecureProof,permanent:boolean,noSecret=false){
   // Secret handling requires the owner-bound encrypted credential store; there is
@@ -196,13 +196,22 @@ export class BrowserLogin {
   const a:Account={id:randomUUID(),profileId,origin,label:stringValue(input.label,80,true)||u.hostname,username:stringValue(input.username,512,true),password:stringValue(input.password,4096),auto:input.auto===true};
   const rows=this.accounts();rows.push(a);this.saveAccounts(rows);return {id:a.id}
  }
+ upsertAccount(p:SecureProof,input:Record<string,unknown>){
+  // A re-submitted save must not create a second account for the same site:
+  // match profile+origin+username and update in place, otherwise create.
+  this.trusted(p,true,false);
+  const profileId=stringValue(input.profileId,80),origin=stringValue(input.origin,2048),username=stringValue(input.username,512,true);
+  const existing=this.accounts().find(a=>a.profileId===profileId&&a.origin===origin&&a.username===username);
+  if(existing)return this.updateAccount(p,existing.id,input);
+  return this.createAccount(p,input);
+ }
  updateAccount(p:SecureProof,id:string,input:Record<string,unknown>){this.trusted(p,true,input.username===undefined&&input.password===undefined);const rows=this.accounts(),a=rows.find(a=>a.id===id);if(!a)throw new BrowserError("Account not found",404);
   if(input.label!==undefined)a.label=stringValue(input.label,80);if(input.username!==undefined)a.username=stringValue(input.username,512,true);if(input.password!==undefined)a.password=stringValue(input.password,4096);if(typeof input.auto==="boolean")a.auto=input.auto;this.saveAccounts(rows);
   if(input.username!==undefined)for(const [taskId,choice] of this.choices)if(choice.accountId===id)this.choices.set(taskId,{...choice,accountId:undefined});
   return {id}
  }
  deleteAccount(p:SecureProof,id:string){this.trusted(p,true,true);this.saveAccounts(this.accounts().filter(a=>a.id!==id))}
- async resolve(id:string,p:SecureProof,input:Record<string,unknown>,fromSensitiveForm=false):Promise<LoginRequest&{warning?:string}>{
+ async resolve(id:string,p:SecureProof,input:Record<string,unknown>,fromSensitiveForm=false,manualSavedAccountId?:string):Promise<LoginRequest&{warning?:string}>{
   const start=this.row(id);
   if(finished(start.state))return start;
   if(start.state!=="claimed"||start.claimId!==input.claimId||start.claimedBy!==principalKey(p.principal)||start.revision!==input.revision)throw new BrowserError("Login claim changed",409);
@@ -218,7 +227,7 @@ export class BrowserLogin {
    if(finished(row.state))return row;
    if(row.state!=="claimed"||row.claimId!==input.claimId||row.revision!==input.revision||row.expiresAt<Date.now()||current.generation!==row.generation||row.mode!=="login"||!row.challenge||!row.fields||current.control==="human")throw new BrowserError("Login form changed",409);
    this.manager.assertPermission(p.principal,"login-once",current);this.trusted(p,mode==="save",mode==="saved");
-   let username="",password="",accountId:string|undefined;
+   let username="",password="",accountId=fromSensitiveForm&&mode==="save"?manualSavedAccountId:undefined;
    if(mode==="once"||mode==="save"){
     if(fromSensitiveForm||row.fields!=="password"||mode==="save")username=stringValue(input.username,512,row.fields==="password"&&!fromSensitiveForm);
     else if(input.username!==undefined)throw new BrowserError("This step only fills a password");
@@ -247,7 +256,7 @@ export class BrowserLogin {
    // A new intent either consumes or supersedes the previous one-time input.
    this.clearPassword(row.taskId);
    if(row.fields==="username")this.rememberChoice(row);
-   let outcome:Outcome="uncertain",warning:string|undefined;
+   let outcome:Outcome="uncertain",warning=fromSensitiveForm&&mode==="save"&&!accountId?"账号未能保存。":undefined;
    try{
     this.manager.assertPermission(p.principal,"login-once",current);this.trusted(p,mode==="save",mode==="saved");
     const result=await this.manager.privateCall<{outcome:Outcome}>(current.id,"fillLogin",fillValues(row,username,password));
@@ -255,8 +264,10 @@ export class BrowserLogin {
     if(outcome==="completed"&&mode==="save"){
      try{
       if(this.row(id).state!=="intent"||!this.manager.permissions(p.principal,"login-once",current))throw Error("Account save no longer authorized");
-      accountId=this.createAccount(p,{profileId:current.profileId,origin:row.origin,label:row.origin.slice(0,80),username,password,auto:input.auto===true}).id;
-     }catch{warning=row.fields==="username"?"已填入账号，但账号和密码未能保存。请在密码步骤重新输入。":"已填写当前网页字段，但账号未能保存。请勿重复填写当前页面。"}
+      if(fromSensitiveForm){
+       if(accountId&&input.auto===true)this.updateAccount(p,accountId,{auto:true});
+      }else accountId=this.createAccount(p,{profileId:current.profileId,origin:row.origin,label:row.origin.slice(0,80),username,password,auto:input.auto===true}).id;
+     }catch{warning=fromSensitiveForm&&(()=>{try{return this.row(id).accountSaved===true}catch{return false}})()?"账号已保存，但自动使用未启用。":row.fields==="username"?"已填入账号，但账号和密码未能保存。请在密码步骤重新输入。":"已填写当前网页字段，但账号未能保存。请勿重复填写当前页面。"}
     }
     if(outcome==="completed"&&this.row(id).state==="intent"){
      this.rememberChoice(row,this.stillMatches(accountId,username));
@@ -277,8 +288,9 @@ export class BrowserLogin {
    if(current.state!=="pending"||!current.challenge||current.expiresAt<=Date.now()||current.generation!==t.generation||t.control==="human"||this.manager.settings().trust!=="trusted-host"||!this.ctx.host.credentials.assertReady())return current;
    if(this.automaticAccount(current,t)?.id!==account.id)return current;
    const passwordStep=current.fields==="password";
-   // A page with scripts cannot guarantee an unattended both-field fill; the
-   // trusted card takes over instead of hard-blocking the flow.
+   // Automatic fills are consent-anchored, not display-anchored: a unique saved
+   // auto-use account plus the verified same-origin submission target decide;
+   // headless and headed share one boundary.
    if(current.fields==="both"&&current.automatic!==true)return current;
    const continuation=passwordStep?{expectedUsername:account.username}:{};
    let proof:{matchesSavedAccount?:boolean};

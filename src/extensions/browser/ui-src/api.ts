@@ -13,7 +13,7 @@ export type Task = {
 };
 export type PendingLogin = {
     id:string;taskId:string;sessionId?:string;state:string;origin?:string;revision:number;
-    expiresAt:number;canClaim:boolean;claimId?:string;mode?:"manual"|"login";purpose?:"human_verification";fields?:LoginFields;control?:"agent"|"human";canFillOnce?:boolean;canSave?:boolean;canUseSaved?:boolean;canResumePassword?:boolean; savedAccounts?:{id:string;label:string;usernameMasked:string}[];
+    expiresAt:number;canClaim:boolean;claimId?:string;accountSaved?:boolean;warning?:string;mode?:"manual"|"login";purpose?:"human_verification";fields?:LoginFields;control?:"agent"|"human";canFillOnce?:boolean;canSave?:boolean;canUseSaved?:boolean;canResumePassword?:boolean; savedAccounts?:{id:string;label:string;usernameMasked:string}[];
 };
 export type Status = {
     vendor:{installed:boolean;version?:string;chromiumRevision?:string;installing:boolean;checking:boolean;statusText:string;installButtonLabel:string;latest?:string};
