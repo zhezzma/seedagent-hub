@@ -1,8 +1,11 @@
 import type { HostAuthPrincipal } from "@seedagent/sdk";
 export type Permission = "viewer" | "control" | "login-once";
 export type Trust = "manual-only" | "trusted-host";
+export type DisplayMode="auto"|"headless"|"headed";
+// headless: true|false forces the mode for every task on this host; undefined (auto)
+// lets a model task pick via browser.open headed, and falls back to headless.
 export interface Settings { driver: "managed"|"system"; executablePath:string; headless?:boolean; profileDir?:string; workerUid?:number; workerGid?:number; maxTasks:number; maxTabs:number; idleMinutes:number; loginMinutes:number; memoryMb:number; trust:Trust; modelEnabled:boolean; modelCredentials:boolean }
-export const DEFAULT_SETTINGS: Settings = {driver:"managed",executablePath:"",headless:true,maxTasks:4,maxTabs:4,idleMinutes:10,loginMinutes:15,memoryMb:1536,trust:"manual-only",modelEnabled:false,modelCredentials:false};
+export const DEFAULT_SETTINGS: Settings = {driver:"managed",executablePath:"",maxTasks:4,maxTabs:4,idleMinutes:10,loginMinutes:15,memoryMb:1536,trust:"manual-only",modelEnabled:false,modelCredentials:false};
 export interface Scope { taskId:string; agentId:string; sessionId:string; profileId:string }
 export interface GrantScope { all?:boolean; taskId?:string; agentId?:string; profileId?:string }
 export interface Grant { id:string; deviceId:string; scope:GrantScope; permissions:Permission[]; expiresAt:number; revision:number }
@@ -12,7 +15,7 @@ export interface Tab { id:string; url:string; title:string; epoch:number; startP
 export interface Viewport {width:number;height:number;epoch:number}
 export interface NetworkDenial { host:string; reason:string; at:number }
 export type TaskState="starting"|"running"|"idle"|"stopping"|"stopped"|"lost";
-export interface Task extends Scope {id:string;branchId:number;generation:string;revision:number;state:TaskState;control:"agent"|"human";tabs:Tab[];tabId?:string;viewport:Viewport;rssMb:number|null;lastActivity:number;createdAt:number;workerPid?:number;workerStart?:number;workerExe?:string;workerScript?:string;cleanupUncertain?:boolean;dismissed?:boolean;startStage?:string;needsObservation?:boolean;credentialFocus?:boolean;lastDenial?:NetworkDenial;requestHash?:string;profilePath:string;launchKey:string;requestId?:string}
+export interface Task extends Scope {id:string;branchId:number;generation:string;revision:number;state:TaskState;control:"agent"|"human";tabs:Tab[];tabId?:string;viewport:Viewport;rssMb:number|null;lastActivity:number;createdAt:number;workerPid?:number;workerStart?:number;workerExe?:string;workerScript?:string;cleanupUncertain?:boolean;dismissed?:boolean;startStage?:string;needsObservation?:boolean;credentialFocus?:boolean;lastDenial?:NetworkDenial;requestHash?:string;profilePath:string;launchKey:string;requestId?:string;headless?:boolean}
 export type Principal = HostAuthPrincipal;
 export type RequestState="pending"|"claimed"|"intent"|"completed"|"cancelled"|"expired"|"stale"|"uncertain";
 export type Outcome="completed"|"cancelled"|"expired"|"stale"|"uncertain";
@@ -34,4 +37,11 @@ export function permitted(grants:readonly Grant[],principal:Principal,permission
  return principal.kind==="owner"||grants.some(g=>g.deviceId===principal.id&&g.expiresAt>now&&g.permissions.includes(permission)&&scoped(g.scope,target))
 }
 export function terminal(state:TaskState):boolean {return state==="stopped"||state==="lost"}
+// The single place that decides a task's display mode. A manual task (no
+// session) always follows the setting; a model task may override only in auto.
+export function taskHeadless(settings:Pick<Settings,"headless">,task:{sessionId?:string;headed?:boolean}):boolean {
+ const forced=settings.headless;
+ if(forced!==undefined)return forced;
+ return task.sessionId&&task.headed===true?false:true;
+}
 export function finished(state:RequestState):boolean{return ["completed","cancelled","expired","stale","uncertain"].includes(state)}

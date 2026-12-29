@@ -13,7 +13,7 @@ export class BrowserStore {
   try{
    const value:unknown=JSON.parse(readFileSync(this.path,"utf8"));
    if(!isRecord(value)||!isRecord(value.settings)||!Number.isSafeInteger(value.revision)||!["profiles","grants","origins","tasks","requests"].every(k=>Array.isArray(value[k])&&(value[k] as unknown[]).every(isRecord)))throw Error("bad store");
-   const data=value as unknown as BrowserData;data.settings.headless??=true;
+   const data=value as unknown as BrowserData;
    if(data.tasks.some(t=>t.control!=="agent"&&t.control!=="human"))throw Error("bad task control");
    return data;
   }catch{throw new BrowserError("Browser state unavailable; not overwritten",503)}
@@ -35,7 +35,13 @@ export function validatedSettings(raw:unknown,old:Settings):Settings {
  if("driver" in raw){if(raw.driver!=="managed"&&raw.driver!=="system")throw new BrowserError("Invalid driver");next.driver=raw.driver}
  for(const k of ["executablePath","profileDir"] as const)if(k in raw){const value=raw[k];if(typeof value!=="string"||value.length>2048||value.includes("\0"))throw new BrowserError("Invalid path");next[k]=value}
  for(const [k,min,max] of [["maxTasks",1,4],["maxTabs",1,8],["idleMinutes",1,60],["loginMinutes",1,30],["memoryMb",256,4096],["workerUid",1,2**31-1],["workerGid",1,2**31-1]] as const)if(k in raw){const n=raw[k];if((k==="workerUid"||k==="workerGid")&&(n===null||n==="")){delete next[k];continue}if(typeof n!=="number"||!Number.isInteger(n)||n<min||n>max)throw new BrowserError("Invalid numeric setting");next[k]=n}
- if("headless" in raw){if(typeof raw.headless!=="boolean")throw new BrowserError("Invalid browser display mode");next.headless=raw.headless}
+ if("headless" in raw){
+  // Accept the three-way display mode; store as true/false/undefined (auto).
+  if(raw.headless===null||raw.headless==="auto"||raw.headless===undefined)delete next.headless;
+  else if(raw.headless===true||raw.headless==="headless")next.headless=true;
+  else if(raw.headless===false||raw.headless==="headed")next.headless=false;
+  else throw new BrowserError("Invalid browser display mode");
+ }
  if("modelEnabled" in raw){if(typeof raw.modelEnabled!=="boolean")throw new BrowserError("Invalid model permission");next.modelEnabled=raw.modelEnabled}
  if("modelCredentials" in raw){if(typeof raw.modelCredentials!=="boolean")throw new BrowserError("Invalid model credential permission");next.modelCredentials=raw.modelCredentials}
  if("trust" in raw){if(raw.trust!=="manual-only"&&raw.trust!=="trusted-host")throw new BrowserError("Invalid trust mode");if(raw.trust==="trusted-host"&&old.trust!=="trusted-host"&&raw.acknowledgeRisk!==true)throw new BrowserError("Explicit acknowledgement of same-user/root risk required",403);next.trust=raw.trust}

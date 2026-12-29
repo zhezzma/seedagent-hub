@@ -18,7 +18,7 @@ it("settings follow another device's untouched fields and send only actual edite
  const f=compile(section(s,"function applySettings(","async function refresh(")+section(s,"async function saveSettings(","function editAccount("),
  {draft,dirty,status,ctx:{ui:{confirm:vi.fn()}},put,mutate:async(fn:()=>Promise<void>)=>fn()},"({applySettings,saveSettings})");
  f.applySettings(status.value.settings);
- expect(draft.value).toEqual({maxTasks:3,maxTabs:4,trust:"manual-only"});
+ expect(draft.value).toEqual({maxTasks:3,maxTabs:4,trust:"manual-only",headless:"auto"});
  await f.saveSettings();
  expect(put).toHaveBeenCalledWith(expect.anything(),"/settings",{maxTasks:3});
  expect(dirty.value.size).toBe(0);

@@ -7,7 +7,7 @@ import {createProfile,ensureWorkerUser,profileWorker,removeProfileDirectory,veri
 import {packagePath,runtimePath,status as runtimeStatus} from "./installer.js";
 import {normalizeAddress,createProxy,parseOrigin,authorizeOrigin} from "./network.js";
 import {launchDriver,cleanupOrphan,profileAvailable} from "./driver.js";
-import {BrowserError,finished,permitted,principalKey,terminal,type BrowserDriver,type Frame,type LoginRequest,type NetworkDenial,type Permission,type Principal,type Profile,type Scope,type Task,type WorkerResult,type Settings} from "./types.js";
+import {taskHeadless,BrowserError,finished,permitted,principalKey,terminal,type BrowserDriver,type Frame,type LoginRequest,type NetworkDenial,type Permission,type Principal,type Profile,type Scope,type Task,type WorkerResult,type Settings} from "./types.js";
 async function ctxBranch(ctx:ExtensionContext,tx:import("@earendil-works/pi-durable").Tx,branchId:number,rootId:import("@earendil-works/pi-durable").ConversationId){const meta=await ctx.sessions.readMeta(tx as never,branchId as never,BACKGROUND_CONTEXT);return !!meta&&!meta.deleted&&String(meta.ownerSessionId)===String(rootId)}
 type Lease={id:string;requestId:string;principal:Principal;expiresAt:number;receipts:Map<string,{hash:string;task?:Task}>};
 type Shared={driver:BrowserDriver;proxy:{close():void;recheck():void};tasks:Set<string>;hostTaskId:string;capturing?:boolean};
@@ -160,7 +160,7 @@ export class BrowserManager {
    return {id,directoryRemoved:true};
   })
  }
- async open(scope:Omit<Scope,"taskId"> & {branchId:number},url?:string,requestId?:string):Promise<Task>{
+ async open(scope:Omit<Scope,"taskId"> & {branchId:number;headed?:boolean},url?:string,requestId?:string):Promise<Task>{
   if(this.maintenance||this.ctx.host.isShuttingDown())throw new BrowserError("Browser unavailable",503);
   if(scope.sessionId&&!await this.scopeCurrent(scope))throw new BrowserError("Browser session changed",409);
   const assertAgentEnabled=()=>{
@@ -177,9 +177,11 @@ export class BrowserManager {
    const {settings}=data,active=data.tasks.filter(t=>!terminal(t.state));
    if(active.length>=settings.maxTasks||active.reduce((n,t)=>n+(t.rssMb??0),0)>=settings.memoryMb)throw new BrowserError("Browser resource limit",429);
    const group=this.groups.get(profile.id);
-   if(settings.headless===false&&active.some(t=>t.profileId===profile.id&&!!t.sessionId!==!!scope.sessionId))throw new BrowserError("Stop the existing browser before switching between manual headed and model tasks",409);
+   // One shared Chromium process serves a profile, so every task on it must use the same display mode.
+   const headless=taskHeadless(settings,{sessionId:scope.sessionId,headed:scope.headed});
+   if(active.some(t=>t.profileId===profile.id&&(t.headless??true)!==headless))throw new BrowserError("Stop the existing browser before switching this profile between headed and headless",409);
    if(data.tasks.some(t=>terminal(t.state)&&t.cleanupUncertain!==false&&t.profileId===profile.id)||(active.some(t=>t.profileId===profile.id)&&!group?.driver.health()))throw new BrowserError("Profile already running",409);
-   return {profile,settings};
+   return {profile,settings,headless};
   };
   assertAgentEnabled();
   const initial=this.store.read(),prior=receipt(initial);
@@ -187,7 +189,7 @@ export class BrowserManager {
   // Pure URL/profile checks happen before any mark or task reservation, so a
   // rejected attempt cannot permanently protect an otherwise ordinary session.
   const selected=checkProfile(initial),id=randomUUID(),now=Date.now();
-  const provisional:Task={...scope,taskId:id,id,profilePath:selected.profile.path,generation:randomUUID(),revision:1,state:"starting",control:scope.sessionId?"agent":"human",tabs:[],viewport:{width:1280,height:800,epoch:0},rssMb:null,lastActivity:now,createdAt:now,launchKey:randomUUID(),requestId,requestHash};
+  const provisional:Task={...scope,taskId:id,id,headless:selected.headless,profilePath:selected.profile.path,generation:randomUUID(),revision:1,state:"starting",control:scope.sessionId?"agent":"human",tabs:[],viewport:{width:1280,height:800,epoch:0},rssMb:null,lastActivity:now,createdAt:now,launchKey:randomUUID(),requestId,requestHash};
   if(scope.sessionId){
    if(!await this.scopeCurrent(scope))throw new BrowserError("Browser session changed",409);
    const current=this.store.read(),prior=receipt(current);if(prior)return prior;

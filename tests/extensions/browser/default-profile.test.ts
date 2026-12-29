@@ -1,4 +1,5 @@
 import {afterEach,beforeEach,describe,expect,it,vi} from "vitest";
+import {encodeSessionId} from "@seedagent/sdk";
 import {chmodSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,statSync,writeFileSync} from "node:fs";
 import {homedir,tmpdir} from "node:os";
 import {randomUUID} from "node:crypto";
@@ -13,7 +14,7 @@ import {createBrowserRoutes} from "../../../src/extensions/browser/browser-route
 import {CHROMIUM_REVISION,PLAYWRIGHT,runtimePath,packagePath} from "../../../src/extensions/browser/installer.js";
 import {profileWorker,verifyProfile} from "../../../src/extensions/browser/profiles.js";
 import {createBrowserTool} from "../../../src/extensions/browser/tool.js";
-import type {Settings,Task} from "../../../src/extensions/browser/types.js";
+import {taskHeadless,type Settings,type Task} from "../../../src/extensions/browser/types.js";
 
 const mocked=vi.hoisted(()=>({install:vi.fn(),cleanupOrphan:vi.fn(),profileAvailable:vi.fn()}));
 vi.mock("../../../src/extensions/browser/driver.js",async original=>({...await original<typeof import("../../../src/extensions/browser/driver.js")>(),cleanupOrphan:mocked.cleanupOrphan,profileAvailable:mocked.profileAvailable}));
@@ -67,7 +68,10 @@ afterEach(async()=>{
 describe("browser default profile provisioning",()=>{
  it("preserves headless by default and saves an explicit manual display mode",async()=>{
   const {manager,request}=fixture();
-  expect(manager.settings().headless).toBe(true);
+  expect(manager.settings().headless).toBeUndefined();
+  expect((await request("/settings","PUT",ownerHeaders,{headless:"auto"})).status).toBe(200);expect(manager.settings().headless).toBeUndefined();
+  expect((await request("/settings","PUT",ownerHeaders,{headless:"headed"})).status).toBe(200);expect(manager.settings().headless).toBe(false);
+  expect((await request("/settings","PUT",ownerHeaders,{headless:"headless"})).status).toBe(200);expect(manager.settings().headless).toBe(true);
   expect((await request("/settings","PUT",ownerHeaders,{headless:false})).status).toBe(200);
   expect(manager.settings().headless).toBe(false);
   expect((await request("/settings","PUT",ownerHeaders,{headless:"false"})).status).toBe(400);
@@ -85,13 +89,29 @@ describe("browser default profile provisioning",()=>{
   expect(()=>browserDisplayEnv(false,"linux",{PATH:"/usr/bin"})).toThrow(expect.objectContaining({code:"browser_display_required"}));
   expect(browserDisplayEnv(false,"linux",{DISPLAY:":0",XAUTHORITY:"/test/authority",SECRET:"not forwarded"})).toEqual({DISPLAY:":0",XAUTHORITY:"/test/authority"});
  });
- it.each([false,true])("does not mix a manually headed profile with an AI session (running AI: %s)",async(runningAI)=>{
+ it.each([
+  // [setting, is AI task, headed, expected headless]
+  [undefined,false,undefined,true],   // auto: manual defaults headless
+  [undefined,true,undefined,true],    // auto: AI defaults headless
+  [undefined,true,false,true],        // auto: AI headed:false stays headless
+  [undefined,true,true,false],        // auto: AI may pick headed
+  [true,true,true,true],              // forced headless ignores headed
+  [false,true,undefined,false],       // forced headed
+  [false,false,undefined,false],
+ ])("resolves display mode (setting=%s, ai=%s, headed=%s)",(headless,ai,headed,expected)=>{
+  expect(taskHeadless({headless},{sessionId:ai?"session":"",headed})).toBe(expected);
+ });
+ it("does not mix headed and headless tasks on one profile",async()=>{
   const {manager}=fixture(),p=manager.newProfile("Default");
-  const task:Task={id:"running",taskId:"running",agentId:runningAI?"agent":"",sessionId:runningAI?"session":"",profileId:p.id,profilePath:p.path,branchId:0,generation:"fixture",revision:1,state:"running",control:runningAI?"agent":"human",tabs:[],viewport:{width:1280,height:800,epoch:0},rssMb:null,lastActivity:0,createdAt:0,launchKey:"fixture"};
-  manager.store.mutate(d=>{d.settings.headless=false;d.tasks.push(task)});
+  const running:Task={id:"running",taskId:"running",agentId:"",sessionId:"",profileId:p.id,profilePath:p.path,branchId:0,generation:"fixture",revision:1,state:"running",control:"human",tabs:[],viewport:{width:1280,height:800,epoch:0},rssMb:null,lastActivity:0,createdAt:0,headless:false};
+  manager.store.mutate(d=>{d.tasks.push(running)});
   vi.spyOn(manager,"scopeCurrent").mockResolvedValue(true);
   try{
-   await expect(manager.open({agentId:runningAI?"":"agent",sessionId:runningAI?"":"session",profileId:p.id,branchId:0})).rejects.toMatchObject({message:"Stop the existing browser before switching between manual headed and model tasks",status:409});
+   const sid=encodeSessionId("agent",1 as never);
+   // Same mode is admitted past the profile check (fails later only because no driver is installed);
+   // the opposite mode is rejected before any launch.
+   await expect(manager.open({agentId:"agent",sessionId:sid,profileId:p.id,branchId:0,headed:true})).rejects.not.toMatchObject({message:"Stop the existing browser before switching this profile between headed and headless"});
+   await expect(manager.open({agentId:"agent",sessionId:sid,profileId:p.id,branchId:0})).rejects.toMatchObject({message:"Stop the existing browser before switching this profile between headed and headless",status:409});
   }finally{manager.store.mutate(d=>{d.tasks=[]})}
  });
  it("defaults to four browser tasks without overwriting an existing saved limit",()=>{

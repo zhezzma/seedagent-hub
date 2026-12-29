@@ -145,7 +145,7 @@ export async function verifyBrowserDisplay(display:Record<string,string>,env:Nod
  catch{throw new BrowserError("The browser worker cannot connect to the configured graphical display; check DISPLAY and XAUTHORITY for the worker account",503,"browser_display_unreachable")}
 }
 export async function launchDriver(ctx:ExtensionContext,settings:Settings,profile:Profile,task:Task,proxy:{server:string;username:string;password:string},url?:string,onProof?:(proof:Pick<Task,"workerPid"|"workerStart"|"workerExe"|"workerScript">)=>void,onStage?:(stage:string)=>void,beforeStart?:()=>Promise<void>):Promise<IpcDriver>{
- const headless=settings.headless!==false||!!task.sessionId;
+ const headless=task.headless!==false;
  const displayEnv=browserDisplayEnv(headless);
  const {runtime,executable}=await resolveDriver(ctx,settings);
  const profilePath=verifyProfile(profile);

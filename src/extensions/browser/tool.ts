@@ -10,7 +10,7 @@ const id=Type.String({minLength:1,maxLength:120});
 const str=Type.String({maxLength:2048});
 const tabId=Type.Optional(id);
 const schema=Type.Union([
- Type.Object({action:Type.Literal("open"),profileId:Type.Optional(id),url:Type.Optional(str)},{additionalProperties:false}),
+ Type.Object({action:Type.Literal("open"),profileId:Type.Optional(id),url:Type.Optional(str),headed:Type.Optional(Type.Boolean())},{additionalProperties:false}),
  Type.Object({action:Type.Literal("navigate"),taskId:id,tabId,url:str},{additionalProperties:false}),
  Type.Object({action:Type.Literal("snapshot"),taskId:id,tabId},{additionalProperties:false}),
  Type.Object({action:Type.Literal("click"),taskId:id,tabId,ref:id,epoch:Type.Integer()},{additionalProperties:false}),
@@ -58,7 +58,7 @@ export function createBrowserTool(ctx:ExtensionContext,manager:BrowserManager,lo
   return text({requestId:row.id,outcome:row.state,taskId:row.taskId,control,filled,submitted:false,verified:false,next:control==="agent"?"snapshot":"user_continue_in_viewer",...(row.fields==="username"?{message:"仅填了账号，未点击提交。先 snapshot 判断是否需点击本步‘下一步’；翻页后重新 snapshot。若已选账号且只需填写密码，从 loginTargets.passwordRefs 选当前密码框，只传 passwordRef。Browser 按账号设置自动用或询问，别让用户重输。"}:{})});
  }
  return defineTool({
-  name:"browser",description:`操作服务器专用浏览器。open 可省略 profileId；list 返回当前会话任务和资料。其他操作：navigate、snapshot、click/fill、scroll、tab、wait、stop。禁止任意脚本、Cookie、原始 CDP 和文件访问。未经授权，不得复制敏感浏览内容到共享文件或其他会话。
+  name:"browser",description:`操作服务器专用浏览器。open 可省略 profileId；list 返回当前会话任务和资料。open 带 headed:true 时用有头窗口（需要宿主有图形显示，Linux 需先配置 DISPLAY），用于人工验证等需要看到真实窗口的场景；仅在设置为“自动”时生效，设置为无头或有头时所有任务强制该模式。同一 Profile 不能混用有头与无头任务。其他操作：navigate、snapshot、click/fill、scroll、tab、wait、stop。禁止任意脚本、Cookie、原始 CDP 和文件访问。未经授权，不得复制敏感浏览内容到共享文件或其他会话。
 登录：先 snapshot，判断是账号步、密码步还是账号密码同页。loginTargets 只列本快照可作为账号/密码输入的候选 ref（不是发送凭据的授权）；结合 elements 的标签、type、name、autocomplete 判断语义，不猜测。账号已选中且只需填密码时，从 loginTargets.passwordRefs 选实际密码输入框；不要选显示账号的文字/按钮，也不要选“显示密码”按钮。新密码和验证码不是登录密码。
 调用 {action:"wait", mode:"login", taskId, tabId, epoch, usernameRef?, passwordRef?}，原样使用同一份最新 snapshot 的 tabId、epoch、ref；从 snapshot 到调用之间不要点击、再次拍快照或换标签。账号步仅传 usernameRef，密码步仅传 passwordRef（完全省略 usernameRef）；只有本步确实要填同一表单的两个输入框才同时传。没有明确候选时不要猜；页面若正在加载，wait page 后重新 snapshot。
 Browser 用扩展自己的加密账号库，不是 secret-vault。已保存的「自动使用」且当前页面通过校验才直接填；否则通过浏览器登录卡打开可信宿主表单确认。仅本次填写的分步登录，在账号页输入后，密码页可能需要确认使用本次已输入的密码，不代表需要重新输入。快照不返回输入值；filled:true/false 只表示网页输入框有无内容，不表示密码有没有保存或暂存。不要在聊天或工具参数中索要、传递密码或验证码，也不要通过网页普通 fill 传递。只有确有登录卡时才说“请在浏览器安全登录卡继续”，不要让用户重输。
@@ -88,7 +88,7 @@ Browser 用扩展自己的加密账号库，不是 secret-vault。已保存的�
      const profiles=manager.modelProfiles(),profileId=args.profileId??profiles[0]?.id;
      if(!profileId)throw new BrowserError("No valid browser profile; ask the owner to initialize a profile (初始化资料) or check existing profiles in Browser Settings",503);
      if(!profiles.some(p=>p.id===profileId))throw new BrowserError("Browser profile unavailable; check dedicated profiles in Settings",404);
-     const task=await ctx.host.runMaintenanceWork(()=>manager.open({...s,profileId},args.url,"tool:"+api.callId));
+     const task=await ctx.host.runMaintenanceWork(()=>manager.open({...s,profileId,...(args.headed===undefined?{}:{headed:args.headed})},args.url,"tool:"+api.callId));
      // Public card is only a stable resource identity, no page/credential data.
      await api.commit(async tx=>{await tx.appendEntry(api.conversationId,{kind:"browser:task",data:{taskId:task.id}})},context);
      // Until actual page access, retain only opaque task identity in chat.

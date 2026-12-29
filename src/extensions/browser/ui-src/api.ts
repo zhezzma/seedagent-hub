@@ -17,7 +17,7 @@ export type PendingLogin = {
 };
 export type Status = {
     vendor:{installed:boolean;version?:string;chromiumRevision?:string;installing:boolean;checking:boolean;statusText:string;installButtonLabel:string;latest?:string};
-    settings:{driver:"managed"|"system";executablePath:string;headless?:boolean;profileDir?:string;workerUid?:number;workerGid?:number;maxTasks:number;maxTabs:number;idleMinutes:number;loginMinutes:number;memoryMb:number;trust:"manual-only"|"trusted-host";modelEnabled:boolean;modelCredentials:boolean};
+    settings:{driver:"managed"|"system";executablePath:string;headless?:boolean|"auto"|"headless"|"headed";profileDir?:string;workerUid?:number;workerGid?:number;maxTasks:number;maxTabs:number;idleMinutes:number;loginMinutes:number;memoryMb:number;trust:"manual-only"|"trusted-host";modelEnabled:boolean;modelCredentials:boolean};
     capabilities:{owner:boolean;workerRequired?:boolean;encrypted:boolean;canInstall:boolean;canView:boolean;canControl:boolean;canLoginOnce:boolean};
     running:number;rssMb:number|null;lastDenial?:NetworkDenial;
 };
