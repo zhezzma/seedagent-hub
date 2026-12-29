@@ -3,8 +3,8 @@ import { computed, ref, watch, onBeforeUnmount, onMounted } from "vue";
 import { useHostContext } from "@seedagent/sdk/ui";
 import { type Task, sameFrame, taskPath, apiPrefix, alive } from "./api";
 type FrameMeta={generation:string;epoch:number;tabId:string;width:number;height:number};
-// Worker screenshot allows 4500ms; include transport/decoding margin.
-const FRAME_TIMEOUT=6000;
+// Worker screenshot allows 8000ms and the driver IPC call caps at 12000ms, so the backend always answers within ~12s; the same window must also cover blob transfer and decode (the timer is cleared only after decode).
+const FRAME_TIMEOUT=12500;
 const props=withDefaults(defineProps<{task?:Task;interval?:number;alt?:string;resetKey?:string;dark?:boolean}>(),{interval:2000,alt:"浏览器实时预览"});
 const emit=defineEmits<{frame:[meta:FrameMeta];invalid:[];stale:[]}>();
 const ctx=useHostContext(),gateway=ctx.api.getBaseUrl();
@@ -13,7 +13,8 @@ let meta:FrameMeta|undefined,timer:ReturnType<typeof setTimeout>|undefined,expir
 let ctrl:AbortController|undefined,stopped=false,polling=false,seq=0,lastFrameAt=0,lastStaleAt=0;
 function clear(){
     if(url.value)URL.revokeObjectURL(url.value);
-    url.value="";meta=undefined;interrupted.value=false;emit("invalid");
+    // Switching/stopping the task ends the old connectivity verdict with the old pixels: both the poll not-viewable path and invalidate() funnel through here.
+    url.value="";meta=undefined;interrupted.value=false;unreachable.value=false;emit("invalid");
 }
 function invalidate(){++seq;ctrl?.abort();clear();}
 function viewable(t:Task|undefined):t is Task & {tabId:string}{
@@ -36,7 +37,7 @@ async function poll(){
         if(!viewable(task))clear();
         timer=setTimeout(poll,props.interval);return;
     }
-    polling=true;const request=ctrl=new AbortController(),timeout=setTimeout(()=>request.abort(),FRAME_TIMEOUT);
+    polling=true;let timedOut=false;const request=ctrl=new AbortController(),timeout=setTimeout(()=>{timedOut=true;request.abort();},FRAME_TIMEOUT);
     let next="",rateLimitDelay=0,responded=false;
     try{
         const r=await ctx.api.fetch(apiPrefix+taskPath(task.id,"/frame"),{method:"GET",cache:"no-store",signal:request.signal});
@@ -62,8 +63,9 @@ async function poll(){
         url.value=next;next="";lastFrameAt=Date.now();interrupted.value=false;
         if(previous)URL.revokeObjectURL(previous);
     }catch{
-        // Rejected before any response while still current (transport failure or FRAME_TIMEOUT abort) means unreachable; post-response decode failures keep the last page and retry.
-        if(serial===seq&&!responded)unreachable.value=true;
+        // Our own FRAME_TIMEOUT abort means capture or decode is merely slow: only mark the update as interrupted. A rejection before any response that we did not cause is a transport failure (network down); invalidate()'s abort stays excluded via serial!==seq and post-response decode failures keep the last page.
+        if(serial===seq&&timedOut)interrupted.value=true;
+        if(serial===seq&&!timedOut&&!responded)unreachable.value=true;
     }
     finally{
         if(next)URL.revokeObjectURL(next);

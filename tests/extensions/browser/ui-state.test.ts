@@ -201,6 +201,50 @@ it("connectivity follows real frame requests, not the navigator.onLine flag",asy
  expect(unreachable.value).toBe(false);expect(fetch).toHaveBeenCalledTimes(2);
 });
 
+it("treats our own FRAME_TIMEOUT abort as an interrupted update, not a dead network",async()=>{
+ const s=ui("BrowserFrame.vue"),url={value:"previous"},interrupted={value:false},unreachable={value:false};
+ const props={task:{id:"t",generation:"g",tabId:"tab",viewport:{epoch:2,width:100,height:80}},interval:125};
+ const fetch=vi.fn((_path:string,options:{signal:AbortSignal})=>new Promise<never>((_resolve,reject)=>{
+  options.signal.addEventListener("abort",()=>reject(new Error("aborted")),{once:true});
+ }));
+ vi.useFakeTimers();
+ try{
+  const f=compile(section(s,"const FRAME_TIMEOUT=","const props=")+"let stopped=false,polling=false,seq=0,ctrl,timer,lastFrameAt=0,meta;"+section(s,"async function poll(","function loaded("),
+   {props,visible:()=>true,ctx:{api:{fetch}},apiPrefix:"",taskPath:()=>"/frame",setTimeout,clearTimeout,
+    url,interrupted,unreachable},"({poll})");
+  const pending=f.poll();
+  await vi.advanceTimersByTimeAsync(12499);
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(interrupted.value).toBe(false);expect(unreachable.value).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  await pending;
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(interrupted.value).toBe(true);expect(unreachable.value).toBe(false);
+  expect(url.value).toBe("previous");
+ }finally{vi.clearAllTimers();vi.useRealTimers()}
+});
+
+it("clear() and invalidate() drop a stale unreachable notice when the task switches or stops",async()=>{
+ const s=ui("BrowserFrame.vue"),unreachable={value:false},interrupted={value:false},url={value:""};
+ const props={task:{id:"t",canView:true,generation:"g",tabId:"tab",viewport:{epoch:1,width:100,height:80}},interval:125};
+ const handles=new Set<object>(),fakeSetTimeout=()=>{const h={};handles.add(h);return h;},fakeClearTimeout=(h:object)=>{handles.delete(h);};
+ const offline=deferred<unknown>(),offline2=deferred<unknown>();
+ const fetch=vi.fn().mockReturnValueOnce(offline.promise).mockReturnValueOnce(offline2.promise);
+ const emit=vi.fn();
+ const f=compile(section(s,"const FRAME_TIMEOUT=","const props=")+"let stopped=false,polling=false,seq=0,ctrl,timer,lastFrameAt=0,meta;"+section(s,"function clear(","async function poll(")+section(s,"async function poll(","function loaded("),
+  {props,alive:()=>true,gateway:"fixture",document:{hidden:false},ctx:{api:{fetch,getBaseUrl:()=>"fixture"},shared:{get:()=>"other"}},
+   apiPrefix:"",taskPath:()=>"/frame",setTimeout:fakeSetTimeout,clearTimeout:fakeClearTimeout,
+   url,interrupted,unreachable,emit,URL:{createObjectURL:vi.fn(),revokeObjectURL:vi.fn()}},"({clear,invalidate,poll})");
+ const first=f.poll();offline.reject(new TypeError("network down"));await first;
+ expect(unreachable.value).toBe(true);
+ f.invalidate();
+ expect(unreachable.value).toBe(false);expect(url.value).toBe("");expect(emit).toHaveBeenCalledWith("invalid");
+ const second=f.poll();offline2.reject(new TypeError("network down"));await second;
+ expect(unreachable.value).toBe(true);
+ f.clear();
+ expect(unreachable.value).toBe(false);expect(emit).toHaveBeenCalledTimes(2);
+});
+
 it("login card does not show finished while loading or act on the old request after switching cards",async()=>{
  const s=ui("BrowserLoginCard.vue"),props={data:{requestId:"a"}},pending={value:undefined as undefined|{id:string;canClaim:boolean;taskId:string;mode:string}},loading={value:true},error={value:""},openViewer=vi.fn();
  let reply=deferred<unknown>();
