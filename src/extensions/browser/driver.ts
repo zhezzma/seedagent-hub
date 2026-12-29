@@ -1,6 +1,6 @@
 import {fork,execFile,type ChildProcess} from "node:child_process";
 import {promisify} from "node:util";
-import {existsSync,readFileSync,readdirSync,mkdirSync,statSync,readlinkSync,lstatSync,realpathSync} from "node:fs";
+import {accessSync,constants,existsSync,readFileSync,readdirSync,mkdirSync,statSync,readlinkSync,lstatSync,realpathSync} from "node:fs";
 import {basename,isAbsolute,join} from "node:path";
 import {randomUUID} from "node:crypto";
 import type {ExtensionContext} from "@seedagent/sdk";
@@ -124,7 +124,29 @@ export class IpcDriver implements BrowserDriver {
   }catch{return null}
  }
 }
+export function browserDisplayEnv(headless:boolean,platform:NodeJS.Platform=process.platform,env:NodeJS.ProcessEnv=process.env):Record<string,string>{
+ if(headless||platform!=="linux")return {};
+ // This extension never starts a display server. A headed manual browser only
+ // reuses a DISPLAY the host process already has, so the X cookie is readable
+ // by the same account (or the configured worker account) that runs Chromium.
+ if(!env.DISPLAY?.trim())throw new BrowserError("Headed browser requires a graphical display: configure DISPLAY for the host process (for example start Xvfb as the administrator and set DISPLAY in the service environment), or switch to headless mode",503,"browser_display_required");
+ return {DISPLAY:env.DISPLAY,...(env.XAUTHORITY?{XAUTHORITY:env.XAUTHORITY}:{})};
+}
+// A configured display can belong to another login account. Check the actual
+// worker credentials (not the privileged host) when the X11 diagnostic exists.
+const executableOnPath=(env:NodeJS.ProcessEnv,name:string)=>(env.PATH??"").split(":").filter(Boolean).map(dir=>join(dir,name)).find(file=>{try{accessSync(file,constants.X_OK);return statSync(file).isFile()}catch{return false}});
+export async function verifyBrowserDisplay(display:Record<string,string>,env:NodeJS.ProcessEnv,worker?:{uid:number;gid:number}){
+ if(!display.DISPLAY)return;
+ const command=executableOnPath(env,"xdpyinfo");
+ // Do not add a mandatory diagnostic dependency. Chromium also checks display
+ // authentication itself when it opens a window.
+ if(!command)return;
+ try{await pexec(command,[],{env,...worker,timeout:3000,maxBuffer:1024*1024})}
+ catch{throw new BrowserError("The browser worker cannot connect to the configured graphical display; check DISPLAY and XAUTHORITY for the worker account",503,"browser_display_unreachable")}
+}
 export async function launchDriver(ctx:ExtensionContext,settings:Settings,profile:Profile,task:Task,proxy:{server:string;username:string;password:string},url?:string,onProof?:(proof:Pick<Task,"workerPid"|"workerStart"|"workerExe"|"workerScript">)=>void,onStage?:(stage:string)=>void,beforeStart?:()=>Promise<void>):Promise<IpcDriver>{
+ const headless=settings.headless!==false||!!task.sessionId;
+ const displayEnv=browserDisplayEnv(headless);
  const {runtime,executable}=await resolveDriver(ctx,settings);
  const profilePath=verifyProfile(profile);
  if(!await profileAvailable(profilePath))throw new BrowserError("Profile may already be running",409);
@@ -140,13 +162,14 @@ export async function launchDriver(ctx:ExtensionContext,settings:Settings,profil
  // This exact audited source is bundled into the extension. The SDK builder
  // does not copy cjs static assets; materialize the fixed source, no eval/user code.
  writeFileAtomicSync(script,WORKER_SOURCE,{windowsRetry:{}});
- const env=minimalEnv({PLAYWRIGHT_BROWSERS_PATH:join(runtimePath(ctx),"browsers"),...(worker?{HOME:profilePath,XDG_RUNTIME_DIR:profilePath}:{})});
+ const env=minimalEnv({...displayEnv,PLAYWRIGHT_BROWSERS_PATH:join(runtimePath(ctx),"browsers"),...(worker?{HOME:profilePath,XDG_RUNTIME_DIR:profilePath}:{})});
+ await verifyBrowserDisplay(displayEnv,env,worker);
  const child=fork(script,[task.launchKey],{execPath:process.execPath,execArgv:[],env,stdio:["ignore","ignore","ignore","ipc"],detached:process.platform!=="win32",windowsHide:true,...worker});
  if(!child.pid)throw new BrowserError("Browser worker failed to launch",503);
  const driver=new IpcDriver(child,0,onStage,[profilePath,downloadsPath,runtime,executable]);
  const proof=await identity(child.pid).catch(()=>undefined);
  if(!proof?.created||!proof.exe||!arg(proof,task.launchKey)||!arg(proof,script)){await driver.close();throw new BrowserError("Browser worker identity unavailable",503)}
  driver.startTime=proof.created;
- try{onProof?.({workerPid:child.pid,workerStart:proof.created,workerExe:proof.exe,workerScript:script});await beforeStart?.();await driver.call("start",{taskId:task.id,packagePath:packagePath(runtime),executable,settings,profilePath,downloadsPath,generation:task.generation,proxy,url},35000);return driver}
+ try{onProof?.({workerPid:child.pid,workerStart:proof.created,workerExe:proof.exe,workerScript:script});await beforeStart?.();await driver.call("start",{taskId:task.id,packagePath:packagePath(runtime),executable,settings:{...settings,headless},profilePath,downloadsPath,generation:task.generation,proxy,url},35000);return driver}
  catch(e){await driver.close();throw e}
 }

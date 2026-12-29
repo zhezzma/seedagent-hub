@@ -1,8 +1,8 @@
 import type { HostAuthPrincipal } from "@seedagent/sdk";
 export type Permission = "viewer" | "control" | "login-once";
 export type Trust = "manual-only" | "trusted-host";
-export interface Settings { driver: "managed"|"system"; executablePath:string; profileDir?:string; workerUid?:number; workerGid?:number; maxTasks:number; maxTabs:number; idleMinutes:number; loginMinutes:number; memoryMb:number; trust:Trust; modelEnabled:boolean; modelCredentials:boolean }
-export const DEFAULT_SETTINGS: Settings = {driver:"managed",executablePath:"",maxTasks:4,maxTabs:4,idleMinutes:10,loginMinutes:15,memoryMb:1536,trust:"manual-only",modelEnabled:false,modelCredentials:false};
+export interface Settings { driver: "managed"|"system"; executablePath:string; headless?:boolean; profileDir?:string; workerUid?:number; workerGid?:number; maxTasks:number; maxTabs:number; idleMinutes:number; loginMinutes:number; memoryMb:number; trust:Trust; modelEnabled:boolean; modelCredentials:boolean }
+export const DEFAULT_SETTINGS: Settings = {driver:"managed",executablePath:"",headless:true,maxTasks:4,maxTabs:4,idleMinutes:10,loginMinutes:15,memoryMb:1536,trust:"manual-only",modelEnabled:false,modelCredentials:false};
 export interface Scope { taskId:string; agentId:string; sessionId:string; profileId:string }
 export interface GrantScope { all?:boolean; taskId?:string; agentId?:string; profileId?:string }
 export interface Grant { id:string; deviceId:string; scope:GrantScope; permissions:Permission[]; expiresAt:number; revision:number }

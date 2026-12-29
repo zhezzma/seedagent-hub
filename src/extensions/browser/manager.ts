@@ -177,6 +177,7 @@ export class BrowserManager {
    const {settings}=data,active=data.tasks.filter(t=>!terminal(t.state));
    if(active.length>=settings.maxTasks||active.reduce((n,t)=>n+(t.rssMb??0),0)>=settings.memoryMb)throw new BrowserError("Browser resource limit",429);
    const group=this.groups.get(profile.id);
+   if(settings.headless===false&&active.some(t=>t.profileId===profile.id&&!!t.sessionId!==!!scope.sessionId))throw new BrowserError("Stop the existing browser before switching between manual headed and model tasks",409);
    if(data.tasks.some(t=>terminal(t.state)&&t.cleanupUncertain!==false&&t.profileId===profile.id)||(active.some(t=>t.profileId===profile.id)&&!group?.driver.health()))throw new BrowserError("Profile already running",409);
    return {profile,settings};
   };

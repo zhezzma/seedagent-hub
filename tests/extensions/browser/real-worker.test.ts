@@ -53,6 +53,32 @@ describe.runIf(enabled)("real dedicated browser worker",()=>{
  },60000);
  afterAll(()=>{if(sharedRoot)rmSync(sharedRoot,{recursive:true,force:true})});
 
+ it.runIf(process.env.SEED_BROWSER_TEST_HEADED==="1")("starts a visible manual browser with an isolated blank page and no automation tells",async()=>{
+  const root=mkdtempSync(join(tmpdir(),"seed-browser-headed-"));
+  const profile=createProfile(root,"headed-fixture",undefined,[],[]),profilePath=profile.path;
+  const scope:Scope={taskId:"t-headed",profileId:profile.id,agentId:"",sessionId:""};
+  const task:Task={...scope,id:"t-headed",branchId:0,generation:"g-headed",revision:1,state:"starting",control:"human",tabs:[],viewport:{width:1280,height:800,epoch:0},rssMb:null,lastActivity:Date.now(),createdAt:Date.now(),launchKey:"fixture-headed-only",profilePath};
+  const server=createServer((req,res)=>{res.writeHead(200,{"Content-Type":"text/html"});res.end("<!doctype html><title>seed</title><script>document.title='webdriver='+navigator.webdriver+';headlessUA='+navigator.userAgent.includes('Headless')</script>")});
+  await new Promise<void>(r=>server.listen(0,"127.0.0.1",()=>r()));
+  const origin="http://127.0.0.1:"+(server.address() as {port:number}).port;
+  let proxy:Awaited<ReturnType<typeof createProxy>>|undefined;
+  let driver:Awaited<ReturnType<typeof launchDriver>>|undefined;
+  try{
+   proxy=await createProxy(scope,()=>[{id:"headed-grant",origin,addresses:["127.0.0.1"],scope:{profileId:profile.id},expiresAt:Date.now()+600000,revision:1}],new Set());
+   driver=await launchDriver(ctx,{...sharedSettings,headless:false},profile,task,proxy);
+   expect(driver.health()).toBe(true);
+   const state=await driver.call<WorkerResult>("state");
+   expect(state.tabs.find(tab=>tab.id===state.tabId)).toMatchObject({startPage:true});
+   expect((await driver.call<{bytes:string}>("frame")).bytes.length).toBeGreaterThan(100);
+   const navigated=await driver.call<WorkerResult>("navigate",{taskId:task.id,action:"goto",tabId:state.tabId,url:origin});
+   const after=navigated.tabs.length?navigated:await driver.call<WorkerResult>("state");
+   expect(after.tabs.find(tab=>tab.id===after.tabId)?.title).toContain("webdriver=false;headlessUA=false");
+  }finally{
+   // Each cleanup step must run even if an earlier one fails, so a failed close
+   // never masks the original assertion error.
+   await driver?.close().catch(()=>{});proxy?.close();server.close();rmSync(root,{recursive:true,force:true,maxRetries:5,retryDelay:100});
+  }
+ },60000);
  it("drops viewer frames during a real slow local navigation and recovers the new epoch",async()=>{
   const root=mkdtempSync(join(tmpdir(),"seed-browser-frame-nav-"));
   let entered!:()=>void;

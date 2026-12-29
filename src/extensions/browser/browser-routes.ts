@@ -64,7 +64,7 @@ export function createBrowserRoutes(ctx:ExtensionContext,manager:BrowserManager,
  });
  app.get("/settings",c=>{owner(c);return reply(c,{settings:manager.settings()})});
  app.put("/settings",async c=>{owner(c);const input=await body(c);owner(c);const old=manager.settings(),next=validatedSettings(input,old);
-  if(manager.busy()&&(next.driver!==old.driver||next.executablePath!==old.executablePath||next.workerUid!==old.workerUid||next.workerGid!==old.workerGid))throw new BrowserError("Stop browsers before changing driver",409);
+  if(manager.busy()&&(next.headless!==old.headless||next.driver!==old.driver||next.executablePath!==old.executablePath||next.workerUid!==old.workerUid||next.workerGid!==old.workerGid))throw new BrowserError("Stop browsers before changing driver or display mode",409);
   const trustDisabled=next.trust!==old.trust&&next.trust==="manual-only",modelDisabled=old.modelEnabled&&!next.modelEnabled;
   if(trustDisabled||modelDisabled){
    login.clearPendingPasswords();
