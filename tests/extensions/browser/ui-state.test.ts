@@ -208,9 +208,23 @@ it("login card does not show finished while loading or act on the old request af
  props.data.requestId="b";reply.resolve({requests:[{id:"a",canClaim:true,taskId:"old"}]});await first;
  expect(pending.value).toBeUndefined();expect(loading.value).toBe(true);
  reply=deferred();const second=f.refresh();reply.resolve({requests:[{id:"b",canClaim:true,taskId:"b",mode:"manual"}]});await second;
- expect(loading.value).toBe(false);
+ expect(loading.value).toBe(false);expect(f.title.value).toContain("手动登录");
  reply=deferred();const proceed=f.proceed(true);props.data.requestId="c";reply.resolve({request:{id:"b",canClaim:true,taskId:"b",mode:"manual"}});await proceed;
  expect(openViewer).not.toHaveBeenCalled();
+});
+
+it("opens the original task for human verification without claiming that the website accepted it",async()=>{
+ const request={id:"verify",taskId:"original",mode:"manual",purpose:"human_verification",state:"pending",canClaim:true};
+ const pending=ref(request),openViewer=vi.fn(),ctx={ui:{openSensitiveForm:vi.fn()}};
+ const f=compile(section(ui("BrowserLoginCard.vue"),"async function proceed(","</script>"),
+  {pending,ctx,openViewer,current:()=>true,get:async()=>({request}),computed},"({title,note,proceed})");
+ expect(f.title.value).toContain("人机验证");
+ await f.proceed(true);
+ expect(openViewer).toHaveBeenCalledExactlyOnceWith(ctx,request.taskId,request.id,request.purpose);
+ expect(ctx.ui.openSensitiveForm).not.toHaveBeenCalled();
+ pending.value={...request,state:"completed",canClaim:false};
+ expect(f.title.value).toContain("交还");
+ expect(f.title.value+f.note.value).not.toMatch(/登录|验证成功|验证通过/);
 });
 
 it("clear all only dismisses confirmed terminal records and reports partial failure",async()=>{

@@ -8,6 +8,7 @@ import {latestVersion,PLAYWRIGHT} from "../../../src/extensions/browser/installe
 import {createProfile} from "../../../src/extensions/browser/profiles.js";
 import {BrowserManager} from "../../../src/extensions/browser/manager.js";
 import {BrowserLogin} from "../../../src/extensions/browser/login.js";
+import * as captchaDecoder from "../../../src/extensions/browser/captcha-decoder.js";
 import {createBrowserRoutes} from "../../../src/extensions/browser/browser-routes.js";
 import {createBrowserTool} from "../../../src/extensions/browser/tool.js";
 import {EventEmitter} from "node:events";
@@ -518,6 +519,85 @@ describe("browser safety boundaries",()=>{
   const value=JSON.parse(result.output[0]!.text);
   expect(value).toMatchObject({outcome:"completed",control:"agent",filled:["username","password"],submitted:false,verified:false,next:"snapshot"});
   expect(JSON.stringify(value)).not.toContain("synthetic-only");
+ });
+ function handoffFixture(){
+  const {manager,login,task,row}=fixture();
+  const sessionId=encodeSessionId("a",1 as never);
+  manager.store.mutate(d=>{
+   d.requests=[];d.settings.modelEnabled=true;d.settings.trust="manual-only";
+   Object.assign(d.tasks[0]!,{sessionId,tabs:[{id:"tab",url:row.origin,title:"",epoch:1}]});
+  });
+  Object.assign(manager.ctx,{sessions:{readAgentId:async()=>"a",resolveSessionScopeId:async()=>1,readMeta:async()=>({activeConversationId:1})}});
+  vi.spyOn(manager,"scopeCurrent").mockResolvedValue(true);
+  const current=manager.task(task.id);
+  const driver={health:()=>true,call:vi.fn().mockResolvedValue(current)};
+  (manager as unknown as {live:Map<string,unknown>}).live.set(task.id,{driver});
+  const tool=createBrowserTool(manager.ctx,manager,login),appendEntry=vi.fn();
+  const api={conversationId:1,callId:"manual",taskId:9,commit:async(fn:(tx:unknown)=>unknown)=>fn({appendEntry})};
+  const verification={action:"wait",mode:"verification",taskId:task.id,tabId:"tab",epoch:1} as const;
+  return {manager,login,task,current,driver,tool,appendEntry,api,verification};
+ }
+ it.each(["verification","manual"] as const)("parks and resumes %s without confusing verification with login",async mode=>{
+  const {manager,login,task,driver,tool,appendEntry,api,verification}=handoffFixture();
+  const args=mode==="verification"?verification:{action:"wait",mode,taskId:task.id} as const;
+  const purpose=mode==="verification"?"human_verification":undefined;
+  const parked=await tool.execute(args,api as never,{} as never);
+  const [request]=login.rows();
+  const checkpoint={requestId:request!.id};
+  expect(parked).toMatchObject({kind:"sleep",checkpoint});
+  expect(appendEntry).toHaveBeenCalledExactlyOnceWith(1,{kind:"browser:login",data:{taskId:task.id,...checkpoint}});
+  expect(login.detail(request!,owner)).toMatchObject({mode:"manual",purpose,canFillOnce:false,canUseSaved:false});
+  login.claim(request!.id,owner,request!.revision);
+  const lease=await manager.takeover(task.id,owner,task.generation,undefined,"manual");
+  await login.completeManual(request!.id,task.id,owner,task.generation,lease.leaseId);
+  const resumed=await tool.execute(args,{...api,checkpoint,readSignal:async()=>undefined} as never,{} as never) as {output:{text:string}[]};
+  if(purpose){
+   expect(JSON.parse(resumed.output[0]!.text)).toMatchObject({...checkpoint,outcome:"completed",taskId:task.id,control:"agent",purpose:"human_verification",meaning:"user_confirmed_manual_release",verified:false,next:"snapshot",message:"请先用 snapshot 核对原页，不要重复提交。"});
+   expect(driver.call).toHaveBeenCalledExactlyOnceWith("state",{taskId:task.id});
+  }else{
+   expect(JSON.parse(resumed.output[0]!.text)).toMatchObject({...checkpoint,outcome:"completed",control:"agent",verified:false,
+    meaning:"user_confirmed_manual_release",next:"snapshot_to_verify_login",filled:true,submitted:true});
+   expect(driver.call).not.toHaveBeenCalled();
+  }
+  expect(appendEntry).toHaveBeenCalledOnce();
+ });
+ it("resolves automatically when the decoder reports success, without any card or park",async()=>{
+  const {manager,login,task,driver,tool,appendEntry,api,verification}=handoffFixture();
+  const stub=vi.spyOn(captchaDecoder,"decodeCaptcha").mockReturnValueOnce({status:"success"});
+  try{
+   const result=await tool.execute(verification,api as never,{} as never) as {isError?:boolean;output:{text:string}[]};
+   expect(result.isError).toBeUndefined();
+   expect(JSON.parse(result.output[0]!.text)).toMatchObject({taskId:task.id,verification:"resolved",next:"snapshot"});
+   expect(driver.call).toHaveBeenCalledExactlyOnceWith("state",{taskId:task.id});
+   expect(appendEntry).not.toHaveBeenCalled();expect(login.rows()).toEqual([]);
+   expect(manager.task(task.id).control).toBe("agent");
+  }finally{stub.mockRestore()}
+ });
+ it("falls back to a manual request when the decoder itself fails",async()=>{
+  const {login,tool,appendEntry,api,verification}=handoffFixture();
+  const stub=vi.spyOn(captchaDecoder,"decodeCaptcha").mockImplementationOnce(()=>{throw Error("internal details")});
+  try{
+   const parked=await tool.execute(verification,api as never,{} as never);
+   expect(stub).toHaveBeenCalledOnce();
+   expect(parked).toMatchObject({kind:"sleep"});
+   expect(appendEntry).toHaveBeenCalledOnce();
+   expect(login.rows()).toHaveLength(1);
+   expect(login.rows()[0]).toMatchObject({mode:"manual",purpose:"human_verification",state:"pending"});
+  }finally{stub.mockRestore()}
+ });
+ it.each(["changed tab","navigation","start page","read failed"])('does not create a verification card on %s',async reason=>{
+  const {login,current,driver,tool,appendEntry,api,verification}=handoffFixture();
+  if(reason==="changed tab")current.tabId="other";
+  if(reason==="navigation")current.tabs[0]!.epoch++;
+  if(reason==="start page")current.tabs[0]!.startPage=true;
+  if(reason==="read failed")driver.call.mockRejectedValueOnce(Error("private driver details"));
+  const response=await tool.execute(verification,api as never,{} as never) as {isError?:boolean;output:{text:string}[]};
+  expect(response.isError).toBe(true);
+  const changed=reason==="changed tab"||reason==="navigation";
+  expect(JSON.parse(response.output[0]!.text)).toMatchObject({
+   error:changed?"browser_verification_page_changed":"browser_verification_unavailable",next:changed?"snapshot":"stop_verification"});
+  expect(response.output[0]!.text).not.toContain("private driver details");
+  expect(appendEntry).not.toHaveBeenCalled();expect(login.rows()).toEqual([]);
  });
  it("cancelling or expiring a login wait keeps control agent and clears the pending block",async()=>{
   const {manager,login,task,row}=fixture();

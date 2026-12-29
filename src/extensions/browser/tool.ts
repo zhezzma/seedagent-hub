@@ -18,6 +18,7 @@ const schema=Type.Union([
  Type.Object({action:Type.Literal("scroll"),taskId:id,tabId,deltaX:Type.Optional(Type.Number()),deltaY:Type.Optional(Type.Number())},{additionalProperties:false}),
  Type.Object({action:Type.Literal("wait"),taskId:id,mode:Type.Literal("login"),tabId:id,epoch:Type.Integer({description:"Numeric epoch from the same current snapshot as the refs, not a string"}),usernameRef:Type.Optional(Type.String({minLength:1,maxLength:120,description:"Editable username input ref. Omit on password-only steps; never pass the selected account label or link."})),passwordRef:Type.Optional(Type.String({minLength:1,maxLength:120,description:"Current password input ref from snapshot.loginTargets.passwordRefs, not a button, OTP or new-password input."}))},{additionalProperties:false}),
  Type.Object({action:Type.Literal("wait"),taskId:id,mode:Type.Literal("manual")},{additionalProperties:false}),
+ Type.Object({action:Type.Literal("wait"),taskId:id,mode:Type.Literal("verification"),tabId:id,epoch:Type.Integer()},{additionalProperties:false}),
  Type.Object({action:Type.Literal("wait"),taskId:id,mode:Type.Literal("page"),tabId,timeoutMs:Type.Optional(Type.Integer({minimum:100,maximum:10000})),condition:Type.Optional(Type.Union([Type.Literal("loaded"),Type.Literal("navigation")]))},{additionalProperties:false}),
  Type.Object({action:Type.Literal("tab"),taskId:id,operation:Type.Union([Type.Literal("list"),Type.Literal("new"),Type.Literal("select"),Type.Literal("close")]),tabId,url:Type.Optional(str)},{additionalProperties:false}),
  Type.Object({action:Type.Literal("list")},{additionalProperties:false}),
@@ -48,6 +49,10 @@ export function createBrowserTool(ctx:ExtensionContext,manager:BrowserManager,lo
  function loginResult(row:LoginRequest){
   if(row.state!=="completed")return text({requestId:row.id,outcome:row.state,taskId:row.taskId,...(row.state==="stale"?{next:"snapshot"}:{})},true);
   const control=manager.task(row.taskId).control;
+  if(row.mode==="manual"&&row.purpose==="human_verification"){
+   const prompt=control==="agent"?"请先用 snapshot 核对原页，不要重复提交。":"浏览器仍由用户控制，请等交还后再核对原页。";
+   return text({requestId:row.id,outcome:row.state,taskId:row.taskId,control,meaning:"user_confirmed_manual_release",purpose:"human_verification",verified:false,next:control==="agent"?"snapshot":"user_continue_in_viewer",message:prompt});
+  }
   if(row.mode==="manual")return text({requestId:row.id,outcome:row.state,taskId:row.taskId,control,meaning:"user_confirmed_manual_release",filled:true,submitted:true,verified:false,next:"snapshot_to_verify_login",message:"用户已确认在网站完成登录并交还控制权。请 snapshot 核验登录状态。"});
   const filled=row.fields==="both"?["username","password"]:row.fields?[row.fields]:[];
   return text({requestId:row.id,outcome:row.state,taskId:row.taskId,control,filled,submitted:false,verified:false,next:control==="agent"?"snapshot":"user_continue_in_viewer",...(row.fields==="username"?{message:"仅填了账号，未点击提交。先 snapshot 判断是否需点击本步‘下一步’；翻页后重新 snapshot。若已选账号且只需填写密码，从 loginTargets.passwordRefs 选当前密码框，只传 passwordRef。Browser 按账号设置自动用或询问，别让用户重输。"}:{})});
@@ -57,7 +62,8 @@ export function createBrowserTool(ctx:ExtensionContext,manager:BrowserManager,lo
 登录：先 snapshot，判断是账号步、密码步还是账号密码同页。loginTargets 只列本快照可作为账号/密码输入的候选 ref（不是发送凭据的授权）；结合 elements 的标签、type、name、autocomplete 判断语义，不猜测。账号已选中且只需填密码时，从 loginTargets.passwordRefs 选实际密码输入框；不要选显示账号的文字/按钮，也不要选“显示密码”按钮。新密码和验证码不是登录密码。
 调用 {action:"wait", mode:"login", taskId, tabId, epoch, usernameRef?, passwordRef?}，原样使用同一份最新 snapshot 的 tabId、epoch、ref；从 snapshot 到调用之间不要点击、再次拍快照或换标签。账号步仅传 usernameRef，密码步仅传 passwordRef（完全省略 usernameRef）；只有本步确实要填同一表单的两个输入框才同时传。没有明确候选时不要猜；页面若正在加载，wait page 后重新 snapshot。
 Browser 用扩展自己的加密账号库，不是 secret-vault。已保存的「自动使用」且当前页面通过校验才直接填；否则通过浏览器登录卡打开可信宿主表单确认。仅本次填写的分步登录，在账号页输入后，密码页可能需要确认使用本次已输入的密码，不代表需要重新输入。快照不返回输入值；filled:true/false 只表示网页输入框有无内容，不表示密码有没有保存或暂存。不要在聊天或工具参数中索要、传递密码或验证码，也不要通过网页普通 fill 传递。只有确有登录卡时才说“请在浏览器安全登录卡继续”，不要让用户重输。
-失败时按具体 error、issue 和 next 行动：browser_login_stale 才表示快照引用/页面可能已失效；browser_login_fields 表示字段选择或状态不符，刷新后必须修正选择，不要对同一控件原样重试；browser_login_unsafe 不重试同一页。最多修正重试一次，再失败说明缺少的目标或校验原因；没有卡就不要让用户找卡，也不自动降级为手动。Passkey、验证码、2FA 走网站原生验证；确需交给用户且用户同意时才 wait manual（等用户完成并交还）。
+失败时按具体 error、issue 和 next 行动：browser_login_stale 才表示快照引用/页面可能已失效；browser_login_fields 表示字段选择或状态不符，刷新后必须修正选择，不要对同一控件原样重试；browser_login_unsafe 不重试同一页。最多修正重试一次，再失败说明缺少的目标或校验原因；没有卡就不要让用户找卡，也不自动降级为手动。Passkey、2FA 等非人机验证的登录步骤确需用户接管且用户同意时，使用 wait manual；人机验证使用下面专用流程。
+人机验证：仅当网页明确要求用户操作、阻碍当前任务且用户同意接管时，用最新 snapshot 的 tabId、epoch 调用 {action:"wait", mode:"verification", taskId, tabId, epoch}。仅加载、自动检查或有验证徽标时不调用。当前人机验证由用户在原网页手动处理。页面已变化时按 next 重新 snapshot。交还只表示用户已交回控制权，不代表网站已放行；按 next 核对原页，不重复提交。
 成功时 filled 只列已填字段；submitted:false 表示 Browser 未点提交，verified:false 表示尚未核验登录。按 next 重新 snapshot，再判断实际页面是否需要“下一步”或“登录”。`,
   parameters:schema,callers:["model"],deferred:true,executionMode:"sequential",replay:"unsafe",
   async execute(args,api,context){
@@ -96,12 +102,15 @@ Browser 用扩展自己的加密账号库，不是 secret-vault。已保存的�
     if(args.action==="wait"&&args.mode!=="page"){
      const request=(()=>{
       if(args.mode==="manual")return {mode:"manual"} as const;
+      if(args.mode==="verification")return {mode:"verification",tabId:args.tabId,epoch:args.epoch} as const;
       const {tabId,epoch,usernameRef,passwordRef}=args;
       if(usernameRef)return {mode:"login",target:{tabId,epoch,usernameRef,passwordRef}} as const;
       if(passwordRef)return {mode:"login",target:{tabId,epoch,passwordRef}} as const;
       throw new BrowserError("Select at least one credential field",409,"browser_login_fields",{reason:"missing_ref"});
      })();
-     let row=await login.create(task,Number(api.taskId),api.callId,request);
+     const created=await login.create(task,Number(api.taskId),api.callId,request);
+     if("resolved" in created)return text({taskId:task.id,verification:"resolved",next:"snapshot",message:"验证码已自动处理。请 snapshot 核对当前页面后继续任务。"});
+     let row:LoginRequest=created;
      try{
       if(row.mode==="login")row=await login.autoFill(row.id);
       if(finished(row.state))return loginResult(row);
@@ -124,6 +133,10 @@ Browser 用扩展自己的加密账号库，不是 secret-vault。已保存的�
    }catch(err){
     const denial="taskId" in args&&typeof args.taskId==="string"?manager.lastDenial(args.taskId):undefined;
     const code=err instanceof BrowserError?err.code:undefined;
+    if(args.action==="wait"&&args.mode==="verification"){
+     const changed=code==="browser_verification_page_changed";
+     return text({error:code??"browser_verification_unavailable",taskId:args.taskId,next:changed?"snapshot":"stop_verification",message:err instanceof BrowserError?err.message:"无法确认验证页面状态，请停止本次验证。"},true);
+    }
     if(err instanceof BrowserError&&code==="browser_login_fields"){
      const issue=err.loginFieldIssue;
      const next=issue?.reason==="one_time_code"||issue?.reason==="new_password"?"check_page_step":"snapshot_and_reselect";

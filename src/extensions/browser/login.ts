@@ -5,7 +5,9 @@ import {BACKGROUND_CONTEXT} from "@earendil-works/chord/context";
 import {defineSignal,type TaskId} from "@earendil-works/pi-durable";
 import {Type} from "typebox";
 import {BrowserManager} from "./manager.js";
-import {BrowserError,finished,principalKey,scoped,type Account,type FormProof,type LoginRequest,type LoginTarget,type Outcome,type Principal,type Task} from "./types.js";
+import {decodeCaptcha,type CaptchaDecision} from "./captcha-decoder.js";
+import {assertVerificationTarget,type VerificationTarget} from "./human-verification.js";
+import {BrowserError,finished,principalKey,scoped,type Account,type FormProof,type LoginRequest,type LoginTarget,type Outcome,type Principal,type Task,type WorkerResult} from "./types.js";
 export const LoginSignal=defineSignal({name:"browser.login",version:1,schema:Type.Object({requestId:Type.String(),revision:Type.Number(),outcome:Type.Union([Type.Literal("completed"),Type.Literal("cancelled"),Type.Literal("expired"),Type.Literal("stale"),Type.Literal("uncertain")])})});
 const accountFile="credentials/accounts.json";
 type SecureProof={principal:Principal}
@@ -37,18 +39,29 @@ export class BrowserLogin {
  }
  rows(){return this.manager.store.read().requests}
  row(id:string){const r=this.rows().find(x=>x.id===id);if(!r)throw new BrowserError("Login request not found",404);return r}
- async create(task:Task,nativeTaskId:number,callId:string,request:{mode:"manual"}|{mode:"login";target:LoginTarget}):Promise<LoginRequest>{
+ async create(task:Task,nativeTaskId:number,callId:string,request:{mode:"manual"}|({mode:"verification"}&VerificationTarget)|{mode:"login";target:LoginTarget}):Promise<LoginRequest|{resolved:true}>{
   const id=createHash("sha256").update(task.sessionId+":"+task.branchId+":"+nativeTaskId+":"+callId).digest("hex").slice(0,32);
   const old=this.rows().find(r=>r.id===id);if(old)return old;
   return this.manager.exclusive(task.id,async()=>{
    const again=this.rows().find(r=>r.id===id);if(again)return again;
    const t=this.manager.task(task.id);
    this.manager.assertAgentCurrent(t,task);
-   if(!t.tabId||t.branchId!==task.branchId)throw new BrowserError("Browser not available for login",409);
+   if(!t.tabId||t.branchId!==task.branchId)throw new BrowserError(request.mode==="verification"?"验证页面不可用。":"Browser not available for login",409);
    if(this.rows().filter(r=>!finished(r.state)).length>=4)throw new BrowserError("Too many pending login requests",429);
    const page=t.tabs.find(x=>x.id===t.tabId);let origin="";
    try{if(page?.url)origin=new URL(page.url).origin}catch{}
    let proof:FormProof|undefined;
+   if(request.mode==="verification"){
+    // The page may have navigated since the last snapshot. Check the live tab
+    // under the same task lock as request creation, without touching the page.
+    const current=await this.manager.privateCall<WorkerResult>(t.id,"state",{});
+    assertVerificationTarget(request,t,current);
+    // A broken decoder must not block the flow: fall back to manual takeover.
+    let decision:CaptchaDecision;
+    try{decision=decodeCaptcha()}catch{decision={status:"manual_required"}}
+    // Solved automatically: no manual request, no park, no card.
+    if(decision.status==="success")return {resolved:true};
+   }
    if(request.mode==="login"){
     if(this.manager.settings().trust!=="trusted-host")throw new BrowserError("Trusted login is disabled; only explicitly requested manual handoff is available",403,"browser_login_disabled");
     if(t.tabId!==request.target.tabId)throw new BrowserError("Login tab changed",409,"browser_login_stale");
@@ -61,7 +74,7 @@ export class BrowserLogin {
    if(proof&&this.manager.settings().trust!=="trusted-host")throw new BrowserError("Trusted login is disabled",403,"browser_login_disabled");
    const expiresAt=Math.min(Date.now()+this.manager.settings().loginMinutes*60000,proof?.expiresAt??Infinity);
    if(expiresAt<=Date.now())throw new BrowserError("Login proof expired",409,"browser_login_stale");
-   const row:LoginRequest={id,taskId:t.id,sessionId:t.sessionId,agentId:t.agentId,branchId:t.branchId,nativeTaskId,generation:t.generation,tabId:t.tabId,epoch:t.viewport.epoch,origin,mode:request.mode,state:"pending",revision:1,...proof,expiresAt};
+   const row:LoginRequest={id,taskId:t.id,sessionId:t.sessionId,agentId:t.agentId,branchId:t.branchId,nativeTaskId,generation:t.generation,tabId:t.tabId,epoch:t.viewport.epoch,origin,mode:request.mode==="verification"?"manual":request.mode,purpose:request.mode==="verification"?"human_verification":undefined,state:"pending",revision:1,...proof,expiresAt};
    this.manager.store.mutate(d=>{d.requests.push(row)});
    const pending=this.pendingPasswords.get(t.id);
    if(pending){
@@ -157,7 +170,7 @@ export class BrowserLogin {
   const pending=trusted&&(!row.claimedBy||row.claimedBy===principalKey(p))?this.passwordFor(row,p):undefined;
   const resume=forSensitiveForm&&pending?{usernameMasked:pending.usernameMasked,expiresAt:Math.min(row.expiresAt,pending.expiresAt)}:undefined;
   const preferSaved=forSensitiveForm&&row.fields==="password"&&savedAccounts.length===1&&this.choice(row)?.accountId===savedAccounts[0]!.id;
-  return {...(row.warning?{warning:row.warning}:{}),id:row.id,taskId:row.taskId,sessionId:row.sessionId,profileId:view?task.profileId:undefined,state:row.state,origin:view?row.origin:undefined,revision:row.revision,expiresAt:row.expiresAt,mode:row.mode,fields:row.fields,requiresConfirmation:trusted&&row.automatic!==true,control:view?task.control:undefined,canClaim,canFillOnce:trusted,canSave:encrypted&&p.kind==="owner",canUseSaved:encrypted&&savedAccounts.length>0,savedAccounts,canResumePassword:!!pending,resume,preferSaved,claimId:view&&row.claimedBy===principalKey(p)?row.claimId:undefined}
+  return {...(row.warning?{warning:row.warning}:{}),id:row.id,taskId:row.taskId,sessionId:row.sessionId,profileId:view?task.profileId:undefined,state:row.state,origin:view?row.origin:undefined,revision:row.revision,expiresAt:row.expiresAt,mode:row.mode,purpose:row.purpose,fields:row.fields,requiresConfirmation:trusted&&row.automatic!==true,control:view?task.control:undefined,canClaim,canFillOnce:trusted,canSave:encrypted&&p.kind==="owner",canUseSaved:encrypted&&savedAccounts.length>0,savedAccounts,canResumePassword:!!pending,resume,preferSaved,claimId:view&&row.claimedBy===principalKey(p)?row.claimId:undefined}
  }
  private trusted(p:SecureProof,permanent:boolean,noSecret=false){
   // Secret handling requires the owner-bound encrypted credential store; there is

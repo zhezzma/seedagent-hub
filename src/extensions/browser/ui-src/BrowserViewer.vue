@@ -4,7 +4,8 @@ import { useHostContext } from "@seedagent/sdk/ui";
 import BrowserFrame from "./BrowserFrame.vue";
 import BrowserStartPage from "./BrowserStartPage.vue";
 import { type Task, type PendingLogin, useTask, get, post, taskPath, requestId, alive } from "./api";
-const props=defineProps<{taskId:string;loginRequestId?:string}>();const ctx=useHostContext();
+const props=defineProps<{taskId:string;loginRequestId?:string;purpose?:PendingLogin["purpose"]}>();const ctx=useHostContext();
+const verification=computed(()=>!!props.loginRequestId&&props.purpose==="human_verification");
 const {task,error,refresh}=useTask(ctx,()=>props.taskId);
 const loginClaim=ref("");const loginRevision=ref<number>();const address=ref("");const lease=ref("");const failure=ref("");const busy=ref(false);const keyboard=ref(false);const surface=ref<HTMLElement>();const typing=ref<HTMLInputElement>();
 const frame=ref<{generation:string;epoch:number;tabId:string;width:number;height:number}>();const gateway=ctx.api.getBaseUrl();let stopped=false;let composingFor:string|null=null;let lastCommit="";let committing:ReturnType<typeof setTimeout>|undefined;let focusSequence=0;let focusPending=false;let inputChain=Promise.resolve();let lastMoveAt=0;let layoutEpoch=0;let inputEpoch=0;let reacquireBlocked=false;let resizeObserver:ResizeObserver|undefined;let activePointer:{id:number;x:number;y:number;lastX:number;lastY:number;touch:boolean;moved:boolean;button:"left"|"right"}|undefined;
@@ -71,7 +72,7 @@ function controlFailure(error:unknown):string{
         case "Browser unavailable":return "浏览器已停止或不可用";
         case "Browser permission denied":return "当前设备没有此浏览器的控制权限";
         case "Login request changed":
-        case "Login request changed or expired":return "登录请求状态已变化或已过期，请返回刷新";
+        case "Login request changed or expired":return (verification.value?"人机验证":"登录")+"请求状态已变化或已过期，请返回刷新";
     }
     if(code===403)return "没有控制权限或安全连接不满足";
     if(code===409)return reason?`操作冲突：${reason}`:"操作状态已变化，请刷新后重试";
@@ -83,7 +84,7 @@ async function control(action:"takeover"|"release"|"stop",loginDone=false,reuseR
     const t=task.value;if(!t?.canControl||error.value||busy.value||!current()||!online.value)return;
     if(action==="stop"&&!await ctx.ui.confirm({message:"停止此浏览器任务？",danger:true}))return;
     if(loginDone&&!props.loginRequestId)return;
-    if(loginDone&&!await ctx.ui.confirm({message:"确认已经在实际网站完成登录，并把任务交还给 AI？"}))return;
+    if(loginDone&&!await ctx.ui.confirm({message:verification.value?"确认已在原网页手动处理人机验证，并将控制权交还给 AI？":"确认已经在实际网站完成登录，并把任务交还给 AI？"}))return;
     busy.value=true;failure.value="";
     const reqId=action==="takeover"?(reuseRequestId??requestId()):requestId();
     try{
@@ -258,7 +259,7 @@ async function navigate(action:"navigate"|"tab",data:Record<string,unknown>){con
 <div class="browser-viewer" :class="{'on-start':startPage}" data-testid="browser-viewer">
   <header class="browser-viewer-header">
     <button class="viewer-close" type="button" aria-label="关闭浏览器查看" title="关闭浏览器查看" @click="ctx.ui.closeSelf?.()">×</button>
-    <div class="heading"><h2>你的浏览器</h2><p role="status" data-testid="browser-viewer-status">{{viewerStatus}}</p></div>
+    <div class="heading"><h2>{{verification?'人机验证':'你的浏览器'}}</h2><p role="status" data-testid="browser-viewer-status">{{viewerStatus}}</p></div>
     <button class="viewer-stop" type="button" :disabled="!online||!!error||!task?.canControl||!alive(task)||busy" @click="control('stop')">停止</button>
   </header>
   <div class="tab-row">
@@ -290,8 +291,8 @@ async function navigate(action:"navigate"|"tab",data:Record<string,unknown>){con
     <input v-if="canType&&!startPage" ref="typing" class="typing-proxy" :type="props.loginRequestId||task?.credentialFocus ? 'password' : 'text'" tabindex="-1" aria-label="网页直输" autocomplete="off" autocapitalize="off" spellcheck="false" @keydown="keydown" @beforeinput="directBeforeInput" @input="directInput" @compositionstart="compositionStart" @compositionend="compositionEnd" @paste.prevent="directPaste" @drop.prevent @blur="clearTyping" />
     <p v-if="keyboard&&clipboardStatus" class="clipboard-status" role="status">{{clipboardStatus}}</p>
     <div class="controls">
-      <button v-if="!controlled" class="takeover" type="button" :disabled="busy||!online||!task?.canControl||!alive(task)" @click="control('takeover')">获取控制权</button>
-      <button v-else class="takeover release" type="button" :disabled="busy" @click="control('release',!!props.loginRequestId)">{{props.loginRequestId?'完成登录并交还':'交还控制权'}}</button>
+      <button v-if="!controlled" class="takeover" type="button" :disabled="busy||!online||!task?.canControl||!alive(task)" @click="control('takeover')">{{verification?'接管并手动验证':'获取控制权'}}</button>
+      <button v-else class="takeover release" type="button" :disabled="busy" @click="control('release',!!props.loginRequestId)">{{props.loginRequestId?(verification?'完成验证并交还':'完成登录并交还'):'交还控制权'}}</button>
       <div v-if="canType" class="tools" aria-label="输入工具">
         <button class="tool" type="button" aria-label="键盘" title="键盘" :aria-expanded="keyboard" @click="toggleKeyboard">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h1m4 0h1m4 0h1M6 12h1m4 0h1m4 0h1M7 15h10"/></svg>
