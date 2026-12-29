@@ -92,7 +92,7 @@ export class BrowserLogin {
   // That obsolete card did not change control or consume the password.
   const obsoleteWait=outcome==="stale"&&row.mode==="manual"&&row.state==="pending"&&!row.claimedBy&&this.taskStillAtOrigin(row);
   if(!obsoleteWait&&(outcome!=="completed"||manualRelease||pending?.nextId===id))this.clearPassword(row.taskId);
-  return this.mutate(id,r=>{if(manualRelease)r.mode="manual";r.state=r.state==="intent"&&outcome!=="completed"&&!untouched?"uncertain":outcome;r.terminalRevision=r.revision+1;r.delivery="pending";r.challenge=undefined;r.claimId=undefined})
+  return this.mutate(id,r=>{if(manualRelease)r.mode="manual";r.state=r.state==="intent"&&outcome!=="completed"&&!untouched?"uncertain":outcome;r.terminalRevision=r.revision+1;r.delivery="pending";r.challenge=undefined;r.claimId=undefined;r.warning=undefined})
  }
  claim(id:string,p:Principal,revision:number){
   const r=this.row(id),task=this.manager.task(r.taskId);this.manager.assertPermission(p,"login-once",task);
@@ -202,7 +202,9 @@ export class BrowserLogin {
   this.trusted(p,true,false);
   const profileId=stringValue(input.profileId,80),origin=stringValue(input.origin,2048),username=stringValue(input.username,512,true);
   const existing=this.accounts().find(a=>a.profileId===profileId&&a.origin===origin&&a.username===username);
-  if(existing)return this.updateAccount(p,existing.id,input);
+  // Re-saving an existing account must refresh credentials, not clobber a
+  // user-renamed label with the auto-generated site origin.
+  if(existing)return this.updateAccount(p,existing.id,{...input,label:undefined});
   return this.createAccount(p,input);
  }
  updateAccount(p:SecureProof,id:string,input:Record<string,unknown>){this.trusted(p,true,input.username===undefined&&input.password===undefined);const rows=this.accounts(),a=rows.find(a=>a.id===id);if(!a)throw new BrowserError("Account not found",404);
@@ -266,7 +268,7 @@ export class BrowserLogin {
       if(this.row(id).state!=="intent"||!this.manager.permissions(p.principal,"login-once",current))throw Error("Account save no longer authorized");
       if(fromSensitiveForm){
        if(accountId&&input.auto===true)this.updateAccount(p,accountId,{auto:true});
-      }else accountId=this.createAccount(p,{profileId:current.profileId,origin:row.origin,label:row.origin.slice(0,80),username,password,auto:input.auto===true}).id;
+      }else accountId=this.upsertAccount(p,{profileId:current.profileId,origin:row.origin,label:row.origin.slice(0,80),username,password,auto:input.auto===true}).id;
      }catch{warning=fromSensitiveForm&&(()=>{try{return this.row(id).accountSaved===true}catch{return false}})()?"账号已保存，但自动使用未启用。":row.fields==="username"?"已填入账号，但账号和密码未能保存。请在密码步骤重新输入。":"已填写当前网页字段，但账号未能保存。请勿重复填写当前页面。"}
     }
     if(outcome==="completed"&&this.row(id).state==="intent"){

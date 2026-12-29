@@ -201,7 +201,7 @@ describe.runIf(enabled)("real dedicated browser worker",()=>{
   const root=mkdtempSync(join(tmpdir(),"seed-browser-real-"));
   const profile=createProfile(root,"fixture",undefined,[],[]),profilePath=profile.path;
   let received=0,outerRequests=0,outerInput="",filled=false,submitted=0;
-  const inner=createServer((_req,res)=>{res.setHeader("content-type","text/html");res.end('<html><body style="margin:0"><input id="pwd" type="password" style="position:absolute;left:20px;top:20px;width:240px;height:45px"><script>document.querySelector("input").addEventListener("input",()=>fetch("/changed",{method:"POST"}))</script></body></html>');if(_req.url==="/changed")received++});
+  const inner=createServer((_req,res)=>{res.setHeader("content-type","text/html");res.end('<html><body style="margin:0"><input id="pwd" type="password" style="position:absolute;left:20px;top:20px;width:240px;height:45px"><iframe style="position:absolute;left:280px;top:20px;width:200px;height:45px;border:0" srcdoc="&lt;input type=password style=position:absolute;left:0;top:0;width:200px;height:45px&gt;"></iframe><script>document.querySelector("input").addEventListener("input",()=>fetch("/changed",{method:"POST"}))</script></body></html>');if(_req.url==="/changed")received++});
   inner.on("connection",s=>s.on("error",()=>s.destroy()));
   await new Promise<void>(r=>inner.listen(0,"127.0.0.1",r));const a=inner.address();if(!a||typeof a==="string")throw Error("listen");
   const innerOrigin="http://127.0.0.1:"+a.port;
@@ -242,6 +242,11 @@ describe.runIf(enabled)("real dedicated browser worker",()=>{
    expect((await driver.call<{bytes:string}>("frame")).bytes.length).toBeGreaterThan(100);
    expect(await driver.call<string>("copySelection",{tabId:state.tabId,epoch:state.viewport.epoch})).toBe("");
    expect((await driver.call<{credentialFocus:boolean}>("state")).credentialFocus).toBe(true);
+   expect(received).toBe(0);
+   // A srcdoc iframe nested inside the cross-origin frame inherits the cross-origin
+   // parent's origin, not the top page's origin, so password entry stays blocked there too.
+   await driver.call("manual",{type:"click",tabId:state.tabId,epoch:state.viewport.epoch,x:400,y:140,loginAllowed:false});
+   await expect(driver.call("manual",{type:"text",tabId:state.tabId,epoch:state.viewport.epoch,text:"synthetic-srcdoc-only"})).rejects.toMatchObject({code:"browser_input_rejected"});
    expect(received).toBe(0);
    const target=await driver.call<{credentialFocus:boolean;editTarget:string|null}>("manual",{type:"click",tabId:state.tabId,epoch:state.viewport.epoch,x:40,y:50,loginAllowed:false});
    expect(target.credentialFocus).toBe(false);expect(target.editTarget).toEqual(expect.any(String));
