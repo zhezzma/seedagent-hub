@@ -436,7 +436,8 @@ describe("killProcessTree（注入 spawnImpl）", () => {
             killProcessTree(1234, { platform: "win32", spawnImpl: spawnImpl as never, killTimeoutMs: 100 }),
         ).resolves.toBeUndefined();
         expect(kill).toHaveBeenCalled();
-        expect(Date.now() - startedAt).toBeGreaterThanOrEqual(100);
+        // CI 定时器粒度可提前 1-2ms 触发（killTimeoutMs=100 实测可到 99ms），零容差下界会 flaky，留 10ms 容差
+        expect(Date.now() - startedAt).toBeGreaterThanOrEqual(90);
         expect(Date.now() - startedAt).toBeLessThan(2_000);
     });
 });
