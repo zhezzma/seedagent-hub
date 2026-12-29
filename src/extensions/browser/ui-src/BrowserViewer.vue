@@ -15,12 +15,12 @@ function readHeld(id:string):HeldTakeover|undefined{const raw=ctx.shared.get(hel
 function saveHeld(id:string,generation:string,reqId:string){ctx.shared.set(heldKey(id),{requestId:reqId,generation,gateway});}
 function clearHeld(id:string){ctx.shared.delete(heldKey(id));}
 const activeTab=computed(()=>task.value?.tabs.find(t=>t.id===task.value?.tabId));
-const online=ref(navigator.onLine);const clipboardBusy=ref(false);const clipboardStatus=ref("");
-const controlled=computed(()=>!error.value&&!!lease.value&&task.value?.control==="human"&&task.value.canControl&&alive(task.value)&&online.value&&!document.hidden);
+const clipboardBusy=ref(false);const clipboardStatus=ref("");
+const controlled=computed(()=>!error.value&&!!lease.value&&task.value?.control==="human"&&task.value.canControl&&alive(task.value)&&!document.hidden);
 const canType=computed(()=>controlled.value);
 const canClipboard=computed(()=>canType.value&&!props.loginRequestId&&task.value?.canView===true&&!activeTab.value?.startPage);
-const startPage=computed(()=>online.value&&!error.value&&!!task.value?.canView&&alive(task.value)&&activeTab.value?.startPage===true);
-const viewerStatus=computed(()=>{const t=task.value;if(!online.value||error.value||t?.state==="lost")return "连接丢失";if(!t||t.state==="starting")return "正在连接";if(t.state==="stopping")return "正在停止";if(t.state==="stopped")return "已停止";if(controlled.value)return "你已接管";if(t.needsObservation)return "待人工确认";if(t.control==="human")return t.hasControlLease&&!t.holdsControl?"已被其他设备接管":"正在观看";return "AI 控制"});
+const startPage=computed(()=>!error.value&&!!task.value?.canView&&alive(task.value)&&activeTab.value?.startPage===true);
+const viewerStatus=computed(()=>{const t=task.value;if(error.value||t?.state==="lost")return "连接丢失";if(!t||t.state==="starting")return "正在连接";if(t.state==="stopping")return "正在停止";if(t.state==="stopped")return "已停止";if(controlled.value)return "你已接管";if(t.needsObservation)return "待人工确认";if(t.control==="human")return t.hasControlLease&&!t.holdsControl?"已被其他设备接管":"正在观看";return "AI 控制"});
 const canFocusTyping=computed(()=>canType.value&&!startPage.value&&!!task.value?.editTarget);
 watch(canType,allowed=>{if(!allowed){resetTyping();keyboard.value=false;clipboardStatus.value="";}});
 watch([()=>task.value?.id,()=>task.value?.tabId,()=>task.value?.generation],()=>{focusSequence++;focusPending=false;resetTyping();});
@@ -81,7 +81,7 @@ function controlFailure(error:unknown):string{
     return "操作未确认，请刷新任务状态后重试";
 }
 async function control(action:"takeover"|"release"|"stop",loginDone=false,reuseRequestId?:string){
-    const t=task.value;if(!t?.canControl||error.value||busy.value||!current()||!online.value)return;
+    const t=task.value;if(!t?.canControl||error.value||busy.value||!current())return;
     if(action==="stop"&&!await ctx.ui.confirm({message:"停止此浏览器任务？",danger:true}))return;
     if(loginDone&&!props.loginRequestId)return;
     if(loginDone&&!await ctx.ui.confirm({message:verification.value?"确认已在原网页手动处理人机验证，并将控制权交还给 AI？":"确认已经在实际网站完成登录，并把任务交还给 AI？"}))return;
@@ -102,11 +102,9 @@ async function beat(){const t=task.value,expected=lease.value;if(!expected||!t||
     catch{if(!sameLease())return;clearHeld(t.id);invalidateLease();failure.value="接管连接已中断";void refresh();}
 }
 function suspendOnHide(){invalidateLease(); /* Stop heartbeats; the server lease expires and control returns to AI. */}
-function onHidden(){if(document.hidden){suspendOnHide();frame.value=undefined;}else if(online.value)void refresh().then(()=>tryAutoReacquire());}
-function onOffline(){online.value=false;suspendOnHide();}
-function onOnline(){online.value=true;onHidden();}
-onMounted(()=>{ctx.shared.set("browser.activeViewerTask",props.taskId);if(surface.value){let width=surface.value.clientWidth,height=surface.value.clientHeight;resizeObserver=new ResizeObserver(()=>{const nextWidth=surface.value?.clientWidth??0,nextHeight=surface.value?.clientHeight??0;if(width===nextWidth&&height===nextHeight)return;width=nextWidth;height=nextHeight;layoutEpoch++;planDevice();const old=activePointer;if(old?.touch)touchStage("layout-changed");activePointer=undefined;if(old)focusPending=false;if(old&&!old.touch)input({type:"up",x:old.lastX,y:old.lastY,button:old.button});});resizeObserver.observe(surface.value);}heartbeat=setInterval(()=>void beat(),3000);document.addEventListener("visibilitychange",onHidden);window.addEventListener("offline",onOffline);window.addEventListener("online",onOnline);});
-onBeforeUnmount(()=>{resizeObserver?.disconnect();if(ctx.shared.get("browser.activeViewerTask")===props.taskId)ctx.shared.delete("browser.activeViewerTask");stopped=true;clearInterval(heartbeat);invalidateLease();document.removeEventListener("visibilitychange",onHidden);window.removeEventListener("offline",onOffline);window.removeEventListener("online",onOnline);});
+function onHidden(){if(document.hidden){suspendOnHide();frame.value=undefined;}else void refresh().then(()=>tryAutoReacquire());}
+onMounted(()=>{ctx.shared.set("browser.activeViewerTask",props.taskId);if(surface.value){let width=surface.value.clientWidth,height=surface.value.clientHeight;resizeObserver=new ResizeObserver(()=>{const nextWidth=surface.value?.clientWidth??0,nextHeight=surface.value?.clientHeight??0;if(width===nextWidth&&height===nextHeight)return;width=nextWidth;height=nextHeight;layoutEpoch++;planDevice();const old=activePointer;if(old?.touch)touchStage("layout-changed");activePointer=undefined;if(old)focusPending=false;if(old&&!old.touch)input({type:"up",x:old.lastX,y:old.lastY,button:old.button});});resizeObserver.observe(surface.value);}heartbeat=setInterval(()=>void beat(),3000);document.addEventListener("visibilitychange",onHidden);});
+onBeforeUnmount(()=>{resizeObserver?.disconnect();if(ctx.shared.get("browser.activeViewerTask")===props.taskId)ctx.shared.delete("browser.activeViewerTask");stopped=true;clearInterval(heartbeat);invalidateLease();document.removeEventListener("visibilitychange",onHidden);});
 function coordinates(e:{clientX:number;clientY:number},target?:EventTarget|null){if(startPage.value)return;const el=target instanceof HTMLElement?target:surface.value,m=frame.value,t=task.value;if(!el){touchStage("missing-surface");return;}if(!m){touchStage("missing-frame");return;}if(!t||!aligned.value){touchStage("stale-frame");return;}if(m.width!==t.viewport.width||m.height!==t.viewport.height){touchStage("size-mismatch");return;}const r=el.getBoundingClientRect();const fit=Math.min(r.width/m.width,r.height/m.height);if(!Number.isFinite(fit)||fit<=0){touchStage("invalid-fit");return;}const x=(e.clientX-r.left-(r.width-m.width*fit)/2)/fit,y=(e.clientY-r.top-(r.height-m.height*fit)/2)/fit;if(!Number.isFinite(x)||!Number.isFinite(y)||x<0||y<0||x>=m.width||y>=m.height){touchStage("out-of-bounds");return;}return {x:Math.min(m.width-1,Math.round(x)),y:Math.min(m.height-1,Math.round(y))};}
 let queuedWheel:{x:number;y:number;deltaX:number;deltaY:number;layout:number;epoch:number;lease:string;tab?:string}|undefined;
 watch(error,message=>{
@@ -260,7 +258,7 @@ async function navigate(action:"navigate"|"tab",data:Record<string,unknown>){con
   <header class="browser-viewer-header">
     <button class="viewer-close" type="button" aria-label="关闭浏览器查看" title="关闭浏览器查看" @click="ctx.ui.closeSelf?.()">×</button>
     <div class="heading"><h2>{{verification?'人机验证':'你的浏览器'}}</h2><p role="status" data-testid="browser-viewer-status">{{viewerStatus}}</p></div>
-    <button class="viewer-stop" type="button" :disabled="!online||!!error||!task?.canControl||!alive(task)||busy" @click="control('stop')">停止</button>
+    <button class="viewer-stop" type="button" :disabled="!!error||!task?.canControl||!alive(task)||busy" @click="control('stop')">停止</button>
   </header>
   <div class="tab-row">
     <div class="tab-strip" aria-label="浏览器标签页">
@@ -291,7 +289,7 @@ async function navigate(action:"navigate"|"tab",data:Record<string,unknown>){con
     <input v-if="canType&&!startPage" ref="typing" class="typing-proxy" :type="props.loginRequestId||task?.credentialFocus ? 'password' : 'text'" tabindex="-1" aria-label="网页直输" autocomplete="off" autocapitalize="off" spellcheck="false" @keydown="keydown" @beforeinput="directBeforeInput" @input="directInput" @compositionstart="compositionStart" @compositionend="compositionEnd" @paste.prevent="directPaste" @drop.prevent @blur="clearTyping" />
     <p v-if="keyboard&&clipboardStatus" class="clipboard-status" role="status">{{clipboardStatus}}</p>
     <div class="controls">
-      <button v-if="!controlled" class="takeover" type="button" :disabled="busy||!online||!task?.canControl||!alive(task)" @click="control('takeover')">{{verification?'接管并手动验证':'获取控制权'}}</button>
+      <button v-if="!controlled" class="takeover" type="button" :disabled="busy||!task?.canControl||!alive(task)" @click="control('takeover')">{{verification?'接管并手动验证':'获取控制权'}}</button>
       <button v-else class="takeover release" type="button" :disabled="busy" @click="control('release',!!props.loginRequestId)">{{props.loginRequestId?(verification?'完成验证并交还':'完成登录并交还'):'交还控制权'}}</button>
       <div v-if="canType" class="tools" aria-label="输入工具">
         <button class="tool" type="button" aria-label="键盘" title="键盘" :aria-expanded="keyboard" @click="toggleKeyboard">

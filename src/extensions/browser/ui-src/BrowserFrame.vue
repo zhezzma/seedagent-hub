@@ -8,7 +8,7 @@ const FRAME_TIMEOUT=6000;
 const props=withDefaults(defineProps<{task?:Task;interval?:number;alt?:string;resetKey?:string;dark?:boolean}>(),{interval:2000,alt:"浏览器实时预览"});
 const emit=defineEmits<{frame:[meta:FrameMeta];invalid:[];stale:[]}>();
 const ctx=useHostContext(),gateway=ctx.api.getBaseUrl();
-const url=ref(""),interrupted=ref(false),online=ref(navigator.onLine);
+const url=ref(""),interrupted=ref(false),unreachable=ref(false);
 let meta:FrameMeta|undefined,timer:ReturnType<typeof setTimeout>|undefined,expiry:ReturnType<typeof setInterval>|undefined;
 let ctrl:AbortController|undefined,stopped=false,polling=false,seq=0,lastFrameAt=0,lastStaleAt=0;
 function clear(){
@@ -21,7 +21,7 @@ function viewable(t:Task|undefined):t is Task & {tabId:string}{
         &&!(props.interval>1000&&ctx.shared.get("browser.activeViewerTask")===t.id);
 }
 function visible(t:Task|undefined):t is Task & {tabId:string}{
-    return viewable(t)&&!document.hidden&&online.value;
+    return viewable(t)&&!document.hidden;
 }
 function stale(){
     // Keep the pixels until their replacement decodes, but never target an old document.
@@ -37,10 +37,13 @@ async function poll(){
         timer=setTimeout(poll,props.interval);return;
     }
     polling=true;const request=ctrl=new AbortController(),timeout=setTimeout(()=>request.abort(),FRAME_TIMEOUT);
-    let next="",rateLimitDelay=0;
+    let next="",rateLimitDelay=0,responded=false;
     try{
         const r=await ctx.api.fetch(apiPrefix+taskPath(task.id,"/frame"),{method:"GET",cache:"no-store",signal:request.signal});
+        responded=true;
         if(stopped||serial!==seq)return;
+        // navigator.onLine misreports offline on some mobile WebViews while traffic flows; any HTTP response (429/5xx included) is the real connectivity signal.
+        unreachable.value=false;
         if(!visible(props.task)){if(!viewable(props.task))clear();return;}
         // Several viewers can poll in phase and repeatedly lose the shared
         // capture budget. Spread only rejected requests, never raise capture rate.
@@ -58,7 +61,10 @@ async function poll(){
         meta={generation:props.task.generation,epoch:props.task.viewport.epoch,tabId:props.task.tabId,width:props.task.viewport.width,height:props.task.viewport.height};
         url.value=next;next="";lastFrameAt=Date.now();interrupted.value=false;
         if(previous)URL.revokeObjectURL(previous);
-    }catch{/* One missed or corrupt JPEG keeps the last decoded page and retries. */}
+    }catch{
+        // Rejected before any response while still current (transport failure or FRAME_TIMEOUT abort) means unreachable; post-response decode failures keep the last page and retry.
+        if(serial===seq&&!responded)unreachable.value=true;
+    }
     finally{
         if(next)URL.revokeObjectURL(next);
         clearTimeout(timeout);polling=false;
@@ -75,10 +81,8 @@ watch([()=>props.task?.id,()=>props.task?.generation,()=>props.task?.tabId,()=>p
 watch(()=>props.resetKey,(_,old)=>{if(old)invalidate();});
 watch(()=>props.task?.viewport.epoch,()=>{if(meta){meta=undefined;emit("invalid");}});
 const onVisibility=()=>{if(document.hidden)invalidate();};
-const onOffline=()=>{online.value=false;};
-const onOnline=()=>{online.value=true;clearTimeout(timer);void poll();};
 const notice=computed(()=>{
-    if(!online.value)return "网络已断开，正在重连…";
+    if(unreachable.value)return "网络已断开，正在重连…";
     const t=props.task;
     if(!t?.canView||!alive(t))return "浏览器连接已中断";
     if(interrupted.value)return "画面更新中断，正在重试…";
@@ -86,7 +90,7 @@ const notice=computed(()=>{
     return "";
 });
 onMounted(()=>{
-    document.addEventListener("visibilitychange",onVisibility);window.addEventListener("offline",onOffline);window.addEventListener("online",onOnline);
+    document.addEventListener("visibilitychange",onVisibility);
     expiry=setInterval(()=>{
         if(!url.value)return;
         if(!viewable(props.task)){invalidate();return;}
@@ -96,7 +100,7 @@ onMounted(()=>{
     },250);
     void poll();
 });
-onBeforeUnmount(()=>{stopped=true;clearTimeout(timer);clearInterval(expiry);window.removeEventListener("offline",onOffline);window.removeEventListener("online",onOnline);invalidate();document.removeEventListener("visibilitychange",onVisibility);});
+onBeforeUnmount(()=>{stopped=true;clearTimeout(timer);clearInterval(expiry);invalidate();document.removeEventListener("visibilitychange",onVisibility);});
 </script>
 <template>
   <div class="relative w-full h-full flex items-center justify-center overflow-hidden" :class="props.dark?'frame-dark':'bg-base-200'">

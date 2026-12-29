@@ -128,7 +128,7 @@ it("accepts a valid JPEG that takes longer than 2500ms but less than the worker 
  try{
   const f=compile(section(s,"const FRAME_TIMEOUT=","const props=")+"let stopped=false,polling=false,seq=0,ctrl,timer,lastFrameAt=0,meta;"+section(s,"async function poll(","function loaded("),
    {props,visible:()=>true,ctx:{api:{fetch}},apiPrefix:"",taskPath:()=>"/frame",setTimeout,clearTimeout,
-    url,interrupted,stale,sameFrame:(_t:unknown,h:Headers)=>h.get("X-Browser-Viewport-Epoch")==="2",
+    url,interrupted,unreachable:{value:false},stale,sameFrame:(_t:unknown,h:Headers)=>h.get("X-Browser-Viewport-Epoch")==="2",
     URL:{createObjectURL:()=>"new-frame",revokeObjectURL:revoked},Image:class {src="";decode=decode}},"({poll})");
   const pending=f.poll();
   await vi.advanceTimersByTimeAsync(2600);
@@ -183,20 +183,22 @@ it("clears previously decoded frame as soon as its next response is unauthorized
  const s=ui("BrowserFrame.vue"),clear=vi.fn(),emit=vi.fn(),fetch=vi.fn().mockResolvedValue({status:403,ok:false});
  const handles=new Set<object>(),setTimeout=()=>{const h={};handles.add(h);return h;},clearTimeout=(h:object)=>{handles.delete(h);};
  const f=compile(section(s,"const FRAME_TIMEOUT=","const props=")+"let stopped=false,polling=false,seq=0,ctrl,timer,lastFrameAt=0,meta;"+section(s,"async function poll(","function loaded("),
-  {props:{task:{id:"t"},interval:84},visible:()=>true,ctx:{api:{fetch}},apiPrefix:"",taskPath:()=>"/frame",setTimeout,clearTimeout,clear,emit},"({poll})");
+  {props:{task:{id:"t"},interval:84},visible:()=>true,unreachable:{value:false},ctx:{api:{fetch}},apiPrefix:"",taskPath:()=>"/frame",setTimeout,clearTimeout,clear,emit},"({poll})");
  await f.poll();
  expect(clear).toHaveBeenCalledOnce();expect(emit).toHaveBeenCalledWith("stale");
  expect(handles.size).toBe(1);
 });
 
-it("frame reconnect keeps one request and one next poll",async()=>{
- const s=ui("BrowserFrame.vue"),pending=deferred<{status:number}>(),fetch=vi.fn(()=>pending.promise);
+it("connectivity follows real frame requests, not the navigator.onLine flag",async()=>{
+ const s=ui("BrowserFrame.vue"),unreachable={value:false},offline=deferred<unknown>();
  const handles=new Set<object>(),fakeSetTimeout=()=>{const h={};handles.add(h);return h;},fakeClearTimeout=(h:object)=>{handles.delete(h);};
- const f=compile(section(s,"const FRAME_TIMEOUT=","const props=")+"let stopped=false,polling=false,seq=0,ctrl,timer,lastFrameAt=0,meta;"+section(s,"async function poll(","function loaded(")+section(s,"const onOnline=","const notice="),
- {props:{task:{id:"t"},interval:125},visible:()=>true,online:{value:true},ctx:{api:{fetch}},apiPrefix:"",taskPath:()=>"/frame",setTimeout:fakeSetTimeout,clearTimeout:fakeClearTimeout},"({poll,onOnline})");
- const first=f.poll();f.onOnline();f.onOnline();expect(fetch).toHaveBeenCalledOnce();
- pending.resolve({status:503});await first;
- expect(handles.size).toBe(1);
+ const fetch=vi.fn().mockReturnValueOnce(offline.promise).mockReturnValueOnce(Promise.resolve({status:503}));
+ const f=compile(section(s,"const FRAME_TIMEOUT=","const props=")+"let stopped=false,polling=false,seq=0,ctrl,timer,lastFrameAt=0,meta;"+section(s,"async function poll(","function loaded("),
+ {props:{task:{id:"t"},interval:125},visible:()=>true,unreachable,ctx:{api:{fetch}},apiPrefix:"",taskPath:()=>"/frame",setTimeout:fakeSetTimeout,clearTimeout:fakeClearTimeout},"({poll})");
+ const first=f.poll();offline.reject(new TypeError("network down"));await first;
+ expect(unreachable.value).toBe(true);expect(fetch).toHaveBeenCalledOnce();expect(handles.size).toBe(1);
+ await f.poll();
+ expect(unreachable.value).toBe(false);expect(fetch).toHaveBeenCalledTimes(2);
 });
 
 it("login card does not show finished while loading or act on the old request after switching cards",async()=>{
