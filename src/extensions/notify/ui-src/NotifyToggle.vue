@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import { BellIcon } from "@heroicons/vue/24/outline";
 import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
 import { getNotifyStore } from "./notify-store";
 
@@ -58,8 +59,9 @@ async function toggleNotify(event: Event) {
 </script>
 
 <template>
-    <label v-if="isSession" class="flex items-center justify-between gap-3 text-sm font-semibold">
-        <span>{{ label }}</span>
+    <label v-if="isSession" class="flex items-center gap-3">
+        <BellIcon class="w-5 h-5 shrink-0 text-base-content/55" aria-hidden="true" />
+        <span class="min-w-0 flex-1"><span class="block text-sm font-medium">{{ label }}</span><span class="block text-xs text-base-content/60">{{ pickLocaleText(ctx.locale, { zh: "本会话的任务通知", en: "Task notifications for this session" }) }}</span></span>
         <input type="checkbox" class="toggle toggle-sm toggle-primary" :aria-label="label"
             :checked="enabled" :disabled="loading || !hasState" @change="toggleNotify" />
     </label>

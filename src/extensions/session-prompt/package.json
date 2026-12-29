@@ -1,0 +1,28 @@
+{
+  "name": "session-prompt",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "为每个会话设置独立的 Markdown 指令，保存后在下一次模型请求生效。",
+  "engines": {
+    "seedagent": "^1.0.0"
+  },
+  "pi": {
+    "id": "session-prompt",
+    "category": "productivity",
+    "name": "会话指令",
+    "icon": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'><path d='M6 3h8l4 4v14H6zM14 3v5h4M9 12h6M9 16h6'/></svg>",
+    "extensions": [
+      "./index.ts"
+    ],
+    "views": [
+      {
+        "id": "session-prompt",
+        "slot": "session-settings",
+        "mode": "bundle",
+        "src": "./ui-src/session-prompt.ts",
+        "entry": "./ui/session-prompt.mjs",
+        "order": 30
+      }
+    ]
+  }
+}
