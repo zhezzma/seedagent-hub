@@ -2,16 +2,17 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
-import { normalizeTimes, sameTimes } from "./calendar.js";
+import { normalizeTimes, sameLocalDay, sameTimes } from "./calendar.js";
+import { MAX_FOCUS_ENTRIES, publicTopics, type FocusEntry } from "./focus.js";
 import { hasFeedInput, isSourceMode, sourceItemKey } from "./types.js";
 
 import type { FeedClaim, FeedPost, FeedReadImage, FeedRun, FeedSettings, FeedState, VerifiedSubmission, RunStatus, SourceBatch, SourceItem } from "./types.js";
 
 type SqlRow = Record<string, string | number | bigint | null | Uint8Array>;
 type SeenSourceItem = Pick<SourceItem,"sourceId"|"id"|"publishedAt">;
-type InternalState = FeedState & { sourceSeen: SeenSourceItem[]; bindingId: string | null; clockSessionId: string | null; clockBindingId: string | null };
+type InternalState = FeedState & { focusSince: number; focusAttemptAt: number | null; focusTopics: string[]; sourceSeen: SeenSourceItem[]; bindingId: string | null; clockSessionId: string | null; clockBindingId: string | null };
 export const DEFAULT_RESEARCH_PROMPT = "Write every search query in English only: translate Chinese interests into precise English technical terms before searching, never use Chinese search keywords. For software, game development, tools and open-source topics, actively search GitHub (use site:github.com where supported); prioritize the actual repository, Releases, changelog, README and official documentation or original research over reposts. For other topics, prefer their relevant primary sources; do not force an unrelated GitHub result. Use distinct high-signal queries for different projects, features, versions, releases or recent changes; avoid repeated or near-identical searches and low-value marketing, SEO aggregators and unverified reposts. Within the existing budget, cross-check dates, versions and practical relevance to the interests against the original source and an authoritative corroborating source where useful. Prefer a small set of verifiable, useful findings over filling the quota. Start with specific needs expressed in the interests, not broad topics. Identify actionable resources from their actual README or documentation, verify platforms, versions, prerequisites and a concrete first step when documented. Keep current news separate from newly discovered useful resources.";
-const defaults: FeedSettings = { sources: [], interests: "", researchPrompt: DEFAULT_RESEARCH_PROMPT, enabled: false, times: ["08:00"], timeZone: "Asia/Shanghai", maxPosts: 8, researchTimeoutMinutes: 5, agentId: null, model: null };
+const defaults: FeedSettings = { sources: [], interests: "", autoFocus: false, researchPrompt: DEFAULT_RESEARCH_PROMPT, enabled: false, times: ["08:00"], timeZone: "Asia/Shanghai", maxPosts: 8, researchTimeoutMinutes: 5, agentId: null, model: null, focusExcludedAgents: [] };
 const json = (v: unknown) => JSON.stringify(v);
 const recommendationKey=(s:FeedSettings)=>createHash("sha256").update(json([s.agentId,s.interests,s.model])).digest("hex");
 function parse<T>(v: unknown): T { if (typeof v !== "string") throw new Error("Invalid Feed storage row"); return JSON.parse(v) as T; }
@@ -24,6 +25,7 @@ export class FeedStore {
         this.db.exec(`
             PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS focus_entries (agent_id TEXT NOT NULL, id TEXT NOT NULL, sent INTEGER NOT NULL, body TEXT, PRIMARY KEY(agent_id,id));
             CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, status TEXT NOT NULL, started INTEGER NOT NULL, claim TEXT NOT NULL, staged TEXT);
             CREATE TABLE IF NOT EXISTS tool_calls (run_id TEXT NOT NULL REFERENCES runs(id), name TEXT NOT NULL, task_id TEXT NOT NULL, PRIMARY KEY(run_id,name,task_id));
             CREATE UNIQUE INDEX IF NOT EXISTS one_active_run ON runs((1)) WHERE status IN ('claimed','running');
@@ -37,7 +39,7 @@ export class FeedStore {
             CREATE TABLE IF NOT EXISTS clocks (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, binding_id TEXT NOT NULL, retired INTEGER NOT NULL DEFAULT 0, cleanup_pending INTEGER NOT NULL DEFAULT 0);
         `);
         this.db.prepare("INSERT OR IGNORE INTO settings(id,state) VALUES(1,?)").run(json({
-            ...defaults, sourceSeen: [], version: 1, scheduleId: randomUUID(), sessionId: null, bindingId: null, clockSessionId:null, clockBindingId:null,
+            ...defaults, focusSince: 0, focusAttemptAt: null, focusTopics: [], sourceSeen: [], version: 1, scheduleId: randomUUID(), sessionId: null, bindingId: null, clockSessionId:null, clockBindingId:null,
             nextRunAt: null, lastSuccessAt: null,
         } satisfies InternalState));
     }
@@ -52,10 +54,15 @@ export class FeedStore {
         if(!state||!Array.isArray(state.times)||!Array.isArray(state.sources)||!Array.isArray(state.sourceSeen)||typeof state.researchPrompt!=="string"||"time" in state)throw new Error("Unsupported Feed settings format");
         if(!state.sources.every(isSourceMode))throw new Error("Invalid source type or extraction instruction in Feed settings");
         if(state.researchTimeoutMinutes===undefined)state.researchTimeoutMinutes=defaults.researchTimeoutMinutes;
+        state.autoFocus=state.autoFocus===true && !!state.agentId && Number.isSafeInteger(state.focusSince);
+        state.focusSince??=0;
+        state.focusAttemptAt??=null;
+        state.focusExcludedAgents=Array.isArray(state.focusExcludedAgents)?state.focusExcludedAgents.filter(id=>typeof id==="string"):[];
+        state.focusTopics=state.autoFocus?publicTopics(state.focusTopics):[];
         return state;
     }
     private saveState(s: InternalState): void { this.db.prepare("UPDATE settings SET state=? WHERE id=1").run(json(s)); }
-    saveSettings(patch: FeedSettings, nextRunAt: number | null): { state: InternalState; cancelled: FeedClaim | null } {
+    saveSettings(patch: FeedSettings, nextRunAt: number | null, now=Date.now(), clearFocus=false): { state: InternalState; cancelled: FeedClaim | null } {
         return this.transaction(() => {
             const old = this.state();
             const bindingChanged = old.agentId !== patch.agentId;
@@ -64,7 +71,12 @@ export class FeedStore {
             const retainedSources = new Set(patch.sources.filter(source=>old.sources.some(previous=>previous.id===source.id&&previous.kind===source.kind&&previous.target===source.target)).map(source=>source.id));
             const times = normalizeTimes(patch.times);
             const model = patch.model ?? null;
-            const changed = bindingChanged || interestChanged || sourcesChanged || old.researchPrompt !== patch.researchPrompt || old.enabled !== patch.enabled || old.maxPosts !== patch.maxPosts || old.researchTimeoutMinutes !== patch.researchTimeoutMinutes ||
+            // Clearing is a no-op while automatic focus is already off; rebinding the research Agent never clears captured focus.
+            const resetFocus = (clearFocus && old.autoFocus) || old.autoFocus !== patch.autoFocus;
+            // Newly excluded Agents lose their pending text in this transaction; summarized topics are kept.
+            const newlyExcluded=patch.focusExcludedAgents.filter(id=>!old.focusExcludedAgents.includes(id));
+            const exclusionsChanged=!!newlyExcluded.length||!old.focusExcludedAgents.every(id=>patch.focusExcludedAgents.includes(id));
+            const changed = bindingChanged || resetFocus || exclusionsChanged || interestChanged || sourcesChanged || old.researchPrompt !== patch.researchPrompt || old.enabled !== patch.enabled || old.maxPosts !== patch.maxPosts || old.researchTimeoutMinutes !== patch.researchTimeoutMinutes ||
                 old.timeZone !== patch.timeZone || old.model !== model || !sameTimes(old.times, times);
             if (!changed) return { state: old, cancelled: null };
             const active = this.active();
@@ -72,11 +84,58 @@ export class FeedStore {
             if (bindingChanged && old.sessionId) this.db.prepare("UPDATE sessions SET retired=1 WHERE id=?").run(old.sessionId);
             const retireClock=(bindingChanged||!patch.enabled)&&old.clockSessionId;
             if(retireClock)this.db.prepare("UPDATE clocks SET retired=1,cleanup_pending=1 WHERE id=?").run(retireClock);
+            if(resetFocus)this.db.exec("DELETE FROM focus_entries");
+            else if(newlyExcluded.length){const forget=this.db.prepare("DELETE FROM focus_entries WHERE agent_id=?");for(const id of newlyExcluded)forget.run(id);}
             const state: InternalState = { ...old, ...patch, times, model, version: old.version + 1, scheduleId: randomUUID(),
+                ...(resetFocus?{focusSince:patch.autoFocus?now:0,focusTopics:[],focusAttemptAt:null}:{}),
                 nextRunAt, sourceSeen:interestChanged?[]:old.sourceSeen.filter(item=>retainedSources.has(item.sourceId)),
                 ...(bindingChanged ? { sessionId: null, bindingId: null } : {}), ...(retireClock?{clockSessionId:null,clockBindingId:null}:{}) };
             this.saveState(state);
             return { state, cancelled: active };
+        });
+    }
+    pruneFocus(now:number):void {
+        this.db.prepare("DELETE FROM focus_entries WHERE sent<=?").run(now-7*86_400_000);
+    }
+    recordFocus(agentId:string,since:number,entries:FocusEntry[],now:number):void {
+        this.transaction(()=>{
+            const s=this.state();
+            if(!s.autoFocus||s.focusExcludedAgents.includes(agentId)||s.focusSince!==since)return;
+            const add=this.db.prepare("INSERT OR IGNORE INTO focus_entries(agent_id,id,sent,body) VALUES(?,?,?,?)");
+            for(const entry of entries)if(entry.at>since&&entry.at<=now)add.run(agentId,entry.key,entry.at,entry.text);
+            this.pruneFocus(now);
+            this.db.prepare("DELETE FROM focus_entries WHERE rowid NOT IN (SELECT rowid FROM focus_entries ORDER BY sent DESC,rowid DESC LIMIT ?)").run(MAX_FOCUS_ENTRIES);
+        });
+    }
+    beginFocus(claim:FeedClaim,now:number){
+        return this.transaction(()=>{
+            const s=this.state();
+            if(!s.autoFocus||s.version!==claim.version||this.active()?.id!==claim.id)return;
+            this.pruneFocus(now);
+            if(s.focusAttemptAt!==null&&sameLocalDay(s.focusAttemptAt,now,s.timeZone))return;
+            const rows=this.db.prepare("SELECT agent_id,id,body FROM focus_entries WHERE body IS NOT NULL ORDER BY sent,rowid").all();
+            if(!rows.length)return;
+            // Reserve the local day before any await, including failures and process interruption.
+            this.saveState({...s,focusAttemptAt:now});
+            return {ids:rows.map(r=>({agentId:String(r.agent_id),id:String(r.id)})),messages:rows.map(r=>String(r.body)),previous:s.focusTopics};
+        });
+    }
+    finishFocus(claim:FeedClaim,ids:ReadonlyArray<{agentId:string;id:string}>,topics:string[]):void {
+        this.transaction(()=>{
+            const s=this.state();
+            if(!s.autoFocus||s.version!==claim.version||this.active()?.id!==claim.id)return;
+            this.saveState({...s,focusTopics:topics});
+            // Keep only bounded entry identities for duplicate callbacks, never the consumed text.
+            const forget=this.db.prepare("UPDATE focus_entries SET body=NULL WHERE agent_id=? AND id=?");
+            for(const {agentId,id} of ids)forget.run(agentId,id);
+        });
+    }
+    /** A deleted Agent leaves neither pending text nor an exclusion entry; the settings version is unchanged. */
+    forgetAgent(agentId:string):void {
+        this.transaction(()=>{
+            this.db.prepare("DELETE FROM focus_entries WHERE agent_id=?").run(agentId);
+            const s=this.state();
+            if(s.focusExcludedAgents.includes(agentId))this.saveState({...s,focusExcludedAgents:s.focusExcludedAgents.filter(id=>id!==agentId)});
         });
     }
     bind(sessionId: string, bindingId: string, agentId: string, cleanupIds:readonly string[]=[]): InternalState {

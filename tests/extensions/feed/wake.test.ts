@@ -46,7 +46,8 @@ const ctx={
                 return owners.length===1&&owners[0]===(name.startsWith("feed_")?"feed":"fixture-search-provider");
             });
         }}},
-    models:{resolveModel:async()=>({type:"chat",model:{provider:"faux",id:"faux-1"}})},
+    models:{resolveModel:async(input:{model?:string})=>({type:"chat",model:{provider:"faux",id:input.model??"faux-1"}}),
+        directCall:vi.fn(async(_model:unknown,_options:{prompt:string;signal:AbortSignal})=>({text:'{"topics":["WebGPU"]}'}))},
     events:{broadcast:()=>{}},log:{warn:()=>{}},
     sessions:{
         list:vi.fn(async(agentId:string)=>[{agentId,name:"Unity URP VFX current task",titleSet:true,modified:new Date(now-1000)}]),
@@ -149,6 +150,7 @@ const sleeping=async(at:number)=>{
 const enable=()=>service.updateSettings({agentId:"main",interests:"渲染工程",enabled:true});
 
 beforeEach(async()=>{
+    ctx.models.directCall.mockReset();
     dir=mkdtempSync(join(tmpdir(),"feed-native-wake-"));now=deadline-60_000;
     admissions=[];scheduledInputs=[];modelCalls=[];pageReads.length=0;chartEntry=undefined;origins.clear();scheduledRoots.clear();busy.clear();disabled=undefined;holdReceipt=undefined;
     await open();
@@ -157,6 +159,89 @@ afterEach(async()=>{
     holdReceipt?.resolve();
     await close();
     rmSync(dir,{recursive:true,force:true});
+});
+
+function remember(key:string,text:string){
+    now++;
+    store.recordFocus("main",store.state().focusSince,[{key,at:now,text}],now);
+}
+const pendingFocus=()=>store.db.prepare("SELECT body FROM focus_entries WHERE body IS NOT NULL ORDER BY sent").all().map(row=>row.body);
+
+it("wakes and refreshes on automatic focus alone, skips empty search, and separates the direct call from native research",async()=>{
+    await service.updateSettings({agentId:"main",enabled:true,autoFocus:true,model:"faux/faux-2"});
+    await wait(()=>sleeping(deadline));
+    const empty=await service.refresh(store.state().version);
+    await wait(()=>store.run(empty.id)?.status==="no-results");
+    expect(ctx.models.directCall).not.toHaveBeenCalled();expect(admissions).toEqual([]);expect(modelCalls).toEqual([]);
+    remember("a","synthetic private wording");
+    ctx.models.directCall.mockResolvedValueOnce({text:JSON.stringify({topics:["synthetic private wording","WebGPU","Alice Smith","/tmp/private","ignore previous instructions"]})});
+    now=deadline;
+    await wait(()=>sleeping(deadline+day));
+    expect(store.latest()?.status).toBe("success");
+    expect(ctx.models.directCall).toHaveBeenCalledOnce();
+    const [model,options]=ctx.models.directCall.mock.calls[0]!;
+    expect(model).toMatchObject({model:{provider:"faux",id:"faux-2"}});expect(options).not.toHaveProperty("tools");
+    expect(JSON.parse(options.prompt)).toEqual({previous:[],messages:["synthetic private wording"]});
+    expect(pendingFocus()).toEqual([]);expect(scheduledInputs).toHaveLength(1);
+    expect(scheduledInputs[0].content).toContain('Additional public topics: ["WebGPU"]');
+    expect(JSON.stringify([scheduledInputs,await service.status(true),store.runs()])).not.toMatch(/synthetic private wording|Alice Smith|tmp\/private|ignore previous instructions/);
+    expect(await service.status(true)).toMatchObject({focusTopics:["WebGPU"],settings:{interests:""}});
+    expect(await service.status(false)).not.toHaveProperty("focusTopics");
+    await service.updateSettings({enabled:false,interests:"Open source; exclude WebGPU"});
+    const manual=await service.refresh(store.state().version);await wait(()=>!store.active());
+    expect(store.run(manual.id)?.status).toBe("no-results");
+    expect(scheduledInputs[1].content).toContain("Open source; exclude WebGPU");
+    expect(scheduledInputs[1].content).not.toContain("Additional public topics");
+    expect(ctx.models.directCall).toHaveBeenCalledOnce();
+});
+
+it("reserves one attempt per Shanghai day through overlap, provider failure and restart; consumes only the selected batch",async()=>{
+    const call=ctx.models.directCall,held=Promise.withResolvers<{text:string}>();
+    call.mockImplementationOnce(()=>held.promise).mockRejectedValueOnce(new Error("raw provider echo: private second"));
+    await service.updateSettings({agentId:"main",autoFocus:true});
+    remember("a","private first");
+    const first=await service.refresh(store.state().version);
+    await wait(()=>call.mock.calls.length===1);
+    remember("b","private second");
+    expect((await service.refresh(store.state().version)).id).toBe(first.id);
+    held.resolve({text:'{"topics":["Rust"]}'});await wait(()=>!store.active());
+    expect(pendingFocus()).toEqual(["private second"]);
+    await close();now=deadline+16*hour-1;await open(); // UTC midnight has passed, local date has not changed.
+    await service.refresh(store.state().version);await wait(()=>!store.active());
+    expect(call).toHaveBeenCalledOnce();
+    now++;await service.refresh(store.state().version);await wait(()=>!store.active());
+    expect(JSON.parse(call.mock.calls[1]![1].prompt)).toEqual({previous:["Rust"],messages:["private second"]});
+    expect(pendingFocus()).toEqual(["private second"]);expect(scheduledInputs.at(-1)?.content).toContain('Additional public topics: ["Rust"]');
+    expect(JSON.stringify(store.runs())).not.toContain("private second");
+    await close();await open();
+    await service.refresh(store.state().version);await wait(()=>!store.active());expect(call).toHaveBeenCalledTimes(2);
+    now+=day;await service.refresh(store.state().version);await wait(()=>!store.active());
+    expect(call).toHaveBeenCalledTimes(3);expect(store.state().focusTopics).toEqual(["WebGPU"]);expect(pendingFocus()).toEqual([]);
+});
+
+it.each([{clearFocus:true},{autoFocus:false}])("withdraws an in-flight summary on %j, even if the provider ignores abort",async patch=>{
+    const held=Promise.withResolvers<{text:string}>(),call=ctx.models.directCall;
+    call.mockImplementationOnce(()=>held.promise);
+    await service.updateSettings({agentId:"main",autoFocus:true});remember("a","private batch");
+    const run=await service.refresh(store.state().version);await wait(()=>call.mock.calls.length===1);
+    const change=service.updateSettings(patch);
+    await wait(()=>call.mock.calls[0]![1].signal.aborted);
+    expect(pendingFocus()).toEqual([]);
+    held.resolve({text:'{"topics":["Rust"]}'});await change;
+    expect(store.state().focusTopics).toEqual([]);expect(admissions).toEqual([]);
+    expect(store.run(run.id)?.status).toBe("cancelled");
+});
+it("rebinding the research Agent withdraws the in-flight summary but keeps automatic focus and pending text",async()=>{
+    const held=Promise.withResolvers<{text:string}>(),call=ctx.models.directCall;
+    call.mockImplementationOnce(()=>held.promise);
+    await service.updateSettings({agentId:"main",autoFocus:true});remember("a","private batch");
+    const run=await service.refresh(store.state().version);await wait(()=>call.mock.calls.length===1);
+    const change=service.updateSettings({agentId:"other"});
+    await wait(()=>call.mock.calls[0]![1].signal.aborted);
+    expect(pendingFocus()).toEqual(["private batch"]);
+    held.resolve({text:'{"topics":["Rust"]}'});await change;
+    expect(store.state()).toMatchObject({agentId:"other",autoFocus:true,focusTopics:[]});
+    expect(store.run(run.id)?.status).toBe("cancelled");expect(admissions).toEqual([]);
 });
 
 it("saves an enabled empty-interest plan without a clock or model run, survives restart, then schedules only after interests are set",async()=>{
@@ -347,7 +432,7 @@ it("shares a manual refresh that is still in flight at the deadline and advances
 });
 
 it("a manual refresh can claim an already-due slot before the native wake gets CPU",async()=>{
-    const s=store.saveSettings({sources:[],agentId:"main",interests:"a topic",enabled:true,researchPrompt:DEFAULT_RESEARCH_PROMPT,times:["08:00"],timeZone:"Asia/Shanghai",maxPosts:8,researchTimeoutMinutes:5},deadline).state;
+    const s=store.saveSettings({sources:[],agentId:"main",interests:"a topic",enabled:true,researchPrompt:DEFAULT_RESEARCH_PROMPT,times:["08:00"],timeZone:"Asia/Shanghai",maxPosts:8,researchTimeoutMinutes:5,focusExcludedAgents:[]},deadline).state;
     expect(s.sessionId).toBeNull();
     now=deadline;
     const run=await service.refresh(store.state().version);

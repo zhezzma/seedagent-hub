@@ -51,6 +51,7 @@ export const FEED_MAX_JSON_BYTES = 560 * 1024;
 export interface FeedSettings {
     sources: FeedSource[];
     interests: string;
+    autoFocus: boolean;
     researchPrompt: string;
     enabled: boolean;
     times: string[];
@@ -60,8 +61,11 @@ export interface FeedSettings {
     agentId: string | null;
     /** Optional Feed session model as "provider/modelId"; null follows the Agent default. */
     model: string | null;
+    /** Agents excluded from automatic focus capture; empty means every Agent. */
+    focusExcludedAgents: string[];
 }
-export const hasFeedInput=(s:FeedSettings)=>!!s.interests.trim()||s.sources.some(source=>source.enabled);
+/** Eligibility to wake, not permission to search without an actual topic. */
+export const hasFeedInput=(s:FeedSettings)=>s.autoFocus||!!s.interests.trim()||s.sources.some(source=>source.enabled);
 export interface FeedState extends FeedSettings {
     version: number;
     scheduleId: string;

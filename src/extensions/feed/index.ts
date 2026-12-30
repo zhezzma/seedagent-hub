@@ -56,10 +56,13 @@ export const activate = definePlugin((ctx:ExtensionContext)=>{
     });
     ctx.onDispose(()=>{service.dispose();});
     return {
-        extension:defineExtension({name:"feed",tools:[feedRead,feedSubmit,recommendSources],tasks:[task],hooks:[hook(ToolTask,{beforeTool:(call,api,context)=>service.gateTool(call,api,context),afterTool:async(call,result,api,context)=>{await service.observeSearch(call,result,api,context);return undefined;}}),hook(GenerationTask,{beforeRequest:(request,api,context)=>service.gateGeneration(api,context,request.messages)})]}),
+        extension:defineExtension({name:"feed",tools:[feedRead,feedSubmit,recommendSources],tasks:[task],hooks:[hook(ToolTask,{beforeTool:(call,api,context)=>service.gateTool(call,api,context),afterTool:async(call,result,api,context)=>{await service.observeSearch(call,result,api,context);return undefined;}}),hook(GenerationTask,{
+            beforeRequest:(request,api,context)=>service.gateGeneration(api,context,request.messages),
+            onRunEnd:(end,api,context)=>service.captureRunEnd(end,api,context),
+        })]}),
         contributions:{noSubsession:true,eventNames:[FEED_CHANGED],toolCapabilities:{"feed-research-local":[feedRead.name,feedSubmit.name,recommendSources.name]}},
         hooks:{
-            "agent.delete":async({agentId})=>{const s=store.state();if(s.agentId===agentId){await service.updateSettings({enabled:false,agentId:null});}},
+            "agent.delete":async({agentId})=>{const s=store.state();try{if(s.agentId===agentId)await service.updateSettings({enabled:false,agentId:null,...(s.autoFocus?{autoFocus:false}:{})});}finally{store.forgetAgent(agentId);}},
         },
         server:{
             onStart:async()=>{try{await service.start();}catch(err){ctx.log.warn("[feed] restore failed: "+(err instanceof Error?err.message:"unknown"));}},

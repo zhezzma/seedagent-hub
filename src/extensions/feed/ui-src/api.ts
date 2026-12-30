@@ -1,14 +1,12 @@
 import type { ExtensionHostContext } from "@seedagent/sdk/ui";
-import { canonicalSourceUrl, type FeedSource, type SourceItem, type FeedKind } from "../types";
-export type { FeedSource, SourceItem };
+import { canonicalSourceUrl, type FeedSettings, type FeedSource, type SourceItem, type FeedPost } from "../types";
+export type { FeedSettings, FeedSource, SourceItem, FeedPost };
 export type RunState="claimed"|"running"|"success"|"no-results"|"partial"|"failed"|"cancelled";
-export interface FeedSettings { interests:string; researchPrompt:string; enabled:boolean; times:string[]; timeZone:string; maxPosts:number; researchTimeoutMinutes:number; agentId:string|null; model:string|null; sources:FeedSource[]; }
 export interface ModelGroup { provider:string; models:{id:string;name:string}[]; }
 export interface FeedRun { id:string; status:RunState; trigger:"manual"|"scheduled"|"recommend"; startedAt:number; finishedAt:number|null; publishedCount:number; message?:string; }
 export interface FeedAgent { id:string; name:string; searchAvailable?:boolean; }
 export interface RecommendationStatus { run:FeedRun|null; sources:FeedSource[]; stale:boolean; }
-export interface FeedStatus { recommendation?:RecommendationStatus; settings:FeedSettings; defaultResearchPrompt?:string; settingsVersion?:number; activeRun:FeedRun|null; lastRun:FeedRun|null; nextRunAt:number|null; lastSuccessAt:number|null; agents:FeedAgent[]; blockedReason?:string; canManage:boolean; searchAvailable:boolean; }
-export interface FeedPost { id:string; kind:FeedKind; title:string; summary:string; reason:string; url:string; source:string; publishedAt:number|null; dateOnly:boolean; collectedAt:number; favorite:boolean; tags?:string[]; images?:{credit?:string}[]; }
+export interface FeedStatus { focusTopics?:string[]; recommendation?:RecommendationStatus; settings:FeedSettings; defaultResearchPrompt?:string; settingsVersion?:number; activeRun:FeedRun|null; lastRun:FeedRun|null; nextRunAt:number|null; lastSuccessAt:number|null; agents:FeedAgent[]; blockedReason?:string; canManage:boolean; searchAvailable:boolean; }
 export interface PostPage { posts:FeedPost[]; nextCursor:string|null; }
 export interface CleanupPreview { count:number; agents:{id:string;name:string;count:number}[]; skipped:{sessionId:string;reason:string}[]; confirmation:string; }
 export interface CleanupResult { removed:number; skipped:number; failed:number; status:FeedStatus; }
@@ -16,7 +14,7 @@ export const EVENT="ext.feed_changed" as const;
 export type FeedChanged={changed:true;postsChanged:boolean};
 export function canResearch(status:FeedStatus|undefined):boolean{
     return !!status&&status.agents.some(a=>a.id===status.settings.agentId)&&
-        (status.settings.sources.some(source=>source.enabled)||(status.searchAvailable&&!!status.settings.interests.trim()));
+        (status.settings.sources.some(source=>source.enabled)||(status.searchAvailable&&(status.settings.autoFocus||!!status.settings.interests.trim())));
 }
 export const runLabels:Record<RunState,string>={claimed:"等待唤醒",running:"正在更新",success:"更新完成","no-results":"没有新动态",partial:"部分完成",failed:"更新失败",cancelled:"已取消"};
 export function get<T>(ctx:ExtensionHostContext,path:string){return ctx.api.ext<T>(path,{silent:true});}
@@ -57,6 +55,15 @@ export function runSummary(run:FeedRun|null|undefined):string{
 }
 export function modelDescription(model:string|null|undefined):string{
     return model ? "指定模型「"+model+"」" : "默认模型";
+}
+/** Server settings reasons are stable English strings; show them in Chinese and keep unknown reasons verbatim. */
+const SETTINGS_FAILURES:Record<string,string>={
+    "Choose an Agent before enabling.":"请先选择研究 Agent。","Agent unavailable":"所选研究 Agent 不可用。","Feed settings changed; refresh before saving.":"设置已在其他设备上变更，已刷新，请重试。",
+    "Search is unavailable; enable a source.":"搜索不可用，请先启用订阅来源。","Feed Agent default model unavailable":"研究 Agent 的默认模型不可用。","Owner required":"只有所有者可以修改设置。","Failed to fetch":"网络错误，请检查连接后重试。",
+};
+export function settingsFailure(error:unknown,fallback:string):string{
+    const message=error instanceof Error?error.message:"";
+    return SETTINGS_FAILURES[message]??(message||fallback);
 }
 export function researchConfirm(ctx:ExtensionHostContext,status:FeedStatus,agentId:string|null,scheduled=false,model=status.settings.model){
     const name=status.agents.find(a=>a.id===agentId)?.name;
