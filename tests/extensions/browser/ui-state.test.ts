@@ -224,6 +224,32 @@ it("treats our own FRAME_TIMEOUT abort as an interrupted update, not a dead netw
  }finally{vi.clearAllTimers();vi.useRealTimers()}
 });
 
+it("times out a stalled JPEG decode and resumes polling without replacing the last good frame",async()=>{
+ const s=ui("BrowserFrame.vue"),url={value:"previous"},interrupted={value:false},unreachable={value:false};
+ const props={task:{id:"t",generation:"g",tabId:"tab",viewport:{epoch:2,width:100,height:80}},interval:125};
+ const slowDecode=deferred<void>(),removed=vi.fn(),revoked=vi.fn();
+ const decode=vi.fn().mockReturnValueOnce(slowDecode.promise).mockResolvedValue(undefined);
+ const fetch=vi.fn().mockResolvedValue({ok:true,status:200,headers:new Headers(),blob:async()=>new Blob(["fixture"],{type:"image/jpeg"})});
+ const createObjectURL=vi.fn().mockReturnValueOnce("slow").mockReturnValue("fresh");
+ vi.useFakeTimers();
+ try{
+  const f=compile(section(s,"const FRAME_TIMEOUT=","const props=")+"let stopped=false,polling=false,seq=0,ctrl,timer,lastFrameAt=0,meta;"+section(s,"async function poll(","function loaded("),
+   {props,visible:()=>true,ctx:{api:{fetch}},apiPrefix:"",taskPath:()=>"/frame",setTimeout,clearTimeout,
+    url,interrupted,unreachable,sameFrame:()=>true,URL:{createObjectURL,revokeObjectURL:revoked},
+    Image:class {src="";decode=decode;removeAttribute=removed}},"({poll})");
+  void f.poll();
+  await vi.advanceTimersByTimeAsync(12500);
+  expect(decode).toHaveBeenCalledOnce();
+  expect(interrupted.value).toBe(true);expect(unreachable.value).toBe(false);
+  expect(url.value).toBe("previous");expect(revoked).toHaveBeenCalledWith("slow");
+  expect(removed).toHaveBeenCalledWith("src");
+  await vi.advanceTimersByTimeAsync(12);
+  expect(fetch).toHaveBeenCalledTimes(2);expect(url.value).toBe("fresh");
+  slowDecode.resolve();await Promise.resolve();
+  expect(url.value).toBe("fresh");expect(interrupted.value).toBe(false);
+ }finally{vi.clearAllTimers();vi.useRealTimers()}
+});
+
 it("clear() and invalidate() drop a stale unreachable notice when the task switches or stops",async()=>{
  const s=ui("BrowserFrame.vue"),unreachable={value:false},interrupted={value:false},url={value:""};
  const props={task:{id:"t",canView:true,generation:"g",tabId:"tab",viewport:{epoch:1,width:100,height:80}},interval:125};

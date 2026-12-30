@@ -56,7 +56,17 @@ async function poll(){
         const blob=await r.blob();
         if(serial!==seq||blob.type!=="image/jpeg")return;
         next=URL.createObjectURL(blob);
-        const decoded=new Image();decoded.src=next;await decoded.decode();
+        const decoded=new Image();decoded.src=next;
+        // Fetch cancellation cannot interrupt Image.decode() once the blob has arrived.
+        // Release a stalled decode on either the frame deadline or task invalidation.
+        let cancelDecode!:()=>void;
+        const cancelled=new Promise<never>((_,reject)=>{
+            cancelDecode=()=>{decoded.removeAttribute("src");reject(new Error("Frame decode aborted"));};
+            if(request.signal.aborted)cancelDecode();
+            else request.signal.addEventListener("abort",cancelDecode,{once:true});
+        });
+        try{await Promise.race([decoded.decode(),cancelled]);}
+        finally{request.signal.removeEventListener("abort",cancelDecode);}
         if(stopped||serial!==seq||!visible(props.task)||props.task.id!==task.id||!sameFrame(props.task,r.headers))return;
         const previous=url.value;
         meta={generation:props.task.generation,epoch:props.task.viewport.epoch,tabId:props.task.tabId,width:props.task.viewport.width,height:props.task.viewport.height};

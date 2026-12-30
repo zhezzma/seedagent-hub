@@ -168,6 +168,33 @@ describe.runIf(enabled)("real dedicated browser worker",()=>{
    rmSync(root,{recursive:true,force:true});
   }
  },60000);
+ it("copies selected ordinary visible text from a local main-document heading",async()=>{
+  const root=mkdtempSync(join(tmpdir(),"seed-browser-copy-heading-"));
+  const server=createServer((_req,res)=>{
+   res.setHeader("Content-Type","text/html");
+   res.end('<!doctype html><h1 style="position:absolute;left:40px;top:10px" onclick="getSelection().selectAllChildren(this)">Browser E2E fixture</h1>');
+  });
+  server.on("connection",socket=>socket.on("error",()=>socket.destroy()));
+  await new Promise<void>(r=>server.listen(0,"127.0.0.1",r));
+  const address=server.address();if(!address||typeof address==="string")throw Error("listen");
+  const origin="http://127.0.0.1:"+address.port;
+  const fixture={paths:{...ctx.paths,rootDir:root,dataDir:join(root,"data"),agentWorkspaceDir:()=>join(root,"workspace")},
+   config:{host:()=>({serverPort:18789})},events:{emit:vi.fn(),broadcast:vi.fn()},agents:{list:()=>[],isExtensionDisabled:()=>false},
+   host:{isShuttingDown:()=>false,isAuthPrincipalActive:()=>true,onAuthPrincipalRevoked:()=>()=>{},credentials:{assertReady:()=>false},runMaintenanceWork:(fn:()=>unknown)=>fn()}} as unknown as ExtensionContext;
+  const manager=new BrowserManager(fixture),owner={kind:"owner" as const,id:"fixture-owner",label:"Fixture owner"};
+  try{
+   const profile=manager.newProfile("copy fixture");
+   manager.store.mutate(d=>{d.settings={...sharedSettings};d.origins.push({id:"local-copy-fixture",origin,addresses:["127.0.0.1"],scope:{profileId:profile.id},expiresAt:Date.now()+60000,revision:1})});
+   const task=await manager.open({agentId:"",sessionId:"",profileId:profile.id,branchId:0},origin);
+   const taken=await manager.takeover(task.id,owner,task.generation,task.revision,"fixture-takeover");
+   const selected=await manager.manual(task.id,owner,task.generation,taken.leaseId,"manual",{type:"click",x:150,y:45,tabId:task.tabId,viewportEpoch:task.viewport.epoch},"fixture-select");
+   expect(await manager.copySelection(task.id,owner,task.generation,taken.leaseId,selected.tabId!,selected.viewport.epoch,()=>{})).toBe("Browser E2E fixture");
+  }finally{
+   await manager.dispose().catch(()=>{});
+   await new Promise<void>(r=>{server.close(()=>r());server.closeAllConnections()});
+   rmSync(root,{recursive:true,force:true});
+  }
+ },60000);
  it("real blank task shares no page data in chat until actual navigation",async()=>{
   const root=mkdtempSync(join(tmpdir(),"seed-browser-blank-"));
   let reads=0;
