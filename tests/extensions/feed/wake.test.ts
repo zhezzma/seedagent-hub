@@ -33,7 +33,7 @@ const publishedAt=new Date(deadline-3600000).toISOString();
 const quote="Two real examples prove a measured performance gain.";
 const busy=new Set<string>();
 const ctx={
-    id:"feed", agents:{list:()=>["main","other"],load:()=>({name:"Example",shareHistoryWithOtherAgents:false}),isExtensionDisabled:(id:string)=>id===disabled,getDisplayName:(id:string)=>id},
+    id:"feed", agents:{list:()=>["main","other"],load:()=>({name:"Example"}),isExtensionDisabled:(id:string)=>id===disabled,getDisplayName:(id:string)=>id},
     host:{isShuttingDown:()=>false,authPrincipal:(req:Request)=>req.headers.get("x-fixture")==="owner"?{kind:"owner" as const}:undefined,contracts:{
         resolveToolsForCapability:async(cap:string,agentId:string)=>cap==="public-web-search"&&!(disabled==="fixture-search-provider"&&agentId==="main")?["fixture_search","alternate_search"]:[],
         toolsForCapability:(capability:string,opts?:{agentId?:string;availableToolNames?:ReadonlySet<string>;selectedExtensions?:readonly {name:string;tools:{name:string}[]}[]})=>{
@@ -49,15 +49,7 @@ const ctx={
     models:{resolveModel:async()=>({type:"chat",model:{provider:"faux",id:"faux-1"}})},
     events:{broadcast:()=>{}},log:{warn:()=>{}},
     sessions:{
-        list:async(agentId:string)=>[
-            {agentId,name:"Unity URP VFX current task",titleSet:true,modified:new Date(now-1000)},
-            {agentId,name:"Other extension private topic",titleSet:true,modified:new Date(now-2000),origin:{other:{}}},
-            {agentId,name:"Old archived task",titleSet:true,modified:new Date(now-2000),archivedAt:1},
-            {agentId,name:"Deleted task",titleSet:true,modified:new Date(now-2000),deleted:true},
-            {agentId,name:"Raw first message placeholder",titleSet:false,modified:new Date(now-2000)},
-            {agentId,name:"Old unrelated task",titleSet:true,modified:new Date(now-8*day)},
-            {agentId:"other",name:"Other agent private topic",titleSet:true,modified:new Date(now-2000)},
-        ],
+        list:vi.fn(async(agentId:string)=>[{agentId,name:"Unity URP VFX current task",titleSet:true,modified:new Date(now-1000)}]),
         withAgentDocs:async(_agentId:string,fn:(h:Harness)=>unknown)=>fn(engine()),
         patchMeta:async(_tx:unknown,id:ConversationId,patch:Record<string,unknown>)=>{
             const origin=patch.origin as Record<string,{agentId:string}>|undefined;
@@ -270,15 +262,15 @@ it("rejects a stale manual confirmation before a native run, using the already e
     await wait(()=>store.run(run.id)?.status==="success");
     expect(admissions).toEqual([run.id]);
 });
-it("uses the selected Agent’s own recent ordinary topics even when cross-agent history sharing is disabled",async()=>{
+it("does not list ordinary sessions or inject their titles into research",async()=>{
     await enable();
     const first=await service.refresh(store.state().version);
     await wait(()=>store.run(first.id)?.status==="success");
     const prompt=scheduledInputs[0]!.content;
-    expect(prompt).toContain("Unity URP VFX current task");
+    expect(ctx.sessions.list).not.toHaveBeenCalled();
+    expect(prompt).not.toContain("Unity URP VFX current task");
     expect(prompt).toContain("kind resource");
     expect(prompt).toContain("supported environment/version");
-    for(const excluded of ["Other extension private topic","Old archived task","Deleted task","Raw first message placeholder","Old unrelated task","Other agent private topic"])expect(prompt).not.toContain(excluded);
 });
 it("re-reads AI lists on manual and scheduled runs without search, deduplicating published links rather than skipping the page",async()=>{
     disabled="fixture-search-provider";
