@@ -148,7 +148,7 @@ async function removePost(item:FeedPost){
     }catch{if(current())ctx.ui.toast.error("删除未确认，请重试。");}
 }
 function discuss(item:FeedPost){
-    const text=["动态标题："+item.title,"正文："+item.summary,"推荐理由："+item.reason,"出处："+item.source,"原文链接："+item.url,"原文时间："+publicationDate(item,status.value?.settings.timeZone),"","我的问题："].join("\n");
+    const text=["动态标题："+item.title,"正文："+item.summary,"推荐理由："+item.reason,"出处："+item.source,"原文链接："+item.url,item.kind==="resource"?"新发现的实用资源，非近期发布事件":item.publishedAt===null?"网页观察，非原文发布事件":"原文时间："+publicationDate(item,status.value?.settings.timeZone),"","我的问题："].join("\n");
     ctx.ui.navigate("/new");ctx.input.fillInput(text);
 }
 function initial(){void refreshStatus();void loadPosts("refresh");startTimer();}
@@ -198,7 +198,7 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
                                 </div>
                             </div>
                             <p class="reason-text">{{item.reason||"没有提供额外推荐理由。"}}</p>
-                            <p class="reason-date">{{publicationDate(item,status?.settings.timeZone)}}</p>
+                            <p class="reason-date">{{item.kind==='resource'?'实用资源 · 发现于 '+relativeTime(item.collectedAt):item.publishedAt===null?'网页观察 · 无发布日期':publicationDate(item,status?.settings.timeZone)}}</p>
                         </section>
                         <div class="post-actions">
                             <button type="button" class="post-action" aria-label="收藏这条动态" :aria-pressed="item.favorite" :disabled="!canManage||favoriteBusy.has(item.id)" @click="favorite(item)"><HeartSolidIcon v-if="item.favorite" class="w-5 h-5 is-selected"/><HeartIcon v-else class="w-5 h-5"/></button>
@@ -231,7 +231,7 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
 .tools-inline{display:flex;align-items:center;justify-content:flex-end;gap:2px;padding:8px 16px 0;}
 .post-action:disabled{opacity:.46;cursor:default;}
 .post-action:focus{outline:none;}
-.feed-post{display:grid;grid-template-columns:42px minmax(0,1fr);gap:14px;padding:20px 0 12px;border-bottom:1px solid color-mix(in srgb,var(--feed-ink) 13%,transparent);}
+.feed-post{--feed-icon:42px;--feed-gap:14px;--feed-inset:calc(var(--feed-gutter) + var(--feed-icon) + var(--feed-gap));display:grid;grid-template-columns:var(--feed-icon) minmax(0,1fr);gap:var(--feed-gap);padding:20px 0 12px;border-bottom:1px solid color-mix(in srgb,var(--feed-ink) 13%,transparent);}
 .source-mark{display:grid;place-items:center;width:38px;height:38px;margin-top:2px;border-radius:12px;color:#f5f5f5;}
 .post-title{margin:0 0 4px;font-size:17px;font-weight:720;line-height:1.27;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;overflow:hidden;}
 .post-copy{font-size:15px;line-height:1.42;white-space:pre-wrap;}
@@ -263,7 +263,7 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
 .setting-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 0;border-top:1px solid var(--color-base-300);font-size:14px;}
 @media(max-width:600px){
     .feed-column{--feed-gutter:16px;padding-top:10px;}
-    .feed-post{grid-template-columns:40px minmax(0,1fr);gap:14px;margin-inline:calc(-1 * var(--feed-gutter));padding-inline:var(--feed-gutter);}
+    .feed-post{--feed-icon:40px;margin-inline:calc(-1 * var(--feed-gutter));padding-inline:var(--feed-gutter);}
     .post-actions{gap:2px;}
     .feed-dialog{padding:16px;}
 }

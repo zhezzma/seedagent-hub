@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { appendPosts, partitionRefresh, reloadPostRange } from "../../../src/extensions/feed/ui-src/paging.js";
 import type { FeedPost } from "../../../src/extensions/feed/ui-src/api.js";
 
-const post=(n:number,favorite=true):FeedPost=>({ id:String(n).padStart(4,"0"), collectedAt:n, title:"Test", summary:"Test",
+const post=(n:number,favorite=true):FeedPost=>({ kind:"observation",id:String(n).padStart(4,"0"), collectedAt:n, title:"Test", summary:"Test",
     reason:"Test", source:"Test", url:"https://example.org", publishedAt:null, dateOnly:false, favorite });
 const descending=(from:number,to:number)=>Array.from({length:from-to+1},(_,i)=>post(from-i));
 

@@ -1,6 +1,6 @@
 import { parse, type DefaultTreeAdapterMap } from "parse5";
 import { isIP } from "node:net";
-import type { FeedReadImage } from "./types.js";
+import { canonicalSourceUrl, type FeedReadImage } from "./types.js";
 
 const MAX_ARTICLE_BYTES = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
@@ -58,12 +58,7 @@ export function parsePublicTarget(raw: string): URL {
 /** Canonical public original URL for matching source and post identities. */
 export function publicHttpsUrl(raw: string): string {
     if (raw.length > 4096) throw new Error("Invalid source URL");
-    const url = parsePublicTarget(raw);
-    const tracking = /^(utm_.+|fbclid|gclid|dclid|msclkid|mc_cid|mc_eid|_ga|ref_src)$/i;
-    url.hash = "";
-    for (const name of [...url.searchParams.keys()]) if (tracking.test(name)) url.searchParams.delete(name);
-    url.searchParams.sort();
-    return url.href;
+    return canonicalSourceUrl(parsePublicTarget(raw));
 }
 export async function readPublic(raw: string, limit: number, fetcher?: Fetch, cancellation?:AbortSignal): Promise<{ bytes: Buffer; contentType: string; url: string } | undefined> {
     const timeout=AbortSignal.timeout(10_000);
@@ -90,12 +85,12 @@ export async function readPublic(raw: string, limit: number, fetcher?: Fetch, ca
     }
 }
 /** Read the original page for text evidence; pictures are chosen by the Agent in the session. */
-export async function fetchArticle(articleUrl: string, fetcher?: Fetch,signal?:AbortSignal): Promise<string | undefined> {
+export async function fetchArticle(articleUrl: string, fetcher?: Fetch,signal?:AbortSignal): Promise<{text:string;url:string} | undefined> {
     try {
         const downloaded=await readPublic(articleUrl,MAX_ARTICLE_BYTES,fetcher,signal);
-        if(!downloaded)return;
+        if(!downloaded||!["text/html","application/xhtml+xml","text/plain"].includes(downloaded.contentType))return;
         const text=htmlToPlainText(downloaded.bytes.toString("utf8"));
-        return text||undefined;
+        return text?{text,url:publicHttpsUrl(downloaded.url)}:undefined;
     } catch { return; }
 }
 

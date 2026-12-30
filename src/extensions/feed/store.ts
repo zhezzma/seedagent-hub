@@ -3,14 +3,14 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { normalizeTimes, sameTimes } from "./calendar.js";
-import { hasFeedInput, sourceItemKey } from "./types.js";
+import { hasFeedInput, isSourceMode, sourceItemKey } from "./types.js";
 
 import type { FeedClaim, FeedPost, FeedReadImage, FeedRun, FeedSettings, FeedState, VerifiedSubmission, RunStatus, SourceBatch, SourceItem } from "./types.js";
 
 type SqlRow = Record<string, string | number | bigint | null | Uint8Array>;
 type SeenSourceItem = Pick<SourceItem,"sourceId"|"id"|"publishedAt">;
 type InternalState = FeedState & { sourceSeen: SeenSourceItem[]; bindingId: string | null; clockSessionId: string | null; clockBindingId: string | null };
-export const DEFAULT_RESEARCH_PROMPT = "Write every search query in English only: translate Chinese interests into precise English technical terms before searching, never use Chinese search keywords. For software, game development, tools and open-source topics, actively search GitHub (use site:github.com where supported); prioritize the actual repository, Releases, changelog, README and official documentation or original research over reposts. For other topics, prefer their relevant primary sources; do not force an unrelated GitHub result. Use distinct high-signal queries for different projects, features, versions, releases or recent changes; avoid repeated or near-identical searches and low-value marketing, SEO aggregators and unverified reposts. Within the existing budget, cross-check dates, versions and practical relevance to the interests against the original source and an authoritative corroborating source where useful. Prefer a small set of verifiable, useful findings over filling the quota.";
+export const DEFAULT_RESEARCH_PROMPT = "Write every search query in English only: translate Chinese interests into precise English technical terms before searching, never use Chinese search keywords. For software, game development, tools and open-source topics, actively search GitHub (use site:github.com where supported); prioritize the actual repository, Releases, changelog, README and official documentation or original research over reposts. For other topics, prefer their relevant primary sources; do not force an unrelated GitHub result. Use distinct high-signal queries for different projects, features, versions, releases or recent changes; avoid repeated or near-identical searches and low-value marketing, SEO aggregators and unverified reposts. Within the existing budget, cross-check dates, versions and practical relevance to the interests against the original source and an authoritative corroborating source where useful. Prefer a small set of verifiable, useful findings over filling the quota. Start with specific current needs, not broad topics. Identify actionable resources from their actual README or documentation, verify platforms, versions, prerequisites and a concrete first step when documented. Keep current news separate from newly discovered useful resources.";
 const defaults: FeedSettings = { sources: [], interests: "", researchPrompt: DEFAULT_RESEARCH_PROMPT, enabled: false, times: ["08:00"], timeZone: "Asia/Shanghai", maxPosts: 8, researchTimeoutMinutes: 5, agentId: null, model: null };
 const json = (v: unknown) => JSON.stringify(v);
 const recommendationKey=(s:FeedSettings)=>createHash("sha256").update(json([s.agentId,s.interests,s.model])).digest("hex");
@@ -50,6 +50,7 @@ export class FeedStore {
     state(): InternalState {
         const state = parse<InternalState>(this.db.prepare("SELECT state FROM settings WHERE id=1").get()?.state);
         if(!state||!Array.isArray(state.times)||!Array.isArray(state.sources)||!Array.isArray(state.sourceSeen)||typeof state.researchPrompt!=="string"||"time" in state)throw new Error("Unsupported Feed settings format");
+        if(!state.sources.every(isSourceMode))throw new Error("Invalid source type or extraction instruction in Feed settings");
         if(state.researchTimeoutMinutes===undefined)state.researchTimeoutMinutes=defaults.researchTimeoutMinutes;
         return state;
     }
@@ -147,7 +148,9 @@ export class FeedStore {
         const run=this.db.prepare("SELECT claim FROM runs WHERE json_extract(claim,'$.trigger')='recommend' ORDER BY started DESC,id DESC LIMIT 1").get();
         const result=this.db.prepare("SELECT claim FROM runs WHERE json_extract(claim,'$.trigger')='recommend' AND status IN ('success','no-results','partial') ORDER BY started DESC,id DESC LIMIT 1").get();
         const latest=run?parse<FeedClaim>(run.claim):null, previous=result?parse<FeedClaim>(result.claim):null;
-        return {run:latest?publicRun(latest):null,sources:previous?.recommendations??[],stale:!!previous&&previous.recommendationKey!==recommendationKey(this.state())};
+        const sources=previous?.recommendations??[];
+        const unsupported=!sources.every(isSourceMode);
+        return {run:latest?publicRun(latest):null,sources:unsupported?[]:sources,stale:unsupported||!!previous&&previous.recommendationKey!==recommendationKey(this.state())};
     }
     runs(limit = 100): FeedRun[] {
         return (this.db.prepare("SELECT claim FROM runs WHERE json_extract(claim,'$.trigger')!='recommend' ORDER BY started DESC,id DESC LIMIT ?").all(limit) as SqlRow[]).map(r => publicRun(parse<FeedClaim>(r.claim)));
@@ -247,7 +250,12 @@ export class FeedStore {
             let count = 0;
             for (const c of staged.candidates) {
                 if (count >= s.maxPosts) break;
-                if (c.publishedAt === null || c.publishedAt > now || c.publishedAt < r.startedAt-(c.kind==="news"?2:7)*86_400_000) continue;
+                if (c.kind === "observation") {
+                    // A recorded page state is not a publication and never gets an invented date.
+                    if (c.publishedAt !== null || !r.sourceBatch?.pages.length) continue;
+                } else if (c.kind === "resource") {
+                    if (c.publishedAt !== null) continue;
+                } else if (c.publishedAt === null || c.publishedAt > now || c.publishedAt < r.startedAt-(c.kind==="news"?2:7)*86_400_000) continue;
                 const duplicate = this.db.prepare("SELECT id FROM posts WHERE event_key=? OR fingerprint=?").get(c.eventKey, c.fingerprint);
                 if (duplicate) continue;
                 const prior = this.db.prepare("SELECT revision FROM posts WHERE url=? ORDER BY collected DESC LIMIT 1").get(c.canonicalUrl);
@@ -263,7 +271,7 @@ export class FeedStore {
                     stored.push({ ...(credit ? { credit } : {}), sourceUrl: image.sourceUrl, contentType: image.contentType, bytes });
                 }
                 const images = stored.map(({ credit }) => ({ ...(credit ? { credit } : {}) }));
-                const post: FeedPost = { id: postId, title: c.title, summary: c.summary, reason: c.reason, url: c.url,
+                const post: FeedPost = { id: postId, kind:c.kind, title: c.title, summary: c.summary, reason: c.reason, url: c.url,
                     source: c.source, publishedAt: c.publishedAt, dateOnly:c.dateOnly, collectedAt: now, favorite: false,
                     ...(images.length ? { images } : {}) };
                 this.db.prepare("INSERT INTO posts(id,run_id,collected,url,event_key,revision,fingerprint,data) VALUES(?,?,?,?,?,?,?,?)")

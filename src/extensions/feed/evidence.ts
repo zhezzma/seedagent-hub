@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { fetchArticleEvidence, fetchImage, publicHttpsUrl } from "./article.js";
-import { verifySourceItem,fetchGitHubRelease,isGitHubReleaseUrl } from "./sources.js";
-import { sourceItemKey, type FeedCandidate, type FeedReadImage, type SourceItem, type VerifiedCandidate, type VerifiedSubmission } from "./types.js";
+import { fetchArticle, fetchArticleEvidence, fetchImage, publicHttpsUrl } from "./article.js";
+import { fetchGitHubRelease,isGitHubReleaseUrl } from "./sources.js";
+import { sourceItemKey, pageKey, type FeedCandidate, type FeedReadImage, type SourceItem, type SourcePage, type VerifiedCandidate, type VerifiedSubmission } from "./types.js";
 export { publicHttpsUrl } from "./article.js";
 
 const normal = (v: string) => v.normalize("NFKC").replace(/\s+/gu, " ").trim();
@@ -25,7 +25,7 @@ function row(v: unknown): Record<string, unknown> {
 }
 function parseCandidate(raw: unknown): FeedCandidate {
     const v = row(raw);
-    if (v.kind !== "news" && v.kind !== "technical") throw new Error("Invalid content kind");
+    if (v.kind !== "news" && v.kind !== "technical" && v.kind !== "observation" && v.kind !== "resource") throw new Error("Invalid content kind");
     if (!Array.isArray(v.proof) || v.proof.length < 1 || v.proof.length > 3) throw new Error("Missing source proof");
     const proof = v.proof.map(p => {
         const q = row(p);
@@ -43,15 +43,15 @@ function parseCandidate(raw: unknown): FeedCandidate {
         reason: text(v.reason, "reason", 600), source: text(v.source, "source name", 120),
         url: text(v.url, "URL", 4096), publishedAt,
         ...(v.dateQuote !== undefined ? { dateQuote: text(v.dateQuote, "date proof", 200, 4) } : {}),
-        eventKey: text(v.eventKey, "event identity", 240, 4),
+        eventKey: text(v.eventKey, "event identity", 240, v.kind==="observation"?1:4),
         ...(v.eventRevision !== undefined ? { eventRevision: text(v.eventRevision, "changed fact/version", 180, 3) } : {}),
         kind: v.kind, proof,
         ...(v.sourceItemId!==undefined?{sourceItemId:text(v.sourceItemId,"source item identity",300)}:{}),
         ...(imageUrls.length ? { imageUrls: [...new Set(imageUrls)] } : {}),
     };
 }
-/** Verify every candidate against the public original page fetched now; model text alone is never proof. */
-export async function verifySubmission(raw: unknown, now: number, limit: number, fetcher?: typeof globalThis.fetch,signal?:AbortSignal, sourceItems:readonly SourceItem[]=[]): Promise<VerifiedSubmission> {
+/** Verify against this run’s captured sources or a freshly read original; model text alone is never proof. */
+export async function verifySubmission(raw: unknown, now: number, limit: number, fetcher?: typeof globalThis.fetch,signal?:AbortSignal, sourceItems:readonly SourceItem[]=[], pages:readonly SourcePage[]=[]): Promise<VerifiedSubmission> {
     const value = row(raw);
     if (value.coverage !== "complete" && value.coverage !== "partial" && value.coverage !== "failed") throw new Error("Invalid coverage");
     if (!Array.isArray(value.candidates) || value.candidates.length > Math.min(16, limit)) throw new Error("Too many candidates");
@@ -60,16 +60,72 @@ export async function verifySubmission(raw: unknown, now: number, limit: number,
     if (value.coverage === "failed" && value.candidates.length) throw new Error("Failed coverage cannot publish candidates");
     const candidates: VerifiedCandidate[] = [];
     let remainingImageBytes = 16 * 1024 * 1024,remainingImageRequests=32;
+    const downloadImages = async (urls: readonly string[] = []) => {
+        // The Agent chooses the pictures; the feed downloads each URL it submitted, in order.
+        const images: FeedReadImage[] = [];
+        for (const imageUrl of urls) {
+            signal?.throwIfAborted();
+            if (remainingImageBytes <= 0||remainingImageRequests<=0) break;
+            remainingImageRequests--;
+            const image = await fetchImage(imageUrl, fetcher,signal);
+            if (image) {
+                const size=Buffer.byteLength(image.base64,"base64");
+                if(size<=remainingImageBytes){images.push(image);remainingImageBytes-=size;}
+            }
+        }
+        return images;
+    };
     for (const input of value.candidates) {
         signal?.throwIfAborted();
         try {
             const c = parseCandidate(input);
             const url = publicHttpsUrl(c.url);
+            const page=pages.find(item=>pageKey(item)===c.sourceItemId);
+            if(c.kind==="observation"){
+                // Never infer a publication date or consult a different page to rescue an unproven observation.
+                if(!page||c.publishedAt||c.dateQuote)throw new Error("Expected an undated AI page observation");
+                const onPage=url===page.url;
+                const revision=c.eventRevision?normal(c.eventRevision):"";
+                const identity=onPage?normal(c.eventKey):url;
+                const section=page.sections.find(section=>{
+                    if(!onPage&&!section.links.includes(url))return false;
+                    const text=normal(section.text);
+                    return (!onPage||text.includes(identity))&&c.proof.every(p=>text.includes(normal(p.quote)))&&(!revision||text.includes(revision));
+                });
+                if(!section)throw new Error("Observation identity or proof not found in the captured section");
+                // Changing quote boundaries or the model's wording does not create a new event.
+                // For a list without item links, the same page may contain several independent rows.
+                const eventKey="observation"+createHash("sha256").update(JSON.stringify([url,identity,revision])).digest("hex");
+                // A row without a detail link needs its literal name as the discriminator,
+                // not a hash of its fluctuating counters or surrounding text.
+                const fingerprint=createHash("sha256").update(JSON.stringify(["observation",url,identity,revision])).digest("hex");
+                const images=await downloadImages(c.imageUrls);
+                candidates.push({title:c.title,summary:c.summary,reason:c.reason,source:new URL(page.url).hostname,url,
+                    publishedAt:null,dateOnly:false,canonicalUrl:url,kind:c.kind,eventKey,
+                    eventRevision:onPage||revision?fingerprint:null,fingerprint,...(images.length?{images}:{})});
+                continue;
+            }
             const named=c.sourceItemId?sourceItems.find(item=>sourceItemKey(item)===c.sourceItemId):undefined;
-            if(c.sourceItemId&&(!named||publicHttpsUrl(named.url)!==url))throw new Error("Unknown subscription item");
-            if(!named&&sourceItems.some(item=>publicHttpsUrl(item.url)===url))throw new Error("Use the verified subscription item identity");
+            if(page){
+                if(page.url!==url&&!page.sections.some(section=>section.links.includes(url)))throw new Error("Unknown page link");
+            }else if(c.sourceItemId&&(!named||publicHttpsUrl(named.url)!==url))throw new Error("Unknown subscription item");
+            if(!named&&!page&&sourceItems.some(item=>publicHttpsUrl(item.url)===url))throw new Error("Use the verified subscription item identity");
+            if(c.kind==="resource"){
+                // A newly discovered practical resource is not a newly published news event.
+                // Stable original URL is the identity; never manufacture a date or a revision.
+                if(c.sourceItemId||c.publishedAt!==null||c.dateQuote||c.eventRevision||isGitHubReleaseUrl(url))
+                    throw new Error("Expected an undated independent practical resource, not a release or subscription item");
+                const original=await fetchArticle(url,fetcher,signal);
+                if(!original||isGitHubReleaseUrl(original.url)||c.proof.some(p=>!normal(original.text).includes(normal(p.quote))))throw new Error("Original resource quote not found");
+                const identity=createHash("sha256").update(original.url).digest("hex");
+                const images=await downloadImages(c.imageUrls);
+                candidates.push({title:c.title,summary:c.summary,reason:c.reason,source:new URL(original.url).hostname,url:original.url,
+                    publishedAt:null,dateOnly:false,canonicalUrl:original.url,kind:c.kind,eventKey:"resource"+identity,
+                    eventRevision:null,fingerprint:identity,...(images.length?{images}:{})});
+                continue;
+            }
             const release=isGitHubReleaseUrl(url);
-            const sourceItem=named?await verifySourceItem(named,fetcher,signal):release?await fetchGitHubRelease(url,fetcher,signal):undefined;
+            const sourceItem=named??(release?await fetchGitHubRelease(url,fetcher,signal):undefined);
             if((named||release)&&!sourceItem)throw new Error("Original source item could not be verified");
             const syndicated=!!sourceItem?.feedUrl&&new URL(sourceItem.feedUrl).hostname!==new URL(url).hostname;
             let original;
@@ -118,18 +174,7 @@ export async function verifySubmission(raw: unknown, now: number, limit: number,
             const eventKey=normKey(sourceItem?.eventKey??c.eventKey);
             if(eventKey.length<4)throw new Error("Invalid event identity");
             const fingerprint = createHash("sha256").update(sourceItem?eventKey:normKey(c.title)+"\n"+normKey(c.summary)).digest("hex");
-            // The Agent chooses the pictures; the feed downloads each URL it submitted, in order.
-            const images: FeedReadImage[] = [];
-            for (const imageUrl of c.imageUrls ?? []) {
-                signal?.throwIfAborted();
-                if (remainingImageBytes <= 0||remainingImageRequests<=0) break;
-                remainingImageRequests--;
-                const image = await fetchImage(imageUrl, fetcher,signal);
-                if (image) {
-                    const size=Buffer.byteLength(image.base64,"base64");
-                    if(size<=remainingImageBytes){images.push(image);remainingImageBytes-=size;}
-                }
-            }
+            const images=await downloadImages(c.imageUrls);
             candidates.push({ title: c.title, summary: c.summary, reason: c.reason, source: sourceItem?new URL(sourceItem.url).hostname:c.source, url,
                 publishedAt, canonicalUrl: url, eventKey, kind, dateOnly,
                 eventRevision: sourceItem?.eventRevision?normKey(sourceItem.eventRevision):!sourceItem&&c.eventRevision?normKey(c.eventRevision):null, fingerprint, ...(images.length ? { images } : {}) });

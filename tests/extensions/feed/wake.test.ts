@@ -33,7 +33,7 @@ const publishedAt=new Date(deadline-3600000).toISOString();
 const quote="Two real examples prove a measured performance gain.";
 const busy=new Set<string>();
 const ctx={
-    id:"feed", agents:{list:()=>["main","other"],load:()=>({name:"Example"}),isExtensionDisabled:(id:string)=>id===disabled,getDisplayName:(id:string)=>id},
+    id:"feed", agents:{list:()=>["main","other"],load:()=>({name:"Example",shareHistoryWithOtherAgents:false}),isExtensionDisabled:(id:string)=>id===disabled,getDisplayName:(id:string)=>id},
     host:{isShuttingDown:()=>false,authPrincipal:(req:Request)=>req.headers.get("x-fixture")==="owner"?{kind:"owner" as const}:undefined,contracts:{
         resolveToolsForCapability:async(cap:string,agentId:string)=>cap==="public-web-search"&&!(disabled==="fixture-search-provider"&&agentId==="main")?["fixture_search","alternate_search"]:[],
         toolsForCapability:(capability:string,opts?:{agentId?:string;availableToolNames?:ReadonlySet<string>;selectedExtensions?:readonly {name:string;tools:{name:string}[]}[]})=>{
@@ -49,6 +49,15 @@ const ctx={
     models:{resolveModel:async()=>({type:"chat",model:{provider:"faux",id:"faux-1"}})},
     events:{broadcast:()=>{}},log:{warn:()=>{}},
     sessions:{
+        list:async(agentId:string)=>[
+            {agentId,name:"Unity URP VFX current task",titleSet:true,modified:new Date(now-1000)},
+            {agentId,name:"Other extension private topic",titleSet:true,modified:new Date(now-2000),origin:{other:{}}},
+            {agentId,name:"Old archived task",titleSet:true,modified:new Date(now-2000),archivedAt:1},
+            {agentId,name:"Deleted task",titleSet:true,modified:new Date(now-2000),deleted:true},
+            {agentId,name:"Raw first message placeholder",titleSet:false,modified:new Date(now-2000)},
+            {agentId,name:"Old unrelated task",titleSet:true,modified:new Date(now-8*day)},
+            {agentId:"other",name:"Other agent private topic",titleSet:true,modified:new Date(now-2000)},
+        ],
         withAgentDocs:async(_agentId:string,fn:(h:Harness)=>unknown)=>fn(engine()),
         patchMeta:async(_tx:unknown,id:ConversationId,patch:Record<string,unknown>)=>{
             const origin=patch.origin as Record<string,{agentId:string}>|undefined;
@@ -95,8 +104,14 @@ const ctx={
 
     },
 };
+const ranking={id:"daily",name:"Daily",kind:"ai",target:"https://example.org/ranking",instruction:"列出游戏工具和今日新增星数",enabled:true,lastSuccessAt:null};
+let chartEntry:string|undefined;
+const pageReads:string[]=[];
 const page=async(input:RequestInfo|URL)=>{
     const pathname=new URL(String(input)).pathname;
+    pageReads.push(pathname);
+    if(pathname==="/longranking")return new Response("<header>"+"Long introductory information ".repeat(3000)+"</header>"+`<article><a href="/${chartEntry}">${chartEntry}</a> 123 stars today</article>`,{headers:{"content-type":"text/html"}});
+    if(pathname==="/ranking")return new Response(`<article><a href="/${chartEntry}">${chartEntry}</a> 123 stars today</article>`,{headers:{"content-type":"text/html"}});
     if(pathname==="/failure.xml")return new Response(null,{status:503});
     if(pathname==="/many.xml"||pathname==="/empty.xml"){
         const entries=pathname==="/many.xml"?Array.from({length:45},(_,i)=>`<item><title>Release ${i}</title><link>https://example.org/release-${i}</link><pubDate>${new Date(deadline-3600000+i*1000).toUTCString()}</pubDate><description>Actual source item ${i}</description></item>`).join(""):"";
@@ -114,7 +129,11 @@ async function open(start=true){
     models.setProvider(faux.provider);
     const args={coverage:"complete",candidates:[{title:"Example",summary:"Measured gain",reason:"Useful source",source:"Example",url:"https://example.org/engineering",eventKey:"benchmark revision one",kind:"technical",publishedAt,dateQuote:"Published "+publishedAt,proof:[{quote}]}]};
     faux.setResponses(Array.from({length:12},()=>[
-        (_context,_options,_state,model)=>{modelCalls.push(model.id);return fauxAssistantMessage([fauxToolCall("feed_submit",args)],{stopReason:"toolUse"});},
+        (_context,_options,_state,model)=>{
+            modelCalls.push(model.id);
+            const batch=chartEntry?{coverage:"complete",candidates:[{kind:"observation",sourceItemId:"page/daily",title:chartEntry,source:"Daily",url:"https://example.org/"+chartEntry,eventKey:"charted "+chartEntry,summary:"123 stars today",reason:"Game tools",proof:[{quote:chartEntry+" 123 stars today"}]}]}:args;
+            return fauxAssistantMessage([fauxToolCall("feed_submit",batch)],{stopReason:"toolUse"});
+        },
         (_context,_options,_state,model)=>{modelCalls.push(model.id);return fauxAssistantMessage([fauxText("test research complete")]);}
     ]).flat());
     const submit=defineTool({name:"feed_submit",description:"test submit",parameters:Type.Object({coverage:Type.String(),candidates:Type.Array(Type.Any())}),async execute(args,api){const result=await service.submit(args,api);await holdReceipt?.promise;return {output:[{type:"text",text:JSON.stringify(result)}]};}});
@@ -139,7 +158,7 @@ const enable=()=>service.updateSettings({agentId:"main",interests:"渲染工程"
 
 beforeEach(async()=>{
     dir=mkdtempSync(join(tmpdir(),"feed-native-wake-"));now=deadline-60_000;
-    admissions=[];scheduledInputs=[];modelCalls=[];origins.clear();scheduledRoots.clear();busy.clear();disabled=undefined;holdReceipt=undefined;
+    admissions=[];scheduledInputs=[];modelCalls=[];pageReads.length=0;chartEntry=undefined;origins.clear();scheduledRoots.clear();busy.clear();disabled=undefined;holdReceipt=undefined;
     await open();
 });
 afterEach(async()=>{
@@ -212,7 +231,7 @@ it("restores one sleeping native wake and publishes once, then sleeps at the nex
     expect(researchPrompt).toContain("avoid repeated or near-identical searches");
     expect(researchPrompt).toContain("cross-check dates, versions and practical relevance");
     expect(researchPrompt).toContain("Open promising original pages with feed_read");
-    expect(researchPrompt).toContain("search snippets are not proof");
+    expect(researchPrompt.toLowerCase()).toContain("search snippets are not proof");
     expect(researchPrompt).toContain("concise Chinese title, summary and reason");
     expect(researchPrompt).toContain("short verbatim original quotes");
     expect(store.latest()?.status,JSON.stringify(store.latest())).toBe("success");
@@ -250,6 +269,52 @@ it("rejects a stale manual confirmation before a native run, using the already e
     const accepted=await request(store.state().version);expect(accepted.status).toBe(200);const run=(await accepted.json()).payload.run;
     await wait(()=>store.run(run.id)?.status==="success");
     expect(admissions).toEqual([run.id]);
+});
+it("uses the selected Agent’s own recent ordinary topics even when cross-agent history sharing is disabled",async()=>{
+    await enable();
+    const first=await service.refresh(store.state().version);
+    await wait(()=>store.run(first.id)?.status==="success");
+    const prompt=scheduledInputs[0]!.content;
+    expect(prompt).toContain("Unity URP VFX current task");
+    expect(prompt).toContain("kind resource");
+    expect(prompt).toContain("supported environment/version");
+    for(const excluded of ["Other extension private topic","Old archived task","Deleted task","Raw first message placeholder","Old unrelated task","Other agent private topic"])expect(prompt).not.toContain(excluded);
+});
+it("re-reads AI lists on manual and scheduled runs without search, deduplicating published links rather than skipping the page",async()=>{
+    disabled="fixture-search-provider";
+    await service.updateSettings({agentId:"main",sources:[ranking,{...ranking,id:"ignored",target:"https://example.org/ignored",enabled:false}],enabled:true});
+    await wait(()=>sleeping(deadline));
+    chartEntry="old-engine";
+    const first=await service.refresh(store.state().version);
+    await wait(()=>store.run(first.id)?.status==="success");
+    expect(store.posts(10).posts[0]).toMatchObject({title:chartEntry,publishedAt:null,url:"https://example.org/old-engine"});
+    chartEntry="new-engine";now=deadline;
+    await wait(()=>store.latest()?.trigger==="scheduled"&&store.latest()?.status==="success");
+    const repeated=await service.refresh(store.state().version);
+    await wait(()=>store.run(repeated.id)?.status==="no-results");
+    expect(pageReads).toEqual(["/ranking","/ranking","/ranking"]);
+    expect(scheduledInputs).toHaveLength(3);
+    for(const input of scheduledInputs)expect(input.content).toContain(ranking.instruction);
+    expect(scheduledInputs[0].content).toContain("old-engine 123 stars today");
+    expect(scheduledInputs[1].content).toContain("new-engine 123 stars today");
+    expect(store.seenSourceKeys().size).toBe(0);
+    expect(store.posts(10).posts).toHaveLength(2);
+});
+it("publishes verified tail contents but reports a truncated source as partial even when the model claims completion",async()=>{
+    disabled="fixture-search-provider";chartEntry="tail-project";
+    await service.updateSettings({agentId:"main",sources:[{...ranking,target:"https://example.org/longranking"}]});
+    const run=await service.refresh(store.state().version);
+    await wait(()=>store.run(run.id)?.status==="partial");
+    expect(store.posts(10).posts[0]).toMatchObject({url:"https://example.org/tail-project",kind:"observation"});
+    expect(scheduledInputs[0].content).toContain('"truncated":true');
+    expect(store.state().sources[0].lastSuccessAt).not.toBeNull();
+});
+it("does not invoke a model or another collector when the only AI source fails",async()=>{
+    await service.updateSettings({agentId:"main",sources:[{...ranking,target:"https://example.org/failure.xml"}]});
+    const run=await service.refresh(store.state().version);
+    await wait(()=>store.run(run.id)?.status==="failed");
+    expect(pageReads).toEqual(["/failure.xml"]);expect(modelCalls).toEqual([]);
+    expect(store.state().sources[0].lastSuccessAt).toBeNull();
 });
 it("reports real source fetch success before AI research finishes, even when the research batch is capped",async()=>{
     const sources=["many","empty","failure"].map(id=>({id,name:id,kind:"rss",target:`https://example.org/${id}.xml`,enabled:true,lastSuccessAt:null}));

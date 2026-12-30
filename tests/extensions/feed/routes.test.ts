@@ -82,6 +82,16 @@ describe("Feed REST boundary",()=>{
 
             const save=await get("/settings","owner","PUT",{interests:"A private topic",agentId:"main",enabled:false});
             expect(save.status).toBe(200);expect((await save.json()).payload.settings.interests).toBe("A private topic");
+            const interests="\u56fd".repeat(8000),researchPrompt="\u5174".repeat(6000);
+            const sources=Array.from({length:12},(_,i)=>{
+                const prefix="https://news.example.com/"+i+"/";
+                return {id:"source-"+i,name:"\u6e90".repeat(120),kind:"rss",target:prefix+"x".repeat(4096-prefix.length),enabled:false,lastSuccessAt:null};
+            });
+            const multilingual=await get("/settings","owner","PUT",{interests,researchPrompt,sources});
+            expect(multilingual.status).toBe(200);
+            expect((await multilingual.json()).payload.settings).toMatchObject({interests,researchPrompt,sources});
+            expect(db.state()).toMatchObject({interests,researchPrompt,sources});
+            expect((await get("/settings","owner","PUT",{interests:interests+"x"})).status).toBe(400);
             expect(notify).toHaveBeenCalled();
             const device=await (await get("/status","device")).json();expect(device.payload.settings.interests).toBe("");expect(device.payload.settings.researchPrompt).toBe("");expect(device.payload).not.toHaveProperty("defaultResearchPrompt");expect(device.payload).not.toHaveProperty("settingsVersion");expect(device.payload.canManage).toBe(false);
             const reset=(await (await get("/settings","owner","PUT",{researchPrompt:"  "})).json()).payload;

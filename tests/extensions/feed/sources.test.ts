@@ -1,41 +1,129 @@
 import { describe, expect, it, vi } from "vitest";
-import { collectSource, validateSource, verifySourceItem, fetchGitHubRelease, isGitHubReleaseUrl, sameRecommendationSource, distinctRecommendations } from "../../../src/extensions/feed/sources.js";
+import { collectRss, validateSource, collectPage, fetchGitHubRelease, isGitHubReleaseUrl, sameRecommendationSource, distinctRecommendations } from "../../../src/extensions/feed/sources.js";
 import { fetchArticleEvidence, fetchResearchArticle } from "../../../src/extensions/feed/article.js";
 import type { FeedSource } from "../../../src/extensions/feed/types.js";
 
 const now = Date.parse("2026-12-27T12:00:00Z");
-const source = (kind: FeedSource["kind"], target: string): FeedSource => ({ id: "test", name: "Example", kind, target, enabled: true, lastSuccessAt: null });
+const source = (kind: FeedSource["kind"], target: string): FeedSource => {
+    const base = { id: "test", name: "Example", target, enabled: true, lastSuccessAt: null };
+    return kind === "rss" ? {...base,kind} : {...base,kind,instruction:"提取热门游戏项目"};
+};
 const xml = (body: string) => new Response(body, { headers: { "Content-Type": "application/rss+xml" } });
 const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
 const fetcher = (f: (url: URL) => Response | Promise<Response>): typeof fetch => vi.fn(async url => f(new URL(String(url)))) as unknown as typeof fetch;
 const freshRelease = { id: 123, name: "New engine", tag_name: "v2.1", body: "Original release notes", draft: false, published_at: "2026-12-22T12:00:00Z", html_url: "https://github.com/owner/repo/releases/tag/v2.1" };
 
 describe("Feed subscription sources", () => {
-    it("deduplicates recommendation-only canonical identities and conservative same-provider query variants",()=>{
+    it("deduplicates canonical URLs against the batch and even disabled subscriptions",()=>{
         const match=(kind:FeedSource["kind"],a:string,b:string)=>sameRecommendationSource(source(kind,a),source(kind,b));
-        expect(match("github-releases","Owner/Project","https://github.com/OWNER/PROJECT/")).toBe(true);
-        expect(match("github-releases","Owner/Project","Owner/Other")).toBe(false);
         expect(match("rss","https://EXAMPLE.org:443/feed.xml?topic=games&x=1#old","https://example.org/feed.xml?utm_source=test&x=1&topic=games")).toBe(true);
         expect(match("rss","https://example.org/feed.xml?topic=games","https://example.org/feed.xml?topic=music")).toBe(false);
         expect(match("rss","https://example.org/engine.xml","https://example.org/tool.xml")).toBe(false);
-        expect(match("hn","game development tools","  TOOLS DEVELOPMENT GAMES ")).toBe(true);
-        expect(match("hn","game development tools","free AI models")).toBe(false);
-        expect(match("github-search","open source game engine Unity","open source game engine Godot")).toBe(false);
-        expect(match("github-search","open source game engine development tools","open source game engine development tools mobile")).toBe(false);
-        expect(match("github-search","language:TypeScript game engine","language:Rust game engine")).toBe(false);
-        expect(match("github-search","language:TypeScript game engine"," LANGUAGE:typescript game engine ")).toBe(true);
-        expect(match("github-search","game engine -unity","game engine unity")).toBe(false);
-        const prior={...source("hn","game development tools"),enabled:false};
-        const newTopic=source("hn","free AI models"),sameWords=source("hn","FREE AI MODELS"),otherProvider=source("github-search","free AI models");
-        expect(distinctRecommendations([source("hn","development game tools"),newTopic,sameWords,otherProvider],[prior])).toEqual([newTopic,otherProvider]);
+        const prior={...source("ai","https://example.org/ranking"),enabled:false};
+        const daily=source("ai","https://example.org/ranking?since=daily");
+        const weekly=source("ai","https://example.org/ranking?since=weekly");
+        expect(distinctRecommendations([source("ai","https://example.org/ranking#top"),daily,weekly,{...daily,name:"Another name"}],[prior])).toEqual([daily,weekly]);
     });
-    it("normalizes repo identity and checks source configuration", () => {
-        expect(validateSource(source("github-releases", "https://github.com/Owner/Repo")).target).toBe("owner/repo");
-        expect(() => validateSource(source("github-search", "游戏引擎"))).toThrow("English");
-        expect(() => validateSource(source("hn", ""))).toThrow();
+    it("requires an explicit type and instructions only on AI pages, with no legacy conversions", () => {
+        const page=source("ai","https://example.org/list");
+        for(const kind of ["github-releases","github-search","hn","github-trending",undefined])expect(()=>validateSource({...page,kind})).toThrow("Invalid source type");
+        for(const instruction of [undefined,"   ",null,"a".repeat(2001)])expect(()=>validateSource({...page,instruction})).toThrow();
+        for(const target of ["http://example.org/","https://localhost/","https://user@example.org/"])expect(()=>validateSource({...page,target})).toThrow();
+        expect(()=>validateSource({...page,kind:"rss"})).toThrow();
+        expect(validateSource({...page,instruction:"  排行榜  "})).toMatchObject({instruction:"排行榜"});
         expect(() => validateSource(source("rss", "http://news.example.com/rss"))).toThrow();
-        expect(() => validateSource({ ...source("hn", "Unity"), lastSuccessAt: -1 })).toThrow();
-        expect(() => validateSource(source("github-releases", "https://other.example.com/owner/repo"))).toThrow();
+        const unicodeFeed = validateSource(source("rss", "https://news.example.com/\u56fd"));
+        expect(validateSource(unicodeFeed)).toEqual(unicodeFeed);
+        // URL normalization can expand a short Unicode path past the persisted URL limit.
+        expect(() => validateSource(source("rss", "https://news.example.com/" + "\u56fd".repeat(500)))).toThrow();
+        expect(() => validateSource({ ...page, lastSuccessAt: -1 })).toThrow();
+    });
+    it("reads fresh visible rows and relative links, ignoring menus, scripts and invalid URLs",async()=>{
+        const page=source("ai","https://example.org/list"),get=fetcher(()=>new Response(`<nav>${"menu".repeat(8000)}</nav>
+            <details><a href="/filter">${"filter".repeat(8000)}</a></details><script>ignore</script>
+            <main><article><a href="/game?a=1&amp;utm_source=test">Game</a> 123 stars today <span hidden>secret</span></article>
+            <article><a href="/ai">AI</a> 45 stars today<a href="http://example.com/">insecure</a></article></main>`,{headers:{"content-type":"text/html; charset=utf-8"}}));
+        const snapshot=await collectPage(page,get,undefined,6000);
+        expect(snapshot.sections).toEqual([{text:"Game 123 stars today",links:["https://example.org/game?a=1"]},{text:"AI 45 stars today insecure",links:["https://example.org/ai"]}]);
+        expect(snapshot.truncated).toBe(false);expect(get).toHaveBeenCalledOnce();
+        const capped=await collectPage(page,fetcher(()=>new Response("x".repeat(5000))),undefined,256);
+        expect(capped.truncated).toBe(true);expect(capped.sections[0].text.length).toBeLessThanOrEqual(256);
+    });
+    it("keeps evidence local to nested rows and resolves the first valid document base",async()=>{
+        const html=`<head><base href="http://["><base href="/posts/"><base href="/wrong/"></head><article>
+            <ul><li><a href="one">Game One</a> 123 stars today</li><li><a href="two">Game Two</a> 50 stars today</li></ul>
+            <table><tr><td><a href="three">Game Three</a></td><td>20 stars today</td></tr></table></article>`;
+        const page=await collectPage(source("ai","https://example.org/board"),fetcher(()=>new Response(html,{headers:{"content-type":"text/html"}})));
+        expect(page.sections).toEqual([
+            {text:"Game One 123 stars today",links:["https://example.org/posts/one"]},
+            {text:"Game Two 50 stars today",links:["https://example.org/posts/two"]},
+            {text:"Game Three 20 stars today",links:["https://example.org/posts/three"]},
+        ]);
+    });
+    it("keeps ordinary div cards and wrapped article destinations local",async()=>{
+        const html=`<main><div><div><a href="/one">Game One</a></div><div>123 stars today</div></div>
+            <div><div><a href="/two">Game Two</a></div><div>50 stars today</div></div>
+            <a href="/three"><article><h2>Game Three</h2><p>20 stars today</p></article></a></main>`;
+        const page=await collectPage(source("ai","https://example.org/board"),fetcher(()=>new Response(html,{headers:{"content-type":"text/html"}})));
+        expect(page.sections).toEqual([
+            {text:"Game One 123 stars today",links:["https://example.org/one"]},
+            {text:"Game Two 50 stars today",links:["https://example.org/two"]},
+            {text:"Game Three 20 stars today",links:["https://example.org/three"]},
+        ]);
+    });
+    it("keeps image-only card links with the adjacent title and description",async()=>{
+        const html=`<main><article><a href="/project"><img alt="Project"></a><h2>Project</h2><p>123 stars today</p></article>
+            <article><a href="/other"><img alt="Other"></a><h2>Other</h2><p>9 stars today</p></article></main>`;
+        const page=await collectPage(source("ai","https://example.org/board"),fetcher(()=>new Response(html,{headers:{"content-type":"text/html"}})));
+        expect(page.sections).toEqual([
+            {text:"Project 123 stars today",links:["https://example.org/project"]},
+            {text:"Other 9 stars today",links:["https://example.org/other"]},
+        ]);
+    });
+    it("keeps embedded section content with its article while separating nested list items",async()=>{
+        const html=`<main><article><h2><a href="/engine">Engine</a></h2><section>123 stars today</section></article>
+            <section><ul><li><a href="/one">First item</a></li><li><a href="/two">Second item</a></li></ul></section></main>`;
+        const page=await collectPage(source("ai","https://example.org/board"),fetcher(()=>new Response(html,{headers:{"content-type":"text/html"}})));
+        expect(page.sections).toEqual([
+            {text:"Engine 123 stars today",links:["https://example.org/engine"]},
+            {text:"First item",links:["https://example.org/one"]},
+            {text:"Second item",links:["https://example.org/two"]},
+        ]);
+    });
+    it("keeps an article row whole when its parts are linked divs",async()=>{
+        const html=`<main><article><div><a href="/login">Star</a></div><h2><a href="/one">Game One</a></h2><p>Runtime tools</p><div><a href="/one/stargazers">1,234</a> 2,086 stars today</div></article>
+            <article><div><a href="/login">Star</a></div><h2><a href="/two">Game Two</a></h2><p>Toolkit</p><div><a href="/two/stargazers">987</a> 50 stars today</div></article></main>`;
+        const page=await collectPage(source("ai","https://example.org/board"),fetcher(()=>new Response(html,{headers:{"content-type":"text/html"}})));
+        expect(page.sections).toEqual([
+            {text:"Star Game One Runtime tools 1,234 2,086 stars today",links:["https://example.org/login","https://example.org/one","https://example.org/one/stargazers"]},
+            {text:"Star Game Two Toolkit 987 50 stars today",links:["https://example.org/login","https://example.org/two","https://example.org/two/stargazers"]},
+        ]);
+    });
+    it("keeps later sections within the whole-page budget and reports omissions",async()=>{
+        const html=`<main><section>${"introduction ".repeat(3000)}</section><article><a href="/target">Later ranking</a> 123 stars today</article></main>`;
+        const get=fetcher(()=>new Response(html,{headers:{"content-type":"text/html"}}));
+        const budget=512,page=await collectPage(source("ai","https://example.org/board"),get,undefined,budget);
+        expect(page.truncated).toBe(true);
+        expect(page.sections.at(-1)).toEqual({text:"Later ranking 123 stars today",links:["https://example.org/target"]});
+        expect(page.sections.reduce((sum, section)=>sum+section.text.length+24+section.links.reduce((size,url)=>size+url.length+4,0),0)).toBeLessThanOrEqual(budget);
+        const rows=Array.from({length:200},(_,i)=>`<li><a href="/${i}">Entry ${i}</a></li>`).join("");
+        // A page that fits the budget is kept whole and in reading order.
+        const whole=await collectPage(source("ai","https://example.org/board"),fetcher(()=>new Response(`<ul>${rows}</ul>`,{headers:{"content-type":"text/html"}})));
+        expect(whole.truncated).toBe(false);expect(whole.sections).toHaveLength(200);
+        expect(whole.sections.at(-1)).toEqual({text:"Entry 199",links:["https://example.org/199"]});
+        // A page over the budget keeps its leading rows instead of sampling across the whole list.
+        const leading=await collectPage(source("ai","https://example.org/board"),fetcher(()=>new Response(`<ul>${rows}</ul>`,{headers:{"content-type":"text/html"}})),undefined,2048);
+        expect(leading.truncated).toBe(true);expect(leading.sections).toHaveLength(32);
+        expect(leading.sections.slice(0,3).map(section=>section.text)).toEqual(["Entry 0","Entry 1","Entry 2"]);
+        expect(leading.sections.at(-1)).toEqual({text:"Entry 31",links:["https://example.org/31"]});
+        expect(get).toHaveBeenCalledOnce();
+    });
+    it("fails an unreadable AI page without another request or parser",async()=>{
+        for(const response of [xml("<rss><channel/></rss>"),new Response(null,{status:503}),new Response("<script>only script</script>",{headers:{"content-type":"text/html"}})]){
+            const get=fetcher(()=>response);
+            await expect(collectPage(source("ai","https://example.org/feed"),get)).rejects.toThrow();
+            expect(get).toHaveBeenCalledOnce();
+        }
     });
 
     it("RSS only accepts genuine recent publication dates, decodes XML and deduplicates canonical URLs", async () => {
@@ -48,11 +136,11 @@ describe("Feed subscription sources", () => {
           <item><title>Future</title><link>https://news.example.com/future</link><pubDate>2026-12-28T08:00:00Z</pubDate></item>
         </channel></rss>`;
         const get = fetcher(() => xml(data));
-        const items = await collectSource(source("rss", "https://news.example.com/rss"), now, get);
+        const items = await collectRss(source("rss", "https://news.example.com/rss"), now, get);
         expect(items).toHaveLength(2);
         expect(items[1]).toMatchObject({url:"https://news.example.com/tutorial",feedUrl:"https://news.example.com/rss"});
         expect(items[0]).toMatchObject({ url: "https://news.example.com/article?x=1", title: "New & relevant", text: "New & relevant Original article excerpt.", publishedAt: Date.parse("2026-12-27T08:30:00Z"), kind: "news" });
-        expect((await collectSource(source("rss", "https://news.example.com/rss"), now, get))[0]?.id).toBe(items[0]?.id);
+        expect((await collectRss(source("rss", "https://news.example.com/rss"), now, get))[0]?.id).toBe(items[0]?.id);
     });
 
     it("Atom uses published, not updated, and resolves alternate links", async () => {
@@ -60,7 +148,7 @@ describe("Feed subscription sources", () => {
           <entry><title>First</title><published>2026-12-27T07:00:00+02:00</published><updated>2026-12-27T08:00:00Z</updated><link rel="self" href="/api/1"/><link rel="alternate" href="/story"/><summary>Exact source summary</summary></entry>
           <entry><title>Updated only</title><updated>2026-12-27T09:00:00Z</updated><link href="/updated"/></entry>
         </feed>`;
-        const items = await collectSource(source("rss", "https://example.com/feed"), now, fetcher(() => xml(body)));
+        const items = await collectRss(source("rss", "https://example.com/feed"), now, fetcher(() => xml(body)));
         expect(items).toHaveLength(1);
         expect(items[0]).toMatchObject({url:"https://example.com/story",publishedAt:Date.parse("2026-12-27T05:00:00Z")});
     });
@@ -68,21 +156,10 @@ describe("Feed subscription sources", () => {
     it("rejects malformed or oversized source retrieval and external XML declarations", async () => {
         const s = source("rss", "https://example.com/feed");
         for (const body of ["<rss><channel>", "<!DOCTYPE rss SYSTEM 'https://example.com/other'><rss/>", "<html>not a feed</html>"]) {
-            await expect(collectSource(s, now, fetcher(() => xml(body)))).rejects.toThrow();
+            await expect(collectRss(s, now, fetcher(() => xml(body)))).rejects.toThrow();
         }
-        await expect(collectSource(s, now, fetcher(() => new Response("error", {status:503})))).rejects.toThrow();
-        await expect(collectSource(s, now, fetcher(() => new Response("too large", {headers:{"Content-Length":"99999999"}})))).rejects.toThrow();
-    });
-
-    it("uses release published_at and deduplicates the same event across repo and search", async () => {
-        const get = fetcher(u => u.pathname === "/search/repositories"
-            ? json({ incomplete_results:false, items:[{full_name:"owner/repo",created_at:"2026-12-27T11:00:00Z",pushed_at:"2026-12-27T11:30:00Z"}] })
-            : json([freshRelease, {...freshRelease,id:124,published_at:null,created_at:"2026-12-27T11:00:00Z"}, {...freshRelease,id:125,published_at:"2026-12-18T00:00:00Z",created_at:"2026-12-27T11:00:00Z"}]));
-        const direct = await collectSource(source("github-releases","owner/repo"),now,get);
-        const search = await collectSource(source("github-search","game engine"),now,get);
-        expect(direct).toHaveLength(1);
-        expect(search).toEqual(direct);
-        expect(direct[0]).toMatchObject({id:"github-release-123",eventKey:"github-release-123",eventRevision:"v2.1",kind:"technical",publishedAt:Date.parse(freshRelease.published_at)});
+        await expect(collectRss(s, now, fetcher(() => new Response("error", {status:503})))).rejects.toThrow();
+        await expect(collectRss(s, now, fetcher(() => new Response("too large", {headers:{"Content-Length":"99999999"}})))).rejects.toThrow();
     });
 
     it("verifies an exact searched GitHub release via its official tag endpoint, never created_at", async () => {
@@ -98,41 +175,6 @@ describe("Feed subscription sources", () => {
         expect(await fetchGitHubRelease(freshRelease.html_url,fetcher(()=>json({...freshRelease,published_at:null,created_at:"2026-12-27T11:00:00Z"})))).toBeUndefined();
         expect(await fetchGitHubRelease(freshRelease.html_url,fetcher(()=>json({...freshRelease,html_url:"https://github.com/owner/repo/releases/tag/other"})))).toBeUndefined();
         expect(await fetchGitHubRelease("https://other.example.com/owner/repo/releases/tag/v2.1",get)).toBeUndefined();
-        const direct=await collectSource(source("github-releases","owner/repo"),now,fetcher(()=>json([freshRelease])));
-        expect(result?.eventKey).toBe(direct[0]?.eventKey);
-    });
-    it("does not stop release pagination at old records or report a truncated range as successful", async () => {
-        const old = Array.from({length:100},(_,i)=>({...freshRelease,id:1000+i,published_at:"2026-01-01T00:00:00Z"}));
-        const get = fetcher(u => json(u.searchParams.get("page")==="1"?old:[freshRelease]));
-        expect(await collectSource(source("github-releases","owner/repo"),now,get)).toHaveLength(1);
-        await expect(collectSource(source("github-releases","owner/repo"),now,fetcher(()=>json(old)))).rejects.toThrow("limit");
-    });
-
-    it("rejects GitHub incomplete search and failed child release fetch rather than report success", async () => {
-        const s = source("github-search","rust game engine");
-        await expect(collectSource(s,now,fetcher(()=>json({incomplete_results:true,items:[]})))).rejects.toThrow();
-        await expect(collectSource(s,now,fetcher(u=>u.pathname==="/search/repositories"?json({incomplete_results:false,items:[{full_name:"owner/repo"}]}):new Response("",{status:429})))).rejects.toThrow();
-    });
-
-    it("HN returns the discussion publication event, never the external article as if dated", async () => {
-        const get = fetcher(u=>{
-            expect(u.hostname).toBe("hn.algolia.com");
-            expect(u.searchParams.get("tags")).toBe("story");
-            return json({nbPages:1,hits:[{objectID:"456",title:"Original HN heading",created_at:"2026-12-27T10:00:00Z",url:"https://old.example.com/article",story_text:"<p>HN text</p>"}]});
-        });
-        const items = await collectSource(source("hn","Unity engine"),now,get);
-        expect(items).toEqual([expect.objectContaining({id:"hn-story-456",url:"https://news.ycombinator.com/item?id=456",title:"Original HN heading",text:"Original HN heading HN text",publishedAt:Date.parse("2026-12-27T10:00:00Z")})]);
-        await expect(collectSource(source("hn","Unity engine"),now,fetcher(()=>json({hits:[],nbPages:5})))).rejects.toThrow("limit");
-    });
-
-    it("confirms selected HN index candidates against the original official story text and date", async () => {
-        const [entry] = await collectSource(source("hn","Unity"),now,fetcher(()=>json({nbPages:1,hits:[{objectID:"123",title:"Release discussion",created_at:"2026-12-27T10:00:00Z",story_text:"<p>Real discussion</p>"}]})));
-        const original = { id:123,type:"story",time:Date.parse("2026-12-27T10:00:00Z")/1000,title:"Release discussion",text:"<p>Real discussion</p>" };
-        const get = fetcher(u=>{ expect(u.href).toBe("https://hacker-news.firebaseio.com/v0/item/123.json"); return json(original); });
-        expect(await verifySourceItem(entry!,get)).toEqual(entry);
-        expect(await verifySourceItem(entry!,fetcher(()=>json({...original,time:original.time-60})))).toBeUndefined();
-        expect(await verifySourceItem(entry!,fetcher(()=>json({...original,text:"Unrelated text"})))).toBeUndefined();
-        expect(await verifySourceItem(entry!,fetcher(()=>json({...original,dead:true})))).toBeUndefined();
     });
     it("publisher metadata excludes unrelated dates, generic times and modified timestamps", async () => {
         const html = `<head><meta property="article:published_time" content="2026-12-26T01:00:00Z"><meta property="article:modified_time" content="2026-12-27T01:00:00Z">

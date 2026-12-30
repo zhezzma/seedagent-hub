@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { presentPosts, summarize } from "../../../src/extensions/feed/ui-src/presentation.js";
 import { publicationDate, type FeedPost } from "../../../src/extensions/feed/ui-src/api.js";
 
-const post: FeedPost = { id: "example", title: "Unity 测试", summary: "用 Unity 测试场景。", source: "Fixture",
+const post: FeedPost = { kind:"observation",id: "example", title: "Unity 测试", summary: "用 Unity 测试场景。", source: "Fixture",
     url: "https://github.com/example/project", reason: "Test", publishedAt: null, dateOnly: false, collectedAt: 0, favorite: false };
 
 describe("Feed presentation", () => {

@@ -2,6 +2,7 @@ import { Hono, type Context } from "hono";
 import { reply,fail } from "@seedagent/sdk";
 import { bodyLimit } from "hono/body-limit";
 import type { FeedService } from "./service.js";
+import { FEED_MAX_JSON_BYTES } from "./types.js";
 function body(value:unknown):Record<string,unknown>{
     if(!value||typeof value!=="object"||Array.isArray(value))throw new Error("Invalid request body");
     return value as Record<string,unknown>;
@@ -11,7 +12,7 @@ export function createFeedRoutes(service:FeedService):Hono{
     const canManage=(c:Context)=>service.ctx.host.authPrincipal(c.req.raw)?.kind==="owner";
     const authenticated=(c:Context)=>!!service.ctx.host.authPrincipal(c.req.raw);
     app.use("*",async(c,next)=>{if(!authenticated(c))return fail(c,"Unauthorized",401);await next();});
-    app.use("*",bodyLimit({maxSize:24*1024,onError:c=>fail(c,"Request too large",413)}));
+    app.use("*",bodyLimit({maxSize:FEED_MAX_JSON_BYTES,onError:c=>fail(c,"Request too large",413)}));
     app.onError((err,c)=>fail(c,err.message.slice(0,300),400));
     app.get("/status",async c=>reply(c,await service.status(canManage(c))));
     app.get("/models",async c=>{

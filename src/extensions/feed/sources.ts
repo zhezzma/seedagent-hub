@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { htmlToPlainText, parsePublicTarget, publicHttpsUrl, readPublic } from "./article.js";
-import type { FeedSource, SourceItem } from "./types.js";
+import { parse, type DefaultTreeAdapterMap } from "parse5";
+import { isSourceMode, type FeedSource, type SourceItem, type SourcePage } from "./types.js";
 
 const DAY = 86_400_000;
 const MAX_BYTES = 2 * 1024 * 1024;
@@ -16,50 +17,23 @@ const string = (v: unknown, max: number) => {
 const compact = (v: string, max = 12_000) => v.replace(/\s+/gu, " ").trim().slice(0, max);
 const key = (v: string) => createHash("sha256").update(v).digest("hex");
 
-function repository(raw: string): string {
-    if (REPO.test(raw) && !raw.endsWith("/.") && !raw.endsWith("/..")) return raw.toLowerCase();
-    const u = parsePublicTarget(raw);
-    const repo = u.pathname.replace(/^\//, "").replace(/\/$/, "");
-    if (u.hostname !== "github.com" || u.search || u.hash || !REPO.test(repo) || repo.endsWith("/.") || repo.endsWith("/.."))
-        throw new Error("Expected a GitHub owner/repository");
-    return repo.toLowerCase();
-}
-
 export function validateSource(raw: unknown): FeedSource {
     const v = fields(raw);
     const id = string(v.id, 100), name = string(v.name, 120);
+    const { enabled, lastSuccessAt, target: rawTarget } = v;
     if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error("Invalid source id");
-    if (v.kind !== "rss" && v.kind !== "github-releases" && v.kind !== "github-search" && v.kind !== "hn")
-        throw new Error("Invalid source type");
-    if (typeof v.enabled !== "boolean") throw new Error("Invalid source enabled");
-    if (v.lastSuccessAt !== null && (typeof v.lastSuccessAt !== "number" || !Number.isSafeInteger(v.lastSuccessAt) || v.lastSuccessAt < 0))
+    if (!isSourceMode(v)) throw new Error("Invalid source type or extraction instruction");
+    if (typeof enabled !== "boolean") throw new Error("Invalid source enabled");
+    if (lastSuccessAt !== null && (typeof lastSuccessAt !== "number" || !Number.isSafeInteger(lastSuccessAt) || lastSuccessAt < 0))
         throw new Error("Invalid successful collection timestamp");
-    let target = string(v.target, v.kind === "rss" ? 4096 : 300);
-    if (v.kind === "rss") target = parsePublicTarget(target).href;
-    else if (v.kind === "github-releases") target = repository(target);
-    else if (/[^\x20-\x7e]/.test(target)) throw new Error("Use English source queries");
-    return { id, name, kind: v.kind, target, enabled: v.enabled, lastSuccessAt: v.lastSuccessAt };
+    const target = string(parsePublicTarget(string(rawTarget, 4096)).href, 4096);
+    const base = { id, name, target, enabled, lastSuccessAt };
+    if (v.kind === "ai") return { ...base, kind: v.kind, instruction: v.instruction.trim() };
+    return { ...base, kind: v.kind };
 }
 
-// Exact URL/repository identities and conservative same-provider English query matching.
-// Quoted phrases, qualifiers, boolean operators and syntax are compared exactly after case/space normalization.
-function queryIdentity(query:string){
-    const normalized=query.trim().replace(/\s+/g," ").toLowerCase();
-    if(!/^[a-z0-9 ]+$/.test(normalized)||/\b(?:and|or|not)\b/i.test(normalized))return {normalized};
-    const words=new Set(normalized.split(" ").filter(word=>!["a","an","the"].includes(word)).map(word=>
-        /^[a-z]{4,}s$/.test(word)&&!/(ss|us|is)$/.test(word)?word.slice(0,-1):word));
-    return {normalized,words};
-}
-export function sameRecommendationSource(a:Pick<FeedSource,"kind"|"target">,b:Pick<FeedSource,"kind"|"target">):boolean{
-    if(a.kind!==b.kind)return false;
-    if(a.target===b.target)return true;
-    if(a.kind==="rss"||a.kind==="github-releases"){
-        try{const canonical=a.kind==="rss"?publicHttpsUrl:repository;return canonical(a.target)===canonical(b.target);}catch{return false;}
-    }
-    const x=queryIdentity(a.target),y=queryIdentity(b.target);
-    if(x.normalized===y.normalized)return true;
-    if(!x.words||!y.words||!x.words.size||!y.words.size)return false;
-    return x.words.size===y.words.size&&[...x.words].every(word=>y.words!.has(word));
+export function sameRecommendationSource(a:FeedSource,b:FeedSource):boolean {
+    return a.kind===b.kind && publicHttpsUrl(a.target)===publicHttpsUrl(b.target);
 }
 export function distinctRecommendations(candidates:readonly FeedSource[],existing:readonly FeedSource[]):FeedSource[]{
     const accepted:FeedSource[]=[];
@@ -159,11 +133,6 @@ const content = (node: Xml): string => node.parts.map(v => typeof v === "string"
 const value = (node: Xml, name: string) => { const item = child(node, name); return item ? compact(content(item)) : ""; };
 const cleanMarkup = (text: string) => compact(htmlToPlainText(text));
 
-function item(source: FeedSource, data: Omit<SourceItem, "sourceId">, now: number): SourceItem | undefined {
-    const window = source.kind === "rss" || data.kind === "technical" ? 7 * DAY : 2 * DAY;
-    if (data.publishedAt > now || data.publishedAt < now - window || !data.title.trim()) return;
-    return { sourceId: source.id, ...data, title: compact(data.title, 300), text: compact(data.text, 12_000) };
-}
 async function download(url: string, fetcher?: typeof fetch, signal?: AbortSignal) {
     const result = await readPublic(url, MAX_BYTES, fetcher, signal);
     if (!result) throw new Error("Source request failed or response exceeded limit");
@@ -175,11 +144,9 @@ async function json(url: URL, fetcher?: typeof fetch, signal?: AbortSignal): Pro
     if (new URL(data.url).origin !== url.origin) throw new Error("Unexpected source provider redirect");
     return JSON.parse(data.bytes.toString("utf8"));
 }
-function add(items: SourceItem[], source: FeedSource, data: Omit<SourceItem, "sourceId">, now: number) {
-    const next = item(source, data, now); if (next) items.push(next);
-}
-
-async function rss(source: FeedSource, now: number, fetcher?: typeof fetch, signal?: AbortSignal): Promise<SourceItem[]> {
+export async function collectRss(source: FeedSource, now: number, fetcher?: typeof fetch, signal?: AbortSignal): Promise<SourceItem[]> {
+    if (source.kind !== "rss") throw new Error("Expected RSS source");
+    signal?.throwIfAborted();
     const data = await download(source.target, fetcher, signal);
     const root = xml(data.bytes.toString("utf8")), atom = local(root.name) === "feed";
     const channel = local(root.name) === "rss" ? child(root, "channel") : undefined;
@@ -187,10 +154,10 @@ async function rss(source: FeedSource, now: number, fetcher?: typeof fetch, sign
     if (!atom && !channel && !rdf) throw new Error("Expected RSS or Atom");
     const rows = atom ? children(root, "entry") : children(channel ?? root, "item");
     if (rows.length > 1000) throw new Error("Too many feed entries");
-    const items: SourceItem[] = [];
+    const items = new Map<string, SourceItem>();
     for (const row of rows) {
         const publishedAt = publication(atom ? value(row, "published") : value(row, "pubdate"));
-        if (publishedAt === undefined) continue;
+        if (publishedAt === undefined || publishedAt > now || publishedAt < now - 7 * DAY) continue;
         const linkNode = atom ? children(row, "link").find(l => !l.attrs.rel || l.attrs.rel === "alternate") : child(row, "link");
         const link = atom ? linkNode?.attrs.href : value(row, "link");
         if (!link) continue;
@@ -204,18 +171,126 @@ async function rss(source: FeedSource, now: number, fetcher?: typeof fetch, sign
         const title = cleanMarkup(value(row, "title"));
         const summary = cleanMarkup(atom ? value(row, "summary") || value(row, "content") : value(row, "description") || value(row, "encoded"));
         const id = key(url);
-        add(items, source, { id, url, title, text: [title, summary].filter(Boolean).join("\n"), publishedAt, eventKey: "source-url-" + id, kind: "news", feedUrl: data.url }, now);
+        if (title && !items.has(id)) items.set(id, { sourceId: source.id, id, url, title: compact(title, 300),
+            text: compact([title, summary].join(" ")), publishedAt, eventKey: "source-url-" + id, kind: "news", feedUrl: data.url });
     }
-    return items;
+    return [...items.values()].sort((a,b) => b.publishedAt - a.publishedAt);
 }
 
+/** Capture the page once per run. Keep each list entry's own links beside its text so
+ * the Agent can cite a destination without borrowing evidence from a different row. */
+export async function collectPage(source: FeedSource, fetcher?: typeof fetch, signal?: AbortSignal, budget = 24_000): Promise<SourcePage> {
+    if (source.kind !== "ai") throw new Error("Expected AI page source");
+    const data = await download(source.target, fetcher, signal);
+    if (!["text/html", "application/xhtml+xml", "text/plain"].includes(data.contentType)) throw new Error("Expected a readable web page");
+    const page: SourcePage = { sourceId: source.id, url: publicHttpsUrl(data.url), sections: [], truncated: false };
+    const sections: SourcePage["sections"] = [];
+    const chunks: string[] = [], links = new Set<string>();
+    const flush = () => {
+        const text = chunks.join(" ").replace(/\s+/gu, " ").trim();
+        if (text) sections.push({ text, links: [...links] });
+        chunks.length = 0; links.clear();
+    };
+    type Node = DefaultTreeAdapterMap["node"];
+    type Element = DefaultTreeAdapterMap["element"];
+    const attr = (node: Element, name: string) => node.attrs.find(a => a.name === name)?.value;
+    const hidden = (node: Element) => ["script", "style", "template", "noscript", "svg", "select", "nav", "head"].includes(node.tagName) ||
+        attr(node, "hidden") !== undefined || attr(node, "aria-hidden") === "true" ||
+        (node.tagName === "details" && attr(node, "open") === undefined) ||
+        ["menu", "navigation", "listbox"].includes(attr(node, "role") ?? "");
+    // Repeated linked div siblings commonly represent independent cards. Do not
+    // split ordinary inner text containers in a card just because they are divs.
+    const linked = new WeakMap<Node, boolean>();
+    const hasLink = (node: Node): boolean => {
+        const cached = linked.get(node);
+        if (cached !== undefined) return cached;
+        const value = !("tagName" in node && hidden(node)) &&
+            ("tagName" in node && node.tagName === "a" && !!attr(node, "href") ||
+             "childNodes" in node && node.childNodes.some(hasLink));
+        linked.set(node, value);
+        return value;
+    };
+    let base = data.url;
+    const walk = (node: Node, inherited?: string, card = false, inItem = false) => {
+        if ("value" in node && node.nodeName === "#text") {
+            chunks.push(node.value);
+            if (inherited && node.value.trim()) links.add(inherited);
+            return;
+        }
+        if (!("childNodes" in node)) return;
+        let boundary = card, item = false, href = inherited;
+        if ("tagName" in node) {
+            if (node.tagName === "head") {
+                for (const child of node.childNodes) {
+                    if (!("tagName" in child) || child.tagName !== "base") continue;
+                    const href = attr(child, "href");
+                    // An invalid base is ignored, like browsers do; the first valid one wins.
+                    if (href) { try { base = new URL(href, data.url).href; break; } catch { /* Not a usable base URL. */ } }
+                }
+                return;
+            }
+            if (hidden(node)) return;
+            // Image-only links can be the actual destination of an otherwise textual card.
+            if (node.tagName === "img" && inherited) links.add(inherited);
+            item = ["article", "li", "tr"].includes(node.tagName) || ["article", "listitem", "row"].includes(attr(node, "role") ?? "");
+            boundary ||= item || (!inItem && ["main", "section"].includes(node.tagName));
+            if (node.tagName === "a") {
+                const target = attr(node, "href");
+                href = undefined;
+                if (target && !target.startsWith("#")) {
+                    try { href = publicHttpsUrl(new URL(target, base).href); } catch { /* Not a public HTTPS destination. */ }
+                }
+            }
+        }
+        if (boundary) flush();
+        const cards = new Set(node.childNodes.filter(child => "tagName" in child && child.tagName === "div" && hasLink(child)));
+        // An article row or card is one entry, including its inner section/div containers.
+        const withinItem = inItem || item || card;
+        for (const child of node.childNodes) walk(child, href, !withinItem && cards.size > 1 && cards.has(child), withinItem);
+        if (boundary) flush();
+    };
+    const raw = data.bytes.toString("utf8");
+    if (data.contentType === "text/plain") chunks.push(raw);
+    else walk(parse(raw));
+    flush();
+    // Keep the page in reading order: a ranking's first rows matter most. Limit the count
+    // so every kept section can keep at least 64 characters, then reserve a fair share of
+    // the budget for each remaining section instead of exhausting it at the front.
+    // Every omission or truncation is explicitly reported.
+    const limit = Math.min(Math.floor(budget / 64), sections.length);
+    const selected = sections.slice(0, limit);
+    page.truncated = selected.length < sections.length;
+    const cost = (section: SourcePage["sections"][number]) => section.text.length + 24 + section.links.reduce((sum, url) => sum + url.length + 4, 0);
+    let remainingCost = selected.reduce((sum, section) => sum + cost(section), 0);
+    for (const [i, section] of selected.entries()) {
+        const size = cost(section);
+        const allowance = remainingCost <= budget ? size : Math.min(size, Math.floor(budget / (selected.length - i)));
+        let textBudget = allowance - 24;
+        const retained: string[] = [];
+        for (const url of section.links) {
+            if (url.length + 4 > textBudget - Math.min(section.text.length, 64)) { page.truncated = true; continue; }
+            retained.push(url);
+            textBudget -= url.length + 4;
+        }
+        const text = section.text.slice(0, textBudget);
+        if (text.length !== section.text.length) page.truncated = true;
+        page.sections.push({ text, links: retained });
+        budget -= text.length + 24 + retained.reduce((sum, url) => sum + url.length + 4, 0);
+        remainingCost -= size;
+    }
+    if (!page.sections.length) throw new Error("No readable content on the page");
+    return page;
+}
+
+// Only active research on a specific release uses its original API record, not a subscription kind.
 const GITHUB = "https://api.github.com";
 function releaseTarget(raw: string): { repo: string; tag: string; url: string } | undefined {
     try {
         const url = publicHttpsUrl(raw), u = parsePublicTarget(url);
         const match = /^\/([^/]+)\/([^/]+)\/releases\/tag\/(.+)$/.exec(u.pathname);
         if (u.hostname !== "github.com" || u.search || !match) return;
-        const repo = repository(match[1] + "/" + match[2]);
+        const repo = (match[1] + "/" + match[2]).toLowerCase();
+        if (!REPO.test(repo) || repo.endsWith("/.") || repo.endsWith("/..")) return;
         const tag = decodeURIComponent(match[3]!);
         if (!tag || tag.length > 300 || /[\u0000-\u001f\u007f]/.test(tag)) return;
         return { repo, tag, url };
@@ -246,86 +321,5 @@ export async function fetchGitHubRelease(raw: string, fetcher?: typeof fetch, si
         const release = releaseRecord(target.repo, response);
         if (!release || release.url !== target.url || release.eventRevision !== target.tag) return;
         return { ...release, sourceId: "github-release", title: compact(release.title, 300), text: compact(release.text) };
-    } catch { signal?.throwIfAborted(); return; }
-}
-async function releases(source: FeedSource, repo: string, now: number, fetcher?: typeof fetch, signal?: AbortSignal): Promise<SourceItem[]> {
-    const items: SourceItem[] = [];
-    // Release lists are not guaranteed to be sorted by published_at. Read full pages within the bound;
-    // never stop at one old release and lose a delayed publication.
-    for (let page = 1; page <= 4; page++) {
-        const response = await json(new URL(`/repos/${repo}/releases?per_page=100&page=${page}`, GITHUB), fetcher, signal);
-        if (!Array.isArray(response) || response.length > 100) throw new Error("Invalid GitHub releases response");
-        for (const raw of response) {
-            // Do not parse or retain historical release bodies outside the relevant window.
-            const row = fields(raw), publishedAt = publication(row.published_at);
-            if (publishedAt === undefined || publishedAt < now - 7 * DAY || publishedAt > now) continue;
-            const data = releaseRecord(repo, row);
-            if (data) add(items, source, data, now);
-        }
-        if (response.length < 100) return items;
-    }
-    throw new Error("GitHub release list exceeds collection limit");
-}
-async function githubSearch(source: FeedSource, now: number, fetcher?: typeof fetch, signal?: AbortSignal): Promise<SourceItem[]> {
-    const url = new URL("/search/repositories", GITHUB);
-    url.search = new URLSearchParams({ q: source.target, per_page: "3" }).toString();
-    const response = fields(await json(url, fetcher, signal));
-    if (response.incomplete_results !== false || !Array.isArray(response.items) || response.items.length > 3) throw new Error("Incomplete GitHub search response");
-    const items: SourceItem[] = [];
-    for (const raw of response.items) {
-        const repo = repository(string(fields(raw).full_name, 140));
-        items.push(...await releases(source, repo, now, fetcher, signal));
-    }
-    return items;
-}
-async function hn(source: FeedSource, now: number, fetcher?: typeof fetch, signal?: AbortSignal): Promise<SourceItem[]> {
-    const items: SourceItem[] = [];
-    for (let page = 0; page < 3; page++) {
-        const url = new URL("https://hn.algolia.com/api/v1/search_by_date");
-        url.search = new URLSearchParams({ query: source.target, tags: "story", numericFilters: "created_at_i>=" + Math.floor((now - 2 * DAY) / 1000), hitsPerPage: "100", page: String(page) }).toString();
-        const response = fields(await json(url, fetcher, signal));
-        if (!Array.isArray(response.hits) || response.hits.length > 100 || typeof response.nbPages !== "number" || !Number.isSafeInteger(response.nbPages) || response.nbPages < 0)
-            throw new Error("Invalid Hacker News search response");
-        for (const raw of response.hits) {
-            const row = fields(raw), publishedAt = publication(row.created_at);
-            if (publishedAt === undefined || typeof row.title !== "string" || !row.title.trim()) continue;
-            const storyId = string(row.objectID, 24);
-            if (!/^\d+$/.test(storyId)) throw new Error("Invalid Hacker News story identity");
-            const id = "hn-story-" + storyId;
-            const storyUrl = "https://news.ycombinator.com/item?id=" + storyId;
-            add(items, source, { id, url: storyUrl, title: cleanMarkup(row.title), text: [cleanMarkup(row.title), typeof row.story_text === "string" ? cleanMarkup(row.story_text) : ""].join("\n"),
-                publishedAt, eventKey: id, kind: "news" }, now);
-        }
-        if (page + 1 >= response.nbPages) return items;
-    }
-    throw new Error("Hacker News recent results exceed collection limit");
-}
-
-export async function collectSource(source: FeedSource, now: number, fetcher?: typeof fetch, signal?: AbortSignal): Promise<SourceItem[]> {
-    const s = validateSource(source);
-    signal?.throwIfAborted();
-    const items = s.kind === "rss" ? await rss(s, now, fetcher, signal)
-        : s.kind === "github-releases" ? await releases(s, s.target, now, fetcher, signal)
-        : s.kind === "github-search" ? await githubSearch(s, now, fetcher, signal)
-        : await hn(s, now, fetcher, signal);
-    const unique = new Map<string, SourceItem>();
-    for (const entry of items) if (!unique.has(entry.eventKey)) unique.set(entry.eventKey, entry);
-    return [...unique.values()].sort((a, b) => b.publishedAt - a.publishedAt);
-}
-
-/** HN search is an index, not the original story. Confirm selected stories
- * directly against the public official HN item record before publication. */
-export async function verifySourceItem(item: SourceItem, fetcher?: typeof fetch, signal?: AbortSignal): Promise<SourceItem | undefined> {
-    if (!item.id.startsWith("hn-story-")) return item; // RSS and GitHub are collected from their original feeds/APIs.
-    try {
-        const id = item.id.slice("hn-story-".length);
-        if (!/^\d{1,20}$/.test(id) || item.eventKey !== item.id || item.url !== "https://news.ycombinator.com/item?id=" + id || item.kind !== "news") return;
-        const row = fields(await json(new URL("https://hacker-news.firebaseio.com/v0/item/" + id + ".json"), fetcher, signal));
-        if (String(row.id) !== id || row.type !== "story" || row.deleted === true || row.dead === true ||
-            typeof row.time !== "number" || !Number.isSafeInteger(row.time) || row.time * 1000 !== item.publishedAt ||
-            typeof row.title !== "string") return;
-        const title = cleanMarkup(row.title), text = compact([title, typeof row.text === "string" ? cleanMarkup(row.text) : ""].join("\n"));
-        if (compact(title, 300) !== item.title || text !== item.text) return;
-        return { ...item, title: compact(title, 300), text };
     } catch { signal?.throwIfAborted(); return; }
 }

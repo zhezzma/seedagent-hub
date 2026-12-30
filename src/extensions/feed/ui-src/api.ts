@@ -1,5 +1,5 @@
 import type { ExtensionHostContext } from "@seedagent/sdk/ui";
-import type { FeedSource, SourceItem } from "../types";
+import { canonicalSourceUrl, type FeedSource, type SourceItem, type FeedKind } from "../types";
 export type { FeedSource, SourceItem };
 export type RunState="claimed"|"running"|"success"|"no-results"|"partial"|"failed"|"cancelled";
 export interface FeedSettings { interests:string; researchPrompt:string; enabled:boolean; times:string[]; timeZone:string; maxPosts:number; researchTimeoutMinutes:number; agentId:string|null; model:string|null; sources:FeedSource[]; }
@@ -8,7 +8,7 @@ export interface FeedRun { id:string; status:RunState; trigger:"manual"|"schedul
 export interface FeedAgent { id:string; name:string; searchAvailable?:boolean; }
 export interface RecommendationStatus { run:FeedRun|null; sources:FeedSource[]; stale:boolean; }
 export interface FeedStatus { recommendation?:RecommendationStatus; settings:FeedSettings; defaultResearchPrompt?:string; settingsVersion?:number; activeRun:FeedRun|null; lastRun:FeedRun|null; nextRunAt:number|null; lastSuccessAt:number|null; agents:FeedAgent[]; blockedReason?:string; canManage:boolean; searchAvailable:boolean; }
-export interface FeedPost { id:string; title:string; summary:string; reason:string; url:string; source:string; publishedAt:number|null; dateOnly:boolean; collectedAt:number; favorite:boolean; images?:{credit?:string}[]; }
+export interface FeedPost { id:string; kind:FeedKind; title:string; summary:string; reason:string; url:string; source:string; publishedAt:number|null; dateOnly:boolean; collectedAt:number; favorite:boolean; images?:{credit?:string}[]; }
 export interface PostPage { posts:FeedPost[]; nextCursor:string|null; }
 export interface CleanupPreview { count:number; agents:{id:string;name:string;count:number}[]; skipped:{sessionId:string;reason:string}[]; confirmation:string; }
 export interface CleanupResult { removed:number; skipped:number; failed:number; status:FeedStatus; }
@@ -42,6 +42,10 @@ export function relativeTime(value:number,now=Date.now()):string{
 export function safeHttps(raw:string|undefined):string|undefined{
     if(!raw)return;
     try{const u=new URL(raw);if(u.protocol==="https:"&&!u.username&&!u.password)return u.href;}catch{}
+}
+export function sourceUrlIdentity(raw:string):string|undefined{
+    const url=safeHttps(raw);
+    if(url)return canonicalSourceUrl(new URL(url));
 }
 export function runSummary(run:FeedRun|null|undefined):string{
     if(run?.trigger==="recommend"){return run.status==="success"?"来源推荐完成":run.status==="no-results"?"没有可验证的推荐来源":runLabels[run.status];}
