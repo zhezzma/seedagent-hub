@@ -364,6 +364,7 @@ describe("familiar native durable wake", () => {
         hang.mockReturnValue(true);
         now += 60_000;
         await waitUntil(async () => (await tasks()).some(t => t.state.status === "sleeping" && t.state.until > now));
+        expect(hang).toHaveBeenCalledWith(expect.any(Array), expect.any(Set), { blockingOnly: true, branchId: decodeSessionId(sid)!.conversationId });
         expect(prompt).not.toHaveBeenCalled();
         hang.mockReturnValue(false);
         now += 60_000;

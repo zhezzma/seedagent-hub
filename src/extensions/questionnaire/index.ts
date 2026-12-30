@@ -1,29 +1,10 @@
-/**
- * questionnaire 扩展（pi-durable 契约）——机制映射镜像 question：
- * 「control.terminate 工具 + execute 内 appendEntry 渲染 + steer 提交」。
- */
-import { defineExtension, type Extension, type ConversationId, type Harness } from "@earendil-works/pi-durable";
+import { defineExtension, type Extension, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
-import {
-    reply, fail,
-    encodeSessionId, agentIdForSession,
-
-    type ExtensionActivation,
-    type ExtensionContext,
-} from "@seedagent/sdk";
-import {
-
-    type QuestionnaireData,
-    type QuestionnaireOption,
-    type QuestionnaireQuestion,
-    type QuestionnaireQuestionType,
-    type QuestionnairePanel,
-} from "./types.js";
+import { encodeSessionId, type ExtensionActivation, type ExtensionContext } from "@seedagent/sdk";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { Hono, type Context as RouteContext } from "hono";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createInteractionPanels } from "../../shared/interaction-panels.js";
+import { isRecord } from "../../shared/record.js";
+import type { QuestionnaireData, QuestionnaireOption, QuestionnaireQuestion, QuestionnaireQuestionType, QuestionnairePanel } from "./types.js";
 
 const SHOW_QUESTIONNAIRE_TOOL_NAME = "show_questionnaire";
 
@@ -46,8 +27,10 @@ const QuestionnaireQuestionSchema = Type.Object({
 });
 
 const ShowQuestionnaireParamsSchema = Type.Object({
-    title: Type.String({ minLength: 1, pattern: "\\S", description: "问卷标题。" }),
-    questions: Type.Array(QuestionnaireQuestionSchema, { minItems: 1, description: "题目列表，至少一题。" }),
+    panelId: Type.Optional(Type.String({ minLength: 1, description: "回填必填，取自 Questionnaire submitted 的 panelId。新问卷不要传。" })),
+    revokePanelId: Type.Optional(Type.String({ minLength: 1, description: "仅撤销未提交的问卷时传入其 panelId，不要传其他参数。" })),
+    title: Type.Optional(Type.String({ minLength: 1, pattern: "\\S", description: "新建或回填必填：问卷标题。" })),
+    questions: Type.Optional(Type.Array(QuestionnaireQuestionSchema, { minItems: 1, description: "新建或回填必填：题目列表，至少一题。" })),
     summaryText: Type.Optional(Type.String({ description: "问卷底部的处理摘要；判分后可填。" })),
     submitted: Type.Optional(Type.Boolean({ description: "提交后回写判分时置 true；出新卷时留空或 false。" })),
 });
@@ -135,19 +118,18 @@ const SHOW_QUESTIONNAIRE_GUIDELINES = [
     "Put all questions for the current turn into one questionnaire call; never split them across multiple calls.",
     "For a NEW questionnaire, call it as the final action of the turn and wait for the questionnaire submission before continuing.",
     "On new questionnaires leave each result empty and submitted false/omitted.",
-    "After the user submits, re-call show_questionnaire with the same questions plus each result filled and submitted=true to grade in place. The backfill call does not end your turn: after it returns, continue normally (summarize the results, proceed with the task). Never wait for another questionnaire submission after backfilling — it will not come.",
+    "After the user submits, re-call show_questionnaire with the exact panelId from Questionnaire submitted, the same questions plus each result filled and submitted=true to grade in place. The backfill call does not end your turn: after it returns, continue normally (summarize the results, proceed with the task). Never wait for another questionnaire submission after backfilling — it will not come.",
     "Do not print the questionnaire JSON in normal assistant text; it belongs in the tool call.",
 ];
 const SHOW_QUESTIONNAIRE_DESCRIPTION = [
-    "生成或回填一份交互式问卷。每个 assistant 回合最多调用一次，当前需要询问的所有问题必须放进同一份问卷。工具参数是结构化 JSON，不写入文件。出新卷时 result 留空；用户提交后用同一工具回写每题 result/summaryText 并置 submitted=true，会就地回填到原面板。回填调用不会结束回合：工具返回后正常继续（总结判分、推进任务），不要再等 用户提交。",
+    "生成或回填一份交互式问卷。每个 assistant 回合最多调用一次，当前需要询问的所有问题必须放进同一份问卷。工具参数是结构化 JSON，不写入文件。出新卷时 result 留空；消息穿插不代表已回答。用户提交后用同一工具带上原 panelId 回写每题 result/summaryText 并置 submitted=true，会就地回填到原面板。回填调用不会结束回合：工具返回后正常继续（总结判分、推进任务），不要再等 用户提交。",
     ...SHOW_QUESTIONNAIRE_GUIDELINES.map((g, i) => `${i + 1}. ${g}`),
 ].join("\n");
 
 const KIND = "questionnaire:panel";
-const RECEIPT = "questionnaire:submitted";
+const SUBMITTED = "questionnaire:submitted";
 const GRADE = "questionnaire:graded";
 type Answers = Record<string, string | string[]>;
-type Pending = QuestionnairePanel & { owner: string; branch: string; state: "pending" | "submitting" | "submitted" | "graded"; answers?: Answers; grade?: QuestionnaireData };
 
 function readAnswers(value: unknown, questions: QuestionnaireQuestion[]): Answers | undefined {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
@@ -168,178 +150,82 @@ function readAnswers(value: unknown, questions: QuestionnaireQuestion[]): Answer
 }
 
 export function activate(ctx: ExtensionContext): ExtensionActivation {
-    const panels = new Map<string, Pending>();
-    const allowed = (owner: string) => !ctx.agents.isExtensionDisabled(ctx.id) && !ctx.agents.isExtensionDisabled(ctx.id, owner);
-    const available = () => {
-        const own = ctx.agents.getExtensionCatalogGlobal().find(item => item.id === ctx.id);
-        return own?.views.some(view => view.slot === "message-block" && view.match?.customTypes?.includes(KIND) && !!view.entry && existsSync(join(own.dirPath, view.entry)));
-    };
-    const authenticated = (c: RouteContext) => {
-        const principal = ctx.host.authPrincipal(c.req.raw);
-        return Boolean(principal && ctx.host.isAuthPrincipalActive(principal));
-    };
-    const current = (c: RouteContext) => {
-        const session = c.req.query("sessionId");
-        const row = session ? panels.get(session) : undefined;
-        return row?.id === c.req.param("id") ? row : undefined;
-    };
-    const matchesCard = async (row: Pending, harness: Harness, branch: ConversationId, pending = false) => {
-        if (String(branch) !== row.branch) return false;
-        const conversation = await harness.conversation(branch, BACKGROUND_CONTEXT);
-        if (!conversation) return false;
-        let cursor: Parameters<typeof conversation.entries>[2];
-        do {
-            const page = await conversation.entries({}, 100, cursor, BACKGROUND_CONTEXT);
-            for (const entry of page.items) {
-                if (entry.kind === "pi.reset" || (pending && (entry.kind === "pi.user" || (entry.kind === "seed.message" && entry.data && typeof entry.data === "object" && !Array.isArray(entry.data) && entry.data.role === "user")))) return false;
-                if (entry.kind === KIND && entry.data && typeof entry.data === "object" && !Array.isArray(entry.data)) {
-                    const card = entry.data as Record<string, unknown>;
-                    if (card.id === row.id && card.sessionId === row.sessionId) return true;
-                }
-            }
-            cursor = page.next;
-        } while (cursor !== undefined);
-        return false;
-    };
-    const docked = (row: Pending) => ctx.sessions.withDockedBranchDocs(row.sessionId, (harness, branch) => matchesCard(row, harness, branch));
-    const payload = (row: Pending) => ({
-        state: row.state,
-        answers: row.state === "submitted" || row.state === "graded" ? row.answers : undefined,
-        grade: row.grade,
+    const event = "ext.questionnaire_state";
+    const panels = createInteractionPanels<QuestionnairePanel>(ctx, {
+        kind: KIND, event, title: panel => panel.title,
+        answer(panel, input) {
+            const answers = readAnswers(input.answers, panel.questions);
+            if (!answers) return;
+            const questions = panel.questions.map(({ id, text, type, options }) => ({ id, text, type, options }));
+            const text = "Questionnaire submitted: " + JSON.stringify({ panelId: panel.id, title: panel.title, questions, answers });
+            const count = Object.values(answers).filter(value => value.length > 0).length;
+            return { text, content: `已提交问卷 · 已答 ${count}/${questions.length} 题`, receipt: { answers } };
+        },
+        legacyStatus(kind, data) {
+            if (kind === SUBMITTED) return { state: "submitted", receipt: { answers: data.answers } };
+            if (kind === GRADE) return { state: "graded", grade: data.grade, receipt: { answers: data.answers } };
+            return undefined;
+        },
     });
-
-    // Existing session transcript is authoritative for completed cards after restart.
-    // Read only the requested card's own status/grade entries on the docked branch.
-    async function historical(sessionId: string, id: string) {
-        return ctx.sessions.withDockedBranchDocs(sessionId, async (harness, branch) => {
-            const conversation = await harness.conversation(branch, BACKGROUND_CONTEXT);
-            if (!conversation) return;
-            let cursor: Parameters<typeof conversation.entries>[2];
-            let grade: QuestionnaireData | undefined, answers: Answers | undefined;
-            do {
-                const page = await conversation.entries({}, 100, cursor, BACKGROUND_CONTEXT);
-                for (const entry of page.items) {
-                    if (entry.kind === "pi.reset") return;
-                    if (!entry.data || typeof entry.data !== "object" || Array.isArray(entry.data)) continue;
-                    const record = entry.data as Record<string, unknown>;
-                    if (record.id !== id) continue;
-                    if (entry.kind === GRADE && !grade) { grade = record.grade as QuestionnaireData; answers ??= record.answers as Answers; }
-                    if (entry.kind === RECEIPT && !answers) answers = record.answers as Answers;
-                    if (entry.kind === KIND && record.sessionId === sessionId) {
-                        return { state: grade ? "graded" : answers ? "submitted" : "closed", grade, answers };
-                    }
-                }
-                cursor = page.next;
-            } while (cursor !== undefined);
-        });
-    }
-
-    const routes = new Hono();
-    routes.get("/panels/:id", async c => {
-        if (!authenticated(c)) return fail(c, "Unauthorized", 403);
-        const sessionId = c.req.query("sessionId") ?? "";
-        const owner = agentIdForSession(sessionId);
-        if (!owner || !allowed(owner) || !(await ctx.sessions.exists(sessionId))) return fail(c, "Questionnaire unavailable", 404);
-        const row = current(c);
-        if (row && available() && await docked(row) && authenticated(c) && allowed(row.owner)) return reply(c, payload(row));
-        const found = await historical(sessionId, c.req.param("id"));
-        if (!authenticated(c) || !allowed(owner)) return fail(c, "Questionnaire unavailable", 403);
-        return reply(c, found ?? { state: "closed" });
-    });
-    routes.post("/panels/:id", async c => {
-        if (!authenticated(c)) return fail(c, "Unauthorized", 403);
-        const row = current(c);
-        if (!row || !allowed(row.owner) || !available()) return fail(c, "Questionnaire has closed", 410);
-        if (row.state === "submitted" || row.state === "graded") return reply(c, payload(row));
-        if (row.state !== "pending") return fail(c, "Questionnaire is being submitted", 409);
-        let body: unknown;
-        try { body = await c.req.json(); } catch { return fail(c, "Invalid answers", 400); }
-        const answers = readAnswers((body as {answers?:unknown})?.answers, row.questions);
-        if (!answers) return fail(c, "Invalid answers", 400);
-        if (row.answers && JSON.stringify(row.answers) !== JSON.stringify(answers)) return fail(c, "Retry the original answers", 409);
-        if (current(c) !== row || row.state !== "pending") return fail(c, "Questionnaire has closed", 409);
-        row.state = "submitting";
-        const stale = new Error("Panel has closed");
-        const canSubmit = async (harness: Harness, branch: ConversationId) =>
-            await matchesCard(row, harness, branch, true) && authenticated(c) && allowed(row.owner) && available() && current(c) === row;
-        try {
-            if (!(await ctx.sessions.withDockedBranchDocs(row.sessionId, canSubmit))) throw stale;
-            await ctx.sessions.steer(row.sessionId, `Questionnaire submitted: ${JSON.stringify({ answers })}`, {
-                requestId: `questionnaire:${row.id}`,
-                beforeSubmit: async (harness, branch) => {
-                    if (!(await canSubmit(harness, branch))) throw stale;
-                    // An immediate grading call can address this submitted panel.
-                    row.answers = answers;
-                },
-            });
-            if (!row.grade) row.state = "submitted";
-            try {
-                await ctx.sessions.postCustomEntry(row.owner, Number(row.branch) as ConversationId, RECEIPT, JSON.parse(JSON.stringify({ id: row.id, answers })));
-            } catch (error) {
-                ctx.log.warn(`[questionnaire] receipt append failed: ${String(error)}`);
-            }
-            ctx.events.broadcast({ sessionId: row.sessionId, event: "ext.questionnaire_state", refreshMessages: "always", data: { id: row.id } });
-            return reply(c, payload(row));
-        } catch (error) {
-            if (error === stale) return fail(c, "Panel has closed", 410);
-            ctx.log.warn(`[questionnaire] submit steer failed: ${String(error)}`);
-            return fail(c, "Could not submit questionnaire", 500);
-        } finally {
-            if (row.state === "submitting") row.state = "pending";
-        }
-    });
-
     const extension: Extension = defineExtension({
         name: "questionnaire",
         tools: [{
-            name: SHOW_QUESTIONNAIRE_TOOL_NAME,
-            description: SHOW_QUESTIONNAIRE_DESCRIPTION,
-            parameters: ShowQuestionnaireParamsSchema,
-            callers: ["model"],
-            async execute(args, api, context) {
+            name: SHOW_QUESTIONNAIRE_TOOL_NAME, description: SHOW_QUESTIONNAIRE_DESCRIPTION,
+            parameters: ShowQuestionnaireParamsSchema, callers: ["model"],
+            async execute(args, api, context): Promise<ToolExecutionResult> {
                 const data = normalizeQuestionnaireData(args);
                 const title = data?.title ?? "";
                 const owner = await ctx.sessions.readAgentId(api, context);
-                const unavailable = () => ({ output: [{ type: "text" as const, text: "Questionnaire panel unavailable. Continue in the normal conversation." }], details: { queued: false, graded: false, title } });
-                if (!data || !owner || !allowed(owner) || !available()) return unavailable();
+                const unavailable = () => ({ output: [{ type: "text" as const, text: "Questionnaire unavailable. For grading, supply the submitted panelId and original questions. Do not create a replacement questionnaire." }], details: { queued: false, graded: false, title } });
+                if (!owner || !panels.allowed(owner) || !isRecord(args)) return unavailable();
                 const sessionId = encodeSessionId(owner, await ctx.sessions.resolveSessionScopeId(api, api.conversationId, context));
-                if (!isFreshQuestionnaire(data)) {
-                    const row = panels.get(sessionId);
-                    if (!row || row.branch !== String(api.conversationId) || !row.answers || (row.state !== "submitted" && row.state !== "submitting" && row.state !== "graded")) return unavailable();
-                    // Do not replace questions or available options during grading.
-                    const grade: QuestionnaireData = {
-                        title: row.title, submitted: true, summaryText: data.summaryText,
-                        questions: row.questions.map(q => ({ ...q, result: data.questions.find(item => item.id === q.id)?.result ?? "" })),
-                    };
-                    try {
-                        await api.commit(async tx => {
-                            await tx.appendEntry(api.conversationId, { kind: GRADE, data: JSON.parse(JSON.stringify({ id: row.id, grade, answers: row.answers })) });
-                        }, context);
-                        row.grade = grade; row.state = "graded";
-                        ctx.events.broadcast({ sessionId, event: "ext.questionnaire_state", refreshMessages: "always", data: { id: row.id } });
-                    } catch (error) { ctx.log.warn(`[questionnaire] grade append failed: ${String(error)}`); return unavailable(); }
-                    return { output: [{ type: "text" as const, text: "Questionnaire graded and updated in place. Do not wait for another submission; continue normally." }], details: { queued: false, graded: true, title } };
+                if (args.revokePanelId !== undefined) {
+                    const revoked = Object.keys(args).length === 1 && typeof args.revokePanelId === "string" && await panels.revoke(api, context, sessionId, args.revokePanelId);
+                    return { output: [{ type: "text" as const, text: revoked ? "Questionnaire revoked." : "Not revoked. Specify only the pending questionnaire's panelId." }], details: { queued: false, revoked } };
                 }
+                if (!data) return unavailable();
+                if (!isFreshQuestionnaire(data) || args.panelId !== undefined) {
+                    const id = args.panelId;
+                    if (typeof id !== "string" || !id || !data.submitted) return unavailable();
+                    try {
+                        const graded = await api.commit(async tx => {
+                            const [card] = await panels.cards(tx, api.conversationId, sessionId, id);
+                            if (!card || (card.status.state !== "submitted" && card.status.state !== "graded")) return false;
+                            const { panel, status } = card;
+                            if (!isRecord(status.receipt) || !isRecord(status.receipt.answers)) return false;
+                            const results = new Map(data.questions.map(q => [q.id, q]));
+                            if (title !== panel.title || results.size !== panel.questions.length ||
+                                panel.questions.some(q => results.get(q.id)?.text !== q.text)) return false;
+                            const grade: QuestionnaireData = {
+                                title, submitted: true, summaryText: data.summaryText,
+                                questions: panel.questions.map(q => ({ ...q, result: results.get(q.id)?.result ?? "" })),
+                            };
+                            await tx.appendEntry(api.conversationId, { kind: GRADE, data: JSON.parse(JSON.stringify({ id, grade, answers: status.receipt.answers })) });
+                            return true;
+                        }, context);
+                        if (!graded) return unavailable();
+                        panels.changed(sessionId, id);
+                    } catch (error) { ctx.log.warn(`[questionnaire] grade append failed: ${String(error)}`); return unavailable(); }
+                    return { output: [{ type: "text" as const, text: "Questionnaire graded in place. Continue normally." }], details: { queued: false, graded: true, title, panelId: id } };
+                }
+                // 旧宿主没有带引用的交互回复（hasPendingInteraction 缺失），新卡片无法作答，直接拒绝。
+                if (ctx.sessions.hasPendingInteraction === undefined) return unavailable();
                 const panel: QuestionnairePanel = { ...data, id: randomUUID(), sessionId };
-                const row: Pending = { ...panel, owner, branch: String(api.conversationId), state: "pending" };
-                try {
-                    await api.commit(async tx => { await tx.appendEntry(api.conversationId, { kind: KIND, data: JSON.parse(JSON.stringify(panel)) }); }, context);
-                    panels.delete(sessionId); panels.set(sessionId, row);
-                    if (panels.size > 2048) panels.delete(panels.keys().next().value!);
-                } catch (error) { ctx.log.warn(`[questionnaire] panel append failed: ${String(error)}`); return unavailable(); }
-                return { output: [{type:"text" as const,text:"Questionnaire queued. Wait for the user's submission before continuing."}], details:{queued:true,graded:false,title}, control:{terminate:true} };
+                try { await panels.publish(api, context, panel); }
+                catch (error) { ctx.log.warn(`[questionnaire] panel append failed: ${String(error)}`); return unavailable(); }
+                return {
+                    output: [{ type: "text" as const, text: `Questionnaire queued. panelId=${panel.id}. Wait for this submission before grading. Other messages may be unrelated.` }],
+                    details: { queued: true, graded: false, title, panelId: panel.id }, control: { terminate: true },
+                };
             },
         }],
     });
-    ctx.onDispose(() => panels.clear());
     return {
         extension,
         contributions: {
-            displayableKinds: [KIND],
-            eventNames: ["ext.questionnaire_state"],
+            displayableKinds: [KIND], eventNames: [event],
             interactiveTools: { [SHOW_QUESTIONNAIRE_TOOL_NAME]: "问卷" },
         },
-        server: { mountRoutes(app, basePath) { app.route(basePath, routes); } },
-        hooks: { "session.delete": ({ sessionId }) => { panels.delete(sessionId); } },
+        server: { mountRoutes(app, basePath) { app.route(basePath, panels.routes); } },
     };
 }

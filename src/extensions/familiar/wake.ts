@@ -250,7 +250,8 @@ async function dispatchOccurrence(input: WakeTaskInput, ctx: ExtensionContext, n
     if (!identity || state.stopped || state.wakingSessionId ||
         signal.aborted || ctx.host.isShuttingDown() || !currentPlan(input, ctx)) return;
     const entries = await ctx.sessions.branchEntries(due.agentId, identity.expectedBranchId);
-    if (!entries || ctx.sessions.isInteractiveHang(entries, new Set(Object.keys(interactive)))) return;
+    // A pending decision on another activity must not starve a scheduled wake.
+    if (!entries || ctx.sessions.isInteractiveHang(entries, new Set(Object.keys(interactive)), { blockingOnly: true, branchId: identity.expectedBranchId })) return;
     if (state.stopped || state.wakingSessionId || signal.aborted || ctx.host.isShuttingDown() || !currentPlan(input, ctx)) return;
     // Re-read after asynchronous identity capture, then claim and persist synchronously.
     const latestPlans = readFamiliarWakePlans(ctx);

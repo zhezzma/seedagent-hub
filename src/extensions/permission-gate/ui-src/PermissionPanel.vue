@@ -10,6 +10,8 @@ type Status = { pending: boolean; settling: boolean; result: string };
 type Decision = "allow-once" | "allow-session" | "deny" | "cancel";
 const props = defineProps<{ data?: PanelData | null }>();
 const ctx = useHostContext();
+const currentSession = ref(ctx.state.get().sessionKey);
+const offSession = ctx.events.onSessionChange(key => { currentSession.value = key; });
 const status = ref<Status>();
 const error = ref("");
 const note = ref("");
@@ -18,7 +20,7 @@ let generation = 0;
 let timer: ReturnType<typeof setTimeout> | undefined;
 const path = computed(() => {
     const data = props.data;
-    return data && typeof data.sessionId === "string" && typeof data.requestId === "string"
+    return data && data.sessionId === currentSession.value && typeof data.sessionId === "string" && typeof data.requestId === "string"
         ? `/sessions/${encodeURIComponent(data.sessionId)}/permissions/${encodeURIComponent(data.requestId)}`
         : undefined;
 });
@@ -72,16 +74,16 @@ watch(path, () => {
     submitting.value = false;
     void refresh(generation);
 }, { immediate: true });
-onBeforeUnmount(() => { ++generation; stop(); });
+onBeforeUnmount(() => { ++generation; stop(); offSession(); });
 </script>
 
 <template>
-    <section v-if="data && path" class="rounded-lg border border-base-300 p-3 my-2 space-y-2 min-w-0" data-testid="permission-panel">
+    <section v-if="data" class="rounded-lg border border-base-300 p-3 my-2 space-y-2 min-w-0" data-testid="permission-panel">
         <div class="font-medium">需要权限</div>
         <div class="text-sm break-words">工具：{{ data.tool }} · 涉及 {{ data.surfaces?.join("、") }}</div>
         <div class="text-sm break-all whitespace-pre-wrap">命令/路径：{{ data.subject }}</div>
         <div v-for="(rule, i) in data.rules" :key="i" class="text-xs text-base-content/70 break-all">{{ rule }}</div>
-        <div v-if="status?.pending" class="space-y-2">
+        <div v-if="path && status?.pending" class="space-y-2">
             <p class="text-xs text-base-content/70">面板常驻会话，可以稍后处理；未提交前工具调用被挂起。</p>
             <div class="flex flex-wrap gap-2">
                 <button class="btn btn-sm btn-primary" type="button" :disabled="!ready" @click="submit('allow-once')">允许一次</button>
@@ -96,6 +98,6 @@ onBeforeUnmount(() => { ++generation; stop(); });
                 <button class="btn btn-sm" type="button" :disabled="!ready" @click="submit('deny', true)">提交</button>
             </div>
         </div>
-        <div class="text-sm break-words" role="status">{{ error || status?.result || (submitting || status?.settling ? "正在确认…" : !status ? "正在读取审批状态…" : "") }}</div>
+        <div class="text-sm break-words" role="status">{{ !path ? '此审批不属于当前会话。' : error || status?.result || (submitting || status?.settling ? "正在确认…" : !status ? "正在读取审批状态…" : "") }}</div>
     </section>
 </template>

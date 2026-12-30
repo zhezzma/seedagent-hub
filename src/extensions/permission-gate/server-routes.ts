@@ -21,7 +21,7 @@ import { Hono, type Context } from "hono";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { decodeSessionId, fail, reply, type ExtensionSessionsDomain } from "@seedagent/sdk";
-import { handlePermissionSubmit, permissionStatus } from "./pending.js";
+import { handlePermissionSubmit, pendingPermissionIds, permissionStatus } from "./pending.js";
 import { PERMISSION_MODES, PermissionModeDoc, type PermissionMode } from "./mode.js";
 
 let configuredSessions: Pick<ExtensionSessionsDomain, "withAgentDocs" | "readMeta"> | undefined;
@@ -126,6 +126,11 @@ export function createPermissionModeRoutes(): Hono {
 /** Host scope middleware resolves /sessions/:sessionId; the pending map also binds each request to that session. */
 export function createPermissionRequestRoutes(): Hono {
     const app = new Hono();
+    app.get("/sessions/:sessionId/interactions", c => {
+        const sessionId = c.req.param("sessionId");
+        if (!decodeSessionId(sessionId)) return fail(c, "Invalid session id", 400);
+        return reply(c, { pending: pendingPermissionIds(sessionId) });
+    });
     const path = "/sessions/:sessionId/permissions/:requestId";
     app.get(path, c => {
         const sessionId = c.req.param("sessionId");

@@ -738,8 +738,15 @@ export class TaskScheduler {
                     if (!authorized()) return {};
                     const entries = await ctx.sessions.branchEntries(resolved.agentId, branch as ConversationId);
                     if (!entries) throw new Error("Scheduled input transcript unavailable");
-                    if (ctx.sessions.isInteractiveHang(entries, interactiveNames)) {
+                    if (ctx.sessions.isInteractiveHang(entries, interactiveNames, { branchId: identity.expectedBranchId })) {
                         throw new Error("Session 正在等待用户输入，已拒绝注入定时任务");
+                    }
+                    if (params.newBranchEachRun !== false) {
+                        const display = await ctx.sessions.branchDisplayEntries(resolved.agentId, branch as ConversationId);
+                        if (!display) throw new Error("Scheduled input transcript unavailable");
+                        if (ctx.sessions.hasPendingInteraction?.(branch as ConversationId, display)) {
+                            throw new Error("Session 还有待回答的交互卡片，已拒绝清空注入定时任务");
+                        }
                     }
                     if (!authorized()) return {};
                     if (params.newBranchEachRun !== false) {

@@ -61,6 +61,7 @@ export function renderPermissionPanel(data: PermissionPanelData, requestId: stri
     return {
         requestId,
         sessionId,
+        interaction: { id: requestId, kind: "approval", label: `${data.tool} · ${data.subject.slice(0, 96)}` },
         tool: data.tool,
         subject: data.subject,
         surfaces: data.asks.map(ask => SURFACE_LABELS[ask.surface]),

@@ -4,11 +4,11 @@ import type { ConversationId } from "@earendil-works/pi-durable";
 import { SessionApprovals } from "./policy.js";
 import { RESULT_ALLOWED_ONCE, RESULT_ALLOWED_SESSION, RESULT_DENIED, RESULT_STALE } from "./render.js";
 
-let configuredCtx: Pick<ExtensionContext, "sessions" | "log"> | undefined;
+let configuredCtx: Pick<ExtensionContext, "sessions" | "log" | "events"> | undefined;
 let canPresent: (sessionId: string) => boolean = () => true;
 
 export function configurePermissionPending(
-    ctx: Pick<ExtensionContext, "sessions" | "log">,
+    ctx: Pick<ExtensionContext, "sessions" | "log" | "events">,
     available: (sessionId: string) => boolean = () => true,
 ): void {
     disposePermissionPending();
@@ -89,6 +89,9 @@ function settleEntry(entry: PendingEntry, outcome: PanelOutcome, result: string)
     stopAvailabilityCheck();
     return true;
 }
+function broadcastSettled(entry: PendingEntry, requestId: string): void {
+    configuredCtx?.events.broadcast({ sessionId: entry.sessionKey, event: "ext.permission_state", refreshMessages: "always", data: { id: requestId } });
+}
 
 /** Register before publishing the conversation entry. Fail closed if no working view or capacity. */
 export function awaitPermissionDecision(
@@ -119,7 +122,15 @@ export function awaitPermissionDecision(
 
 export function cancelPermissionRequest(sessionId: string, requestId: string): void {
     const entry = pendingRequests.get(requestId);
-    if (entry?.sessionKey === sessionId) settleEntry(entry, { kind: "aborted" }, RESULT_ABORTED);
+    if (entry?.sessionKey === sessionId && settleEntry(entry, { kind: "aborted" }, RESULT_ABORTED)) broadcastSettled(entry, requestId);
+}
+export function pendingPermissionIds(sessionId: string): string[] {
+    if (!available(sessionId)) return [];
+    const ids: string[] = [];
+    for (const [id, entry] of pendingRequests) {
+        if (entry.sessionKey === sessionId && entry.resolve && !entry.settling) ids.push(id);
+    }
+    return ids;
 }
 export function permissionStatus(sessionId: string, requestId: string): PermissionStatus {
     const entry = pendingRequests.get(requestId);
@@ -139,7 +150,7 @@ export async function handlePermissionSubmit(
         return permissionStatus(sessionId, requestId);
     }
     if (decision === "cancel") {
-        settleEntry(entry, { kind: "aborted" }, RESULT_ABORTED);
+        if (settleEntry(entry, { kind: "aborted" }, RESULT_ABORTED)) broadcastSettled(entry, requestId);
         return permissionStatus(sessionId, requestId);
     }
     if (decision !== "allow-once" && decision !== "allow-session" && decision !== "deny") {
@@ -167,8 +178,10 @@ export async function handlePermissionSubmit(
                 resultText = "✅ 已允许（本会话记忆写入失败，下次仍会询问）";
             }
         }
-        if (!available(sessionId)) settleEntry(entry, { kind: "aborted" }, RESULT_STALE);
-        else settleEntry(entry, decision === "deny" && note ? { kind: "deny", note } : { kind: decision }, resultText);
+        const settled = !available(sessionId)
+            ? settleEntry(entry, { kind: "aborted" }, RESULT_STALE)
+            : settleEntry(entry, decision === "deny" && note ? { kind: "deny", note } : { kind: decision }, resultText);
+        if (settled) broadcastSettled(entry, requestId);
         return permissionStatus(sessionId, requestId);
     } finally {
         entry.settling = false;
@@ -178,7 +191,7 @@ export async function handlePermissionSubmit(
 export function cleanupPermissionSession(sessionKey: string): void {
     for (const [requestId, entry] of pendingRequests) {
         if (entry.sessionKey !== sessionKey) continue;
-        settleEntry(entry, { kind: "session-deleted" }, RESULT_STALE);
+        if (settleEntry(entry, { kind: "session-deleted" }, RESULT_STALE)) broadcastSettled(entry, requestId);
         pendingRequests.delete(requestId);
     }
     stopAvailabilityCheck();

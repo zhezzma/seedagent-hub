@@ -61,6 +61,7 @@ vi.mock("@/extensions/scheduler/tasks-doc.js", async (importOriginal) => {
     };
 });
 
+import type { EntryRecord } from "@earendil-works/pi-durable";
 import type { ExtensionContext } from "@seedagent/sdk";
 import { getSchedulerContext, setSchedulerContext } from "@/extensions/scheduler/ctx.js";
 import { taskLogger } from "@/extensions/scheduler/task-logger.js";
@@ -218,7 +219,7 @@ describe("scheduler cronTz：TaskScheduler 本体", () => {
         const prompt = vi.fn(async () => ({sessionId:"agent-1-1",submission:{status:"done"},answerText:"synthetic"}));
         const reset = vi.fn(() => new Promise<void>(resolve=>{release=resolve;}));
         Object.assign(ctx.host,{contracts:{getInteractiveTools:async()=>({})}});
-        Object.assign(ctx.sessions,{info:vi.fn(async()=>({id:"agent-1-1",agentId:"agent-1"})),ensure:vi.fn(async()=>({snapshot:()=>({busy:false})})),withDockedBranchDocs:async(_id:string,cb:Function)=>cb({},1),branchEntries:async()=>[],isInteractiveHang:()=>false,reset:vi.fn(async()=>{throw Error("Unsafe reset");}),
+        Object.assign(ctx.sessions,{info:vi.fn(async()=>({id:"agent-1-1",agentId:"agent-1"})),ensure:vi.fn(async()=>({snapshot:()=>({busy:false})})),withDockedBranchDocs:async(_id:string,cb:Function)=>cb({},1),branchEntries:async()=>[],branchDisplayEntries:async()=>[],isInteractiveHang:()=>false,reset:vi.fn(async()=>{throw Error("Unsafe reset");}),
             resetScheduledInput:async(_sid:string,identity:import("@seedagent/sdk").ScheduledInputIdentity,guard?:()=>boolean)=>{
                 if(guard&&!guard())throw Error("Authorization withdrawn");
                 await reset();return {...identity,expectedHeadMarkerId:2,expectedTailEntryId:2};
@@ -238,6 +239,84 @@ describe("scheduler cronTz：TaskScheduler 本体", () => {
             expect(active).toBe(0);
             expect(prompt).toHaveBeenCalledTimes(1);
             expect(t.enabled).toBe(false);
+        } finally { await scheduler.flushAndDispose(); log.mockRestore(); }
+    });
+
+    it("refuses to reset when the display history has an unanswered card even if the context has none", async () => {
+        const ctx = getSchedulerContext();
+        const prompt = vi.fn(async () => ({sessionId:"agent-1-1",submission:{status:"done"},answerText:"synthetic"}));
+        const reset = vi.fn();
+        const card = { id: 1, conversationId: 1, kind: "question:panel" } as unknown as EntryRecord;
+        const hasPendingInteraction = vi.fn((branchId: number, entries: readonly EntryRecord[]) => entries.some(entry => entry.conversationId === branchId));
+        Object.assign(ctx.host,{contracts:{getInteractiveTools:async()=>({})}});
+        Object.assign(ctx.sessions,{info:vi.fn(async()=>({id:"agent-1-1",agentId:"agent-1"})),ensure:vi.fn(async()=>({snapshot:()=>({busy:false})})),withDockedBranchDocs:async(_id:string,cb:Function)=>cb({},1),branchEntries:async()=>[],
+            branchDisplayEntries:async()=>[card],
+            isInteractiveHang:()=>false,hasPendingInteraction,reset,
+            resetScheduledInput:async(_sid:string,identity:import("@seedagent/sdk").ScheduledInputIdentity)=>({...identity,expectedHeadMarkerId:2,expectedTailEntryId:2}),...scheduledInputFixture(prompt as any)});
+        const log = vi.spyOn(taskLogger,"log").mockImplementation(()=>{});
+        const scheduler = new TaskScheduler();
+        try {
+            readAllTasks.mockResolvedValue([]);
+            await scheduler.ready();
+            const t = scheduler.add(taskInput({scheduleKind:"at",scheduleAt:new Date(Date.now()-60_000).toISOString(),executionTarget:{type:"existingSession",sessionId:"agent-1-1"}}) as CreateCronJobRequest);
+            await expect(scheduler.executeTask(t.id)).rejects.toThrow("待回答");
+            // The card survives: neither the destructive reset nor the scheduled prompt runs.
+            expect(reset).not.toHaveBeenCalled();
+            expect(prompt).not.toHaveBeenCalled();
+            expect(hasPendingInteraction).toHaveBeenCalledWith(1, [card]);
+        } finally { await scheduler.flushAndDispose(); log.mockRestore(); }
+    });
+
+    it("does not let a card inherited from a fork ancestor block the reset", async () => {
+        const ctx = getSchedulerContext();
+        const prompt = vi.fn(async () => ({sessionId:"agent-1-1",submission:{status:"done"},answerText:"synthetic"}));
+        const reset = vi.fn();
+        const inheritedCard = { id: 1, conversationId: 2, kind: "question:panel" } as unknown as EntryRecord;
+        const isInteractiveHang = vi.fn((_entries, _tools, options) => options?.branchId !== 1);
+        const hasPendingInteraction = vi.fn((branchId: number, entries: readonly EntryRecord[]) => entries.some(entry => entry.conversationId === branchId));
+        const resetScheduledInput = vi.fn(async(_sid:string,identity:import("@seedagent/sdk").ScheduledInputIdentity)=>({...identity,expectedHeadMarkerId:2,expectedTailEntryId:2}));
+        Object.assign(ctx.host,{contracts:{getInteractiveTools:async()=>({})}});
+        Object.assign(ctx.sessions,{info:vi.fn(async()=>({id:"agent-1-1",agentId:"agent-1"})),ensure:vi.fn(async()=>({snapshot:()=>({busy:false})})),withDockedBranchDocs:async(_id:string,cb:Function)=>cb({},1),branchEntries:async()=>[inheritedCard],
+            branchDisplayEntries:async()=>[inheritedCard],
+            isInteractiveHang,hasPendingInteraction,reset,resetScheduledInput,
+            ...scheduledInputFixture(prompt as any)});
+        const log = vi.spyOn(taskLogger,"log").mockImplementation(()=>{});
+        const scheduler = new TaskScheduler();
+        try {
+            readAllTasks.mockResolvedValue([]);
+            await scheduler.ready();
+            const t = scheduler.add(taskInput({scheduleKind:"at",scheduleAt:new Date(Date.now()-60_000).toISOString(),executionTarget:{type:"existingSession",sessionId:"agent-1-1"}}) as CreateCronJobRequest);
+            await scheduler.executeTask(t.id);
+            // The inherited card is not answerable on this branch: the native reset and prompt proceed.
+            expect(isInteractiveHang).toHaveBeenCalledWith([inheritedCard], expect.any(Set), { branchId: 1 });
+            expect(hasPendingInteraction).toHaveBeenCalledWith(1, [inheritedCard]);
+            expect(reset).not.toHaveBeenCalled();
+            expect(resetScheduledInput).toHaveBeenCalledTimes(1);
+            expect(prompt).toHaveBeenCalledTimes(1);
+        } finally { await scheduler.flushAndDispose(); log.mockRestore(); }
+    });
+
+    it("skips the pending-interaction check when newBranchEachRun is false", async () => {
+        const ctx = getSchedulerContext();
+        const prompt = vi.fn(async () => ({sessionId:"agent-1-1",submission:{status:"done"},answerText:"synthetic"}));
+        const resetScheduledInput = vi.fn();
+        const branchDisplayEntries = vi.fn(async()=>[{ id: 1, conversationId: 1, kind: "question:panel" } as unknown as EntryRecord]);
+        const hasPendingInteraction = vi.fn(()=>true);
+        Object.assign(ctx.host,{contracts:{getInteractiveTools:async()=>({})}});
+        Object.assign(ctx.sessions,{info:vi.fn(async()=>({id:"agent-1-1",agentId:"agent-1"})),ensure:vi.fn(async()=>({snapshot:()=>({busy:false})})),withDockedBranchDocs:async(_id:string,cb:Function)=>cb({},1),branchEntries:async()=>[],
+            branchDisplayEntries,isInteractiveHang:()=>false,hasPendingInteraction,resetScheduledInput,
+            ...scheduledInputFixture(prompt as any)});
+        const log = vi.spyOn(taskLogger,"log").mockImplementation(()=>{});
+        const scheduler = new TaskScheduler();
+        try {
+            readAllTasks.mockResolvedValue([]);
+            await scheduler.ready();
+            const t = scheduler.add(taskInput({scheduleKind:"at",scheduleAt:new Date(Date.now()-60_000).toISOString(),executionTarget:{type:"existingSession",sessionId:"agent-1-1"},newBranchEachRun:false}) as CreateCronJobRequest);
+            await scheduler.executeTask(t.id);
+            expect(branchDisplayEntries).not.toHaveBeenCalled();
+            expect(hasPendingInteraction).not.toHaveBeenCalled();
+            expect(resetScheduledInput).not.toHaveBeenCalled();
+            expect(prompt).toHaveBeenCalledTimes(1);
         } finally { await scheduler.flushAndDispose(); log.mockRestore(); }
     });
 
@@ -321,7 +400,7 @@ describe("scheduler cronTz：TaskScheduler 本体", () => {
                 info:vi.fn(async()=>({id:"agent-1-1",agentId:"agent-1"})),ensure:vi.fn(async()=>({snapshot:()=>({busy:false})})),
                 withDockedBranchDocs:async(_id:string,cb:Function)=>cb({},1),
                 getScheduledInputIdentity:scheduledInputFixture(async()=>{throw Error("Unexpected prompt");}).getScheduledInputIdentity,
-                branchEntries:async()=>{scheduler.disable(task.id);return [];},isInteractiveHang:()=>false,reset,resetScheduledInput:reset,
+                branchEntries:async()=>{scheduler.disable(task.id);return [];},branchDisplayEntries:async()=>[],isInteractiveHang:()=>false,reset,resetScheduledInput:reset,
             });
             await scheduler.executeTask(task.id);
             expect(reset).not.toHaveBeenCalled();
@@ -370,7 +449,7 @@ describe("scheduler cronTz：TaskScheduler 本体", () => {
             Object.assign(ctx.host,{contracts:{getInteractiveTools:async()=>({})}});
             Object.assign(ctx.sessions,{
                 info:vi.fn(async()=>({id:"agent-1-1",agentId:"agent-1"})),ensure:vi.fn(async()=>({snapshot:()=>({busy:false})})),
-                withDockedBranchDocs:async(_id:string,cb:Function)=>cb({},1),branchEntries:async()=>[],isInteractiveHang:()=>false,
+                withDockedBranchDocs:async(_id:string,cb:Function)=>cb({},1),branchEntries:async()=>[],branchDisplayEntries:async()=>[],isInteractiveHang:()=>false,
                 reset:ordinaryReset,resetScheduledInput,...scheduledInputFixture(prompt as any),
             });
             await expect(scheduler.executeTask(task.id)).rejects.toThrow("Session is currently busy");

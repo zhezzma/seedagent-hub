@@ -227,6 +227,7 @@ export const activate = definePlugin((ctx: ExtensionContext): ExtensionActivatio
         commands,
         contributions: {
             displayableKinds: [PERMISSION_BLOCK_KIND],
+            eventNames: ["ext.permission_state"],
         },
         hooks: {
             "session.delete": ({ sessionId }) => cleanupPermissionSession(sessionId),

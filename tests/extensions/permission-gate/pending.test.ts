@@ -2,12 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionApprovals } from "@/extensions/permission-gate/policy.js";
 import { RESULT_ALLOWED_ONCE, RESULT_ALLOWED_SESSION, RESULT_DENIED, RESULT_STALE } from "@/extensions/permission-gate/render.js";
 import {
-    MAX_SETTLED_ENTRIES, RESULT_ABORTED, awaitPermissionDecision, cleanupPermissionSession,
+    MAX_SETTLED_ENTRIES, RESULT_ABORTED, awaitPermissionDecision, cancelPermissionRequest, cleanupPermissionSession,
     configurePermissionPending, disposePermissionPending, handlePermissionSubmit, pendingCountForTest, permissionStatus,
 } from "@/extensions/permission-gate/pending.js";
 import { createPermissionRequestRoutes } from "@/extensions/permission-gate/server-routes.js";
 
 const withAgentDocsMock = vi.fn();
+const broadcast = vi.fn();
 let available = true;
 const approve = { agentId: "sess", rootConversationId: 42 as never, keys: ["execute:fixture"] };
 const submit = (id: string, decision: Parameters<typeof handlePermissionSubmit>[2], note?: string, session = "sess-1") =>
@@ -28,8 +29,9 @@ function fakeDocs(initialApprovals: string[] = []) {
 beforeEach(() => {
     available = true;
     withAgentDocsMock.mockReset();
+    broadcast.mockReset();
     fakeDocs(["delete:old"]);
-    configurePermissionPending({ sessions: { withAgentDocs: withAgentDocsMock } as never, log: { warn: vi.fn() } as never }, () => available);
+    configurePermissionPending({ sessions: { withAgentDocs: withAgentDocsMock } as never, log: { warn: vi.fn() } as never, events: { broadcast } }, () => available);
 });
 afterEach(() => { disposePermissionPending(); vi.useRealTimers(); });
 
@@ -70,6 +72,26 @@ describe("permission pending and submit", () => {
         expect((await submit("cancel", "cancel")).result).toBe(RESULT_ABORTED);
         await expect(pending).resolves.toEqual({ kind: "aborted" });
         expect(withAgentDocsMock).not.toHaveBeenCalled();
+    });
+    it("broadcasts permission state with refreshMessages after each settlement path", async () => {
+        const allowed = awaitPermissionDecision("b1", "sess-1", approve);
+        await submit("b1", "allow-once");
+        await allowed;
+        expect(broadcast).toHaveBeenLastCalledWith({ sessionId: "sess-1", event: "ext.permission_state", refreshMessages: "always", data: { id: "b1" } });
+        const cancelled = awaitPermissionDecision("b2", "sess-1", approve);
+        cancelPermissionRequest("sess-1", "b2");
+        await cancelled;
+        expect(broadcast).toHaveBeenLastCalledWith({ sessionId: "sess-1", event: "ext.permission_state", refreshMessages: "always", data: { id: "b2" } });
+        const deleted = awaitPermissionDecision("b3", "sess-1", approve);
+        cleanupPermissionSession("sess-1");
+        await deleted;
+        expect(broadcast).toHaveBeenLastCalledWith({ sessionId: "sess-1", event: "ext.permission_state", refreshMessages: "always", data: { id: "b3" } });
+    });
+    it("broadcasts permission state when handlePermissionSubmit cancels", async () => {
+        const cancelled = awaitPermissionDecision("b4", "sess-1", approve);
+        await submit("b4", "cancel");
+        await cancelled;
+        expect(broadcast).toHaveBeenLastCalledWith({ sessionId: "sess-1", event: "ext.permission_state", refreshMessages: "always", data: { id: "b4" } });
     });
     it("missing, invalid and wrong-session requests cannot settle real pending entries", async () => {
         const pending = awaitPermissionDecision("real", "sess-1", approve);
@@ -187,12 +209,16 @@ describe("permission pending and submit", () => {
         const app = createPermissionRequestRoutes();
         const pending = awaitPermissionDecision("req", "sess-1", approve);
         const url = "/sessions/sess-1/permissions/req";
+        const list = async (session: string) => (await (await app.request(`/sessions/${session}/interactions`)).json()).payload.pending;
+        expect(await list("sess-1")).toEqual(["req"]);
+        expect(await list("sess-2")).toEqual([]);
         const post = (path:string, decision: unknown) => app.request(path, {method:"POST",headers:{"Content-Type":"application/json"}, body:JSON.stringify({decision})});
         expect((await post(url, "invalid")).status).toBe(400);
         const wrong = await post("/sessions/sess-2/permissions/req","allow-session");
         expect((await wrong.json()).payload).toEqual({pending:false,settling:false,result:RESULT_STALE});
         expect((await (await app.request(url)).json()).payload.pending).toBe(true);
         expect((await post(url,"deny")).status).toBe(200);
+        expect(await list("sess-1")).toEqual([]);
         await expect(pending).resolves.toEqual({kind:"deny"});
     });
 });

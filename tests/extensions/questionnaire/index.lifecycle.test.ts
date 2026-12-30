@@ -1,49 +1,8 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { createRegistry, type ToolExecutionApi } from "@earendil-works/pi-durable";
-import type { Context } from "@earendil-works/chord/context";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
-import { Hono } from "hono";
+import { describe, expect, it } from "vitest";
 import { activate } from "@/extensions/questionnaire/index.js";
-import { createMockExtensionContext } from "../../helpers/mock-ctx.js";
+import { panelFixture } from "../../helpers/interaction-fixture.js";
 
-const roots:string[]=[];
-afterEach(()=>{for(const root of roots.splice(0))rmSync(root,{recursive:true,force:true});});
-
-function setup() {
-    const root=mkdtempSync(join(tmpdir(),"questionnaire-panel-test-"));roots.push(root);
-    mkdirSync(join(root,"ui"));writeFileSync(join(root,"ui","panel.mjs"),"fixture");
-    let disabled=false,view=true,branch=7;
-    const steer=vi.fn(async(_sessionId:string,_text:string,_opts:{requestId?:string})=>{}),ensure=vi.fn(async()=>({})),warn=vi.fn();
-    const entries:{kind:string;data:any}[]=[];
-    const harness={conversation:async()=>({entries:async()=>({items:[...entries].reverse()})})};
-    let beforeAdmission: (()=>void) | undefined;
-    const guardedSteer=vi.fn(async (sessionId:string,text:string,opts:{requestId?:string;beforeSubmit?:(h:any,b:any)=>Promise<void>})=>{
-        beforeAdmission?.();beforeAdmission=undefined;
-        await opts.beforeSubmit?.(harness,branch);
-        return steer(sessionId,text,{requestId:opts.requestId});
-    });
-    const ctx=createMockExtensionContext({id:"questionnaire",dataRoot:root,overrides:{
-        onDispose:()=>()=>{},
-        agents:{isExtensionDisabled:()=>disabled,getExtensionCatalogGlobal:()=>view?[{id:"questionnaire",dirPath:root,views:[{slot:"message-block",match:{customTypes:["questionnaire:panel"]},entry:"ui/panel.mjs"}]}]:[]},
-        log:{warn},sessions:{readAgentId:async()=>"agent",resolveSessionScopeId:async()=>7,exists:async(s:string)=>s==="agent-7",withDockedBranchDocs:async(_id:string,fn:Function)=>fn(harness,branch),ensure,steer:guardedSteer,
-            postCustomEntry:async(_agent:string,_branch:number,kind:string,data:unknown)=>{entries.push({kind,data});}},
-        events:{broadcast:vi.fn()},
-    }});
-    function instance(){
-        const activation=activate(ctx),registry=createRegistry();registry.install(activation.extension);
-        const app=new Hono();activation.server?.mountRoutes?.(app,"/");
-        const tool=registry.snapshot().tools().map(x=>x.tool).find(t=>t.name==="show_questionnaire")!;
-        const call=(args:unknown,fail=false)=>tool.execute(args as never,{
-            conversationId:7,taskId:1,callId:"show",
-            commit:async(fn:Function)=>{if(fail)throw Error("append failed");return fn({appendEntry:async(_id:unknown,row:any)=>{entries.push(row);return {id:entries.length}}})}
-        } as unknown as ToolExecutionApi,{} as Context);
-        const req=(id:string,body?:unknown,auth=true,session="agent-7")=>app.request(`/panels/${id}?sessionId=${session}`,{method:body===undefined?"GET":"POST",headers:{"Content-Type":"application/json",...(auth?{Authorization:"Bearer test-token"}:{})},body:body===undefined?undefined:JSON.stringify(body)});
-        return {activation,call,req};
-    }
-    return {...instance(),instance,entries,steer,guardedSteer,ensure,warn,disable:()=>disabled=true,hideView:()=>view=false,changeBranch:()=>branch=8,beforeAdmission:(fn:()=>void)=>beforeAdmission=fn};
-}
+const setup=()=>panelFixture("questionnaire","show_questionnaire",activate);
 const questions=[
     {id:"q1",type:"single",text:"Single",options:[{label:"A",value:"a"}]},
     {id:"q2",type:"multi",text:"Multi",options:[{label:"A",value:"a"},{label:"B"}]},
@@ -69,39 +28,97 @@ describe("questionnaire message-block lifecycle",()=>{
         expect((await f.req(id,{answers})).status).toBe(200);
         expect((await f.req(id,{answers})).status).toBe(200);
         expect(f.steer).toHaveBeenCalledTimes(1);
-        expect(f.steer).toHaveBeenCalledWith("agent-7",expect.stringContaining(JSON.stringify({answers})),{requestId:`questionnaire:${id}`});
+        expect(f.steer).toHaveBeenCalledWith("agent-7",expect.stringContaining(`"panelId":"${id}","title":"Quiz"`),{requestId:`questionnaire:${id}`});
     });
     it("grades one original panel in place and reads completed status after new activation from history",async()=>{
         const f=setup();await f.call(fresh);const id=f.entries[0].data.id;
-        await f.req(id,{answers});const res=await f.call(graded);
+        await f.req(id,{answers});const res=await f.call({...graded,panelId:id});
         expect(res.control).toBeUndefined();expect(res.details).toMatchObject({graded:true});
         expect(f.entries.filter(e=>e.kind==="questionnaire:panel")).toHaveLength(1);
         expect(f.entries.filter(e=>e.kind==="questionnaire:graded")[0].data.id).toBe(id);
         const reloaded=f.instance(),status=(await (await reloaded.req(id)).json()).payload;
         expect(status).toMatchObject({state:"graded",answers,grade:{summaryText:"All correct"}});
-        expect((await reloaded.req(id,{answers})).status).toBe(410);
+        expect((await reloaded.req(id,{answers})).status).toBe(200);expect(f.steer).toHaveBeenCalledTimes(1);
     });
-    it("refuses grade before submission, stale branch or replaced/deleted card",async()=>{
+    it("refuses grade before submission or on stale branches or deleted cards",async()=>{
         const f=setup();await f.call(fresh);const old=f.entries[0].data.id;
-        expect((await f.call(graded)).details).toMatchObject({graded:false});
+        expect((await f.call({...graded,panelId:old})).details).toMatchObject({graded:false});
         await f.call(fresh);const id=f.entries[1].data.id;
-        expect((await f.req(old,{answers})).status).toBe(410);
+        expect(await f.pending()).toEqual([id,old]);
         f.changeBranch();expect((await f.req(id,{answers})).status).toBe(410);
-        await f.activation.hooks?.["session.delete"]?.({sessionId:"agent-7"} as never);
+        f.deleteSession();
         expect((await f.req(id,{answers})).status).toBe(410);
         await f.call(fresh);const third=f.entries[2].data.id;f.disable();expect((await f.req(third,{answers})).status).toBe(410);
         expect(f.steer).not.toHaveBeenCalled();
     });
-    it("rejects submissions to older cards after an ordinary input or reset",async()=>{
+    it("keeps interrupted cards available after reactivation, including older pages, and rejects reset",async()=>{
         const f=setup();await f.call(fresh);const id=f.entries[0].data.id;
-        f.entries.push({kind:"pi.user",data:{}});
+        for(let n=0;n<130;n++)f.entries.push({kind:"pi.user",data:{}});
+        f.entries.push({kind:"seed.message",data:{role:"user",hostMedia:{body:"image"}}},{kind:"subagents:report",data:{}});
+        const reloaded=f.instance();
+        expect(await reloaded.pending()).toEqual([id]);
+        expect((await reloaded.req(id,{answers})).status).toBe(200);
+        expect(f.guardedSteer.mock.calls[0][2].replyTo).toMatchObject({entryId:"1",quote:"Quiz"});
+        expect((await f.instance().status(id)).state).toBe("submitted");
+        f.entries.push({kind:"pi.reset",data:{}});
         expect((await f.req(id,{answers})).status).toBe(410);
-        f.entries.pop();f.entries.push({kind:"seed.message",data:{role:"user",content:[{type:"image",url:"/fixture.png"}],hostMedia:{body:"",images:[{url:"/fixture.png",mimeType:"image/png"}],attachments:[]}}});
-        expect((await f.req(id,{answers})).status).toBe(410);
-        f.entries.pop();f.entries.push({kind:"pi.reset",data:{}});
-        expect((await f.req(id,{answers})).status).toBe(410);
+        expect(await f.pending()).toEqual([]);
+    });
+    it("admits intervening messages but rechecks reset and branch under admission",async()=>{
+        const f=setup();await f.call(fresh);const id=f.entries[0].data.id;
+        f.beforeAdmission(()=>f.entries.push({kind:"seed.message",data:{role:"user",hostMedia:{body:"image"}}}));
+        expect((await f.req(id,{answers})).status).toBe(200);
+        await f.call(fresh);const next=f.entries.at(-1)!.data.id;
+        f.beforeAdmission(()=>f.entries.push({kind:"pi.reset",data:{}}));
+        expect((await f.req(next,{answers})).status).toBe(410);
+        f.entries.pop();f.beforeAdmission(f.changeBranch);
+        expect((await f.req(next,{answers})).status).toBe(410);
+        expect(f.guardedSteer).toHaveBeenCalledTimes(3);expect(f.steer).toHaveBeenCalledTimes(1);
+    });
+    it("closes or revokes only the specified pending panel without steering",async()=>{
+        const f=setup();await f.call(fresh);await f.call(fresh);
+        const [a,b]=f.entries.map(e=>e.data.id);
+        expect((await f.req(a,{action:"close"})).status).toBe(200);
+        expect(await f.pending()).toEqual([b]);
+        expect((await f.call({revokePanelId:b})).details).toMatchObject({revoked:true});
+        expect((await f.instance().status(a)).state).toBe("closed");
+        expect((await f.instance().status(b)).state).toBe("revoked");
+        expect((await f.req(b,{answers})).status).toBe(410);
         expect(f.steer).not.toHaveBeenCalled();
-        expect(f.guardedSteer).not.toHaveBeenCalled();
+    });
+    it("does not lose a card when an accepted steer is aborted before placement",async()=>{
+        const f=setup();await f.call(fresh);const id=f.entries[0].data.id;
+        f.queue(true);await f.req(id,{answers});
+        expect((await f.status(id)).state).toBe("queued");expect(await f.pending()).toEqual([]);
+        const receipt=[...f.receipts.values()][0];receipt.status="unanswered";
+        f.queue(false);expect(await f.pending()).toEqual([id]);
+        const reload=f.instance();await reload.req(id,{answers});
+        expect((await reload.status(id)).state).toBe("submitted");
+        expect(f.receipts.size).toBe(2);
+    });
+    it("retains legacy receipts and grades but never reopens unverifiable pre-upgrade panels",async()=>{
+        const f=setup();
+        const legacy = { ...fresh, id:"legacy", sessionId:"agent-7" };
+        f.entries.push({kind:"questionnaire:panel",data:legacy});
+        expect((await f.status(legacy.id)).state).toBe("unavailable");
+        expect((await f.req(legacy.id,{answers})).status).toBe(410);
+        f.entries.push({kind:"questionnaire:submitted",data:{id:legacy.id,answers}});
+        expect(await f.status(legacy.id)).toMatchObject({state:"submitted",answers});
+        f.entries.push({kind:"questionnaire:graded",data:{id:legacy.id,answers,grade:graded}});
+        expect(await f.instance().status(legacy.id)).toMatchObject({state:"graded",answers,grade:graded});
+        expect(await f.pending()).toEqual([]);
+    });
+    it("grades two identical questionnaires out of order by exact ID, never by latest",async()=>{
+        const f=setup();await f.call(fresh);await f.call(fresh);
+        const [a,b]=f.entries.map(e=>e.data.id);
+        await f.req(b,{answers});await f.req(a,{answers:{...answers,q4:"older"}});
+        const reload=f.instance();
+        expect((await reload.call(graded)).details).toMatchObject({graded:false});
+        expect((await reload.call({...graded,panelId:b,title:"wrong"})).details).toMatchObject({graded:false});
+        expect((await reload.call({...graded,panelId:b})).details).toMatchObject({graded:true});
+        expect(await reload.status(a)).toMatchObject({state:"submitted",answers:{q4:"older"}});
+        expect(await reload.status(b)).toMatchObject({state:"graded",answers:{q4:"fill"}});
+        expect((await reload.call({...graded,panelId:a})).details).toMatchObject({graded:true});
     });
     it("does not terminate when view or append unavailable, rejects malformed question IDs and duplicate IDs",async()=>{
         const f=setup();
@@ -109,16 +126,6 @@ describe("questionnaire message-block lifecycle",()=>{
         expect((await f.call({...fresh,questions:[{...questions[0],id:"__proto__"}]})).control).toBeUndefined();
         expect((await f.call(fresh,true)).control).toBeUndefined();
         f.hideView();expect((await f.call(fresh)).control).toBeUndefined();
-    });
-    it("rejects a branch switch or user-media input at the admission boundary",async()=>{
-        const f=setup();await f.call(fresh);const id=f.entries[0].data.id;
-        f.beforeAdmission(()=>f.entries.push({kind:"seed.message",data:{role:"user",hostMedia:{body:"",images:[{url:"/fixture.png",mimeType:"image/png"}],attachments:[]}}}));
-        expect((await f.req(id,{answers})).status).toBe(410);
-        expect(f.guardedSteer).toHaveBeenCalledTimes(1);
-        f.entries.pop();f.beforeAdmission(f.changeBranch);
-        expect((await f.req(id,{answers})).status).toBe(410);
-        expect(f.steer).not.toHaveBeenCalled();
-        expect(f.guardedSteer).toHaveBeenCalledTimes(2);
     });
     it("does not admit concurrent submissions",async()=>{
         const f=setup();await f.call(fresh);const id=f.entries[0].data.id;
@@ -128,12 +135,40 @@ describe("questionnaire message-block lifecycle",()=>{
         expect((await f.req(id,{answers})).status).toBe(409);
         release.resolve();expect((await first).status).toBe(200);expect(f.steer).toHaveBeenCalledTimes(1);
     });
-    it("retries the same idempotent request without allowing answer substitution after uncertain failure",async()=>{
+    it("replays a placed request id and returns the current state without a second delivery",async()=>{
         const f=setup();await f.call(fresh);const id=f.entries[0].data.id;
         f.steer.mockRejectedValueOnce(Error("failure"));
         expect((await f.req(id,{answers})).status).toBe(500);
-        expect((await f.req(id,{answers:{...answers,q4:"changed"}})).status).toBe(409);
         expect((await f.req(id,{answers})).status).toBe(200);
-        expect(f.steer.mock.calls[0]).toEqual(f.steer.mock.calls[1]);
+        // 原生按 requestId 幂等：已投递后重放不同答案不产生第二次投递，返回当前状态。
+        expect((await f.req(id,{answers:{...answers,q4:"changed"}})).status).toBe(200);
+        expect(f.steer).toHaveBeenCalledTimes(2);
+        expect((await (await f.req(id,{answers:{...answers,q4:"changed"}})).json()).payload).toMatchObject({state:"submitted",answers});
+    });
+    it("refuses a new card on a host without quoted-reply support but keeps reading, grading and revoking existing cards",async()=>{
+        const f=setup();await f.call(fresh);const submitted=f.entries[0].data.id;
+        await f.req(submitted,{answers});
+        await f.call(fresh);const pending=f.entries.filter(e=>e.kind==="questionnaire:panel")[1]!.data.id;
+        f.legacyHost();
+        const res=await f.call(fresh);
+        expect(res.control).toBeUndefined();expect(res.details).toMatchObject({queued:false});
+        expect(f.entries.filter(e=>e.kind==="questionnaire:panel")).toHaveLength(2);
+        expect((await f.status(submitted)).state).toBe("submitted");
+        expect((await f.call({...graded,panelId:submitted})).details).toMatchObject({graded:true});
+        expect((await f.status(submitted)).state).toBe("graded");
+        expect((await f.status(pending)).state).toBe("pending");
+        expect((await f.req(pending,{answers})).status).toBe(501);
+        expect((await f.call({revokePanelId:pending})).details).toMatchObject({revoked:true});
+    });
+    it("reads its own legacy submitted/graded entries through the extension hook and grades in place",async()=>{
+        const f=setup();
+        const legacy={...fresh,id:"legacy",sessionId:"agent-7"};
+        f.entries.push({kind:"questionnaire:panel",data:legacy});
+        f.entries.push({kind:"questionnaire:submitted",data:{id:"legacy",answers}});
+        expect(await f.status("legacy")).toMatchObject({state:"submitted",answers});
+        f.entries.push({kind:"questionnaire:graded",data:{id:"legacy",answers,grade:graded}});
+        expect(await f.instance().status("legacy")).toMatchObject({state:"graded",answers,grade:graded});
+        expect((await f.call({...graded,panelId:"legacy"})).details).toMatchObject({graded:true});
+        expect(f.entries.filter(e=>e.kind==="questionnaire:graded").at(-1)?.data.id).toBe("legacy");
     });
 });
