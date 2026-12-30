@@ -1,10 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { appendPosts, partitionRefresh, reloadPostRange } from "../../../src/extensions/feed/ui-src/paging.js";
+import { appendPosts, approachingFeedEnd, partitionRefresh, reloadPostRange } from "../../../src/extensions/feed/ui-src/paging.js";
 import type { FeedPost } from "../../../src/extensions/feed/ui-src/api.js";
 
 const post=(n:number,favorite=true):FeedPost=>({ kind:"observation",id:String(n).padStart(4,"0"), collectedAt:n, title:"Test", summary:"Test",
     reason:"Test", source:"Test", url:"https://example.org", publishedAt:null, dateOnly:false, favorite });
 const descending=(from:number,to:number)=>Array.from({length:from-to+1},(_,i)=>post(from-i));
+
+it("prefetches only while moving down near the bottom of the Feed scroll container",()=>{
+    const container={scrollHeight:2000,clientHeight:700,scrollTop:1000};
+    expect(approachingFeedEnd(container,950)).toBe(true);
+    expect(approachingFeedEnd({...container,scrollTop:999},950)).toBe(false);
+    expect(approachingFeedEnd(container,1000)).toBe(false);
+    expect(approachingFeedEnd(container,1100)).toBe(false);
+    expect(approachingFeedEnd({...container,scrollHeight:700,scrollTop:0},-30)).toBe(false);
+    expect(approachingFeedEnd({...container,scrollTop:1900,clientHeight:0},1100)).toBe(false);
+});
 
 describe("Feed authoritative refresh",()=>{
     it("re-fetches old pages after a deletion and retains new pending rows without stale posts",async()=>{

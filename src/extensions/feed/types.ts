@@ -103,6 +103,7 @@ export interface FeedPost {
     dateOnly: boolean;
     collectedAt: number;
     favorite: boolean;
+    tags?: string[];
     images?: { credit?: string }[];
 }
 export interface FeedCandidate {
@@ -118,6 +119,7 @@ export interface FeedCandidate {
     kind: FeedKind;
     sourceItemId?: string;
     proof: { quote: string }[];
+    tags?: string[];
     /** Chosen by the research Agent in its session; downloaded in order by the feed. */
     imageUrls?: string[];
 }

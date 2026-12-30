@@ -273,7 +273,7 @@ export class FeedStore {
                 const images = stored.map(({ credit }) => ({ ...(credit ? { credit } : {}) }));
                 const post: FeedPost = { id: postId, kind:c.kind, title: c.title, summary: c.summary, reason: c.reason, url: c.url,
                     source: c.source, publishedAt: c.publishedAt, dateOnly:c.dateOnly, collectedAt: now, favorite: false,
-                    ...(images.length ? { images } : {}) };
+                    ...(c.tags?.length ? { tags: c.tags } : {}), ...(images.length ? { images } : {}) };
                 this.db.prepare("INSERT INTO posts(id,run_id,collected,url,event_key,revision,fingerprint,data) VALUES(?,?,?,?,?,?,?,?)")
                     .run(post.id, id, now, c.canonicalUrl,c.eventKey,c.eventRevision,c.fingerprint,json(post));
                 stored.forEach((image, position) => this.db.prepare("INSERT INTO post_images_multi(post_id,position,source_url,content_type,bytes) VALUES(?,?,?,?,?)")

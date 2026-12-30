@@ -2,6 +2,10 @@ import type { FeedPost, PostPage } from "./api";
 
 const PAGE_SIZE=20;
 
+export function approachingFeedEnd(el: Pick<HTMLElement,"scrollTop"|"scrollHeight"|"clientHeight">, previousTop:number):boolean {
+    return el.scrollTop>Math.max(0,previousTop) && el.clientHeight>0 && el.scrollHeight-el.clientHeight-el.scrollTop<=300;
+}
+
 // Same ordering as the server: latest collection time, then stable ID.
 function newer(a:FeedPost,b:FeedPost):boolean{
     return a.collectedAt>b.collectedAt||(a.collectedAt===b.collectedAt&&a.id>b.id);

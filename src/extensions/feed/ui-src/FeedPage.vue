@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 import { ArrowPathIcon, AdjustmentsHorizontalIcon, HeartIcon, ChatBubbleOvalLeftIcon, InformationCircleIcon as InformationCircleOutlineIcon, XMarkIcon, ChevronDownIcon, EllipsisHorizontalIcon, ArrowTopRightOnSquareIcon } from "@heroicons/vue/24/outline";
 import { InformationCircleIcon as InformationCircleSolidIcon, HeartIcon as HeartSolidIcon } from "@heroicons/vue/24/solid";
-import { useHostContext } from "@seedagent/sdk/ui";
+import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
+import { useFeedTags } from "./tags";
 import FeedImage from "./FeedImage.vue";
 import { presentPosts } from "./presentation";
-import { appendPosts, reloadPostRange, partitionRefresh } from "./paging";
+import { appendPosts, approachingFeedEnd, reloadPostRange, partitionRefresh } from "./paging";
 import { EVENT, get, put, post, del, publicationDate, relativeTime, safeHttps, researchConfirm, canResearch, type FeedChanged, type FeedStatus, type FeedPost, type PostPage } from "./api";
 const props=defineProps<{routeActive?:boolean;headerTarget?:string}>();
 const ctx=useHostContext(),gateway=ctx.api.getBaseUrl();
@@ -20,9 +21,9 @@ const canManage=computed(()=>status.value?.canManage===true);
 const currentRun=computed(()=>status.value?.activeRun??null);
 const canUpdate=computed(()=>canManage.value&&!busy.value&&!currentRun.value&&Number.isSafeInteger(status.value?.settingsVersion)&&canResearch(status.value));
 const headerReady=computed(()=>Boolean(props.headerTarget&&ctx.ui.hasHeaderSlot()));
-const theme=ref(ctx.env.get().theme);
+const env=ref(ctx.env.get());
+const t=(zh:string,en:string)=>pickLocaleText(env.value.locale,{zh,en});
 const expanded=ref(new Set<string>()),infoOpen=ref(new Set<string>()),menuFor=ref<string|null>(null);
-const entries=computed(()=>presentPosts(posts.value,expanded.value));
 function toggleSummary(id:string){
     if(expanded.value.has(id))expanded.value.delete(id);
     else expanded.value.add(id);
@@ -39,26 +40,74 @@ const current=()=>!disposed&&active.value&&ctx.api.getBaseUrl()===gateway;
 const scrollKey="feed.scroll-top";
 function rememberScroll(){if(reading.value.retainPosition&&scroller.value)ctx.shared.set(scrollKey,scroller.value.scrollTop);else ctx.shared.delete(scrollKey);}
 const readingKey="seedcode.feed.reading.v1";
-interface Reading {fontSize:"small"|"normal"|"large";spacing:"normal"|"tight";pictures:boolean;retainPosition:boolean}
-const defaults:Reading={fontSize:"normal",spacing:"normal",pictures:true,retainPosition:true};
+interface Reading {fontSize:"small"|"normal"|"large";spacing:"normal"|"tight";pictures:boolean;showTags:boolean;retainPosition:boolean}
+const defaults:Reading={fontSize:"normal",spacing:"normal",pictures:true,showTags:true,retainPosition:true};
 function readReading():Reading{
-    try{const r=JSON.parse(localStorage.getItem(readingKey)??"null");return {fontSize:["small","normal","large"].includes(r?.fontSize)?r.fontSize:defaults.fontSize,spacing:r?.spacing==="tight"?"tight":"normal",pictures:typeof r?.pictures==="boolean"?r.pictures:true,retainPosition:typeof r?.retainPosition==="boolean"?r.retainPosition:true};}catch{return {...defaults};}
+    try{
+        const r=JSON.parse(localStorage.getItem(readingKey)??"null");
+        return {
+            fontSize:["small","normal","large"].includes(r?.fontSize)?r.fontSize:defaults.fontSize,
+            spacing:r?.spacing==="tight"?"tight":"normal",
+            pictures:typeof r?.pictures==="boolean"?r.pictures:defaults.pictures,
+            showTags:typeof r?.showTags==="boolean"?r.showTags:defaults.showTags,
+            retainPosition:typeof r?.retainPosition==="boolean"?r.retainPosition:defaults.retainPosition,
+        };
+    }catch{return {...defaults};}
 }
 const reading=ref(readReading()),readingDraft=ref<Reading>({...reading.value});
+const {tags,selectedTag,visiblePosts,today,newestDay}=useFeedTags(posts,()=>reading.value.showTags,now,()=>status.value?.settings.timeZone);
+const moreFailed=ref(false);
+let previousTop=0,pageView=0;
+// Tag and date changes invalidate only pending appends, not an authoritative list refresh.
+watch([selectedTag,today,newestDay],()=>{pageView++;});
+const entries=computed(()=>presentPosts(visiblePosts.value,expanded.value));
+const panelId=useId(),tagBar=ref<HTMLElement>();
+const tagTabs=computed<[string,string][]>(()=>tags.value.size?[["",t("全部","All")],...tags.value]:[]);
+watch(selectedTag,()=>{
+    scroller.value?.scrollTo({top:0});
+    tagBar.value?.querySelector('[aria-selected="true"]')?.scrollIntoView({block:"nearest",inline:"nearest"});
+},{flush:"post"});
+function navigateTags(event:KeyboardEvent){
+    const tabs=tagTabs.value,count=tabs.length;
+    const index=tabs.findIndex(([key])=>key===selectedTag.value);
+    let next:number;
+    switch(event.key){
+        case "Home":next=0;break;
+        case "End":next=count-1;break;
+        case "ArrowLeft":next=(index+count-1)%count;break;
+        case "ArrowRight":next=(index+1)%count;break;
+        default:return;
+    }
+    event.preventDefault();
+    selectedTag.value=tabs[next]![0];
+    tagBar.value?.querySelectorAll("button")[next]?.focus();
+}
 function openReading(){readingDraft.value={...reading.value};readingDialog.value?.showModal();}
-function saveReading(){reading.value={...readingDraft.value};try{localStorage.setItem(readingKey,JSON.stringify(reading.value));}catch{}readingDialog.value?.close();}
+function saveReading(){
+    reading.value={...readingDraft.value};
+    try{localStorage.setItem(readingKey,JSON.stringify(reading.value));}
+    catch{ctx.ui.toast.warning(t("阅读设置仅本次生效，无法保存到此设备。","Reading settings applied for now but could not be saved on this device."));}
+    readingDialog.value?.close();
+}
 async function refreshStatus(){
     const ticket=++seq;
     try{const result=await get<FeedStatus>(ctx,"/status");if(!current()||ticket!==seq)return;status.value=result;fail.value="";return result;}
     catch{if(current()&&ticket===seq)fail.value="无法读取动态状态，请重试。";}
 }
 function query(after?:string|null){const q=new URLSearchParams({limit:"20"});if(onlySaved.value)q.set("favorite","true");if(after)q.set("before",after);return "/posts?"+q.toString();}
+function onScroll(){
+    const el=scroller.value;
+    if(!el)return;
+    const from=previousTop;
+    previousTop=el.scrollTop;
+    if(nextCursor.value&&!moreFailed.value&&!postsFail.value&&approachingFeedEnd(el,from))void loadPosts("more");
+}
 async function loadPosts(mode:"replace"|"refresh"|"more"="replace"){
-    if(mode==="more"&&(!nextCursor.value||loadingMore.value))return;
-    const ticket=++postSeq,filter=onlySaved.value;
-    const alive=()=>current()&&ticket===postSeq&&filter===onlySaved.value;
+    if(mode==="more"&&(!nextCursor.value||loadingPosts.value||loadingMore.value||!current()))return;
+    const ticket=++postSeq,filter=onlySaved.value,view=pageView;
+    const alive=()=>current()&&ticket===postSeq&&filter===onlySaved.value&&(mode!=="more"||view===pageView);
     if(mode==="more"||(mode==="refresh"&&posts.value.length))loadingMore.value=true;
-    else if(mode==="replace")loadingPosts.value=true;
+    else if(mode==="replace"){loadingPosts.value=true;moreFailed.value=false;}
     try{
         const fetchPage=(cursor:string|null)=>get<PostPage>(ctx,query(cursor));
         const previous=posts.value;
@@ -69,8 +118,11 @@ async function loadPosts(mode:"replace"|"refresh"|"more"="replace"){
             : await fetchPage(mode==="more"?nextCursor.value:null);
         if(!data||!alive())return;
         postsFail.value="";
-        if(mode==="more")posts.value=appendPosts(posts.value,data.posts);
-        else if(mode==="refresh"&&previous.length){
+        if(mode==="more"){
+            if(data.nextCursor&&(data.nextCursor===nextCursor.value||!data.posts.length))throw new Error("Invalid page continuation");
+            posts.value=appendPosts(posts.value,data.posts);
+            moreFailed.value=false;
+        }else if(mode==="refresh"&&previous.length){
             const container=scroller.value;
             const hold=(container?.scrollTop??0)>40||pendingNew.value.length>0;
             const next=partitionRefresh(data.posts,posts.value,hold);
@@ -85,8 +137,14 @@ async function loadPosts(mode:"replace"|"refresh"|"more"="replace"){
             if(!restored){restored=true;await nextTick();const y=ctx.shared.get(scrollKey);if(alive()&&reading.value.retainPosition&&typeof y==="number"&&y>=0)scroller.value?.scrollTo({top:y});}
         }
         if(alive())nextCursor.value=data.nextCursor;
-    }catch{if(alive())postsFail.value="动态暂时无法读取，请重试。";}
-    finally{if(alive()){loadingPosts.value=false;loadingMore.value=false;}}
+    }catch{
+        if(!alive())return;
+        if(mode==="more")moreFailed.value=true;
+        else postsFail.value="动态暂时无法读取，请重试。";
+    }finally{
+        // Even a discarded append must release its lock unless a newer request owns it.
+        if(current()&&ticket===postSeq){loadingPosts.value=false;loadingMore.value=false;}
+    }
 }
 // Anchor the current reading position to a surviving visible post, even when
 // inserts/deletions or the pending-new banner shift the preceding rows.
@@ -106,7 +164,7 @@ function showNew(){
     posts.value=appendPosts(pendingNew.value,posts.value);pendingNew.value=[];
     scroller.value?.scrollTo({top:0,behavior:"smooth"});
 }
-function toggleSaved(){onlySaved.value=!onlySaved.value;pendingNew.value=[];nextCursor.value=null;posts.value=[];scroller.value?.scrollTo({top:0});void loadPosts();}
+function toggleSaved(){onlySaved.value=!onlySaved.value;selectedTag.value="";pendingNew.value=[];nextCursor.value=null;posts.value=[];scroller.value?.scrollTo({top:0});void loadPosts();}
 async function invalidate(postsChanged=false){
     if(!current())return;
     if(postsChanged)void loadPosts("refresh");
@@ -117,7 +175,7 @@ async function invalidate(postsChanged=false){
     // was missed. Do not re-read pages for an ordinary settings/running update.
     if(!postsChanged&&before&&latest&&latest.publishedCount>0&&(latest.id!==previous?.id||latest.status!==previous?.status))void loadPosts("refresh");
 }
-function startTimer(){if(interval)return;interval=setInterval(()=>{now.value=Date.now();if(currentRun.value&&current())void invalidate();},2500);}
+function startTimer(){if(interval)return;now.value=Date.now();interval=setInterval(()=>{now.value=Date.now();if(currentRun.value&&current())void invalidate();},2500);}
 function stopTimer(){clearInterval(interval);interval=undefined;}
 async function runNow(){
     const s=status.value;
@@ -155,14 +213,14 @@ function initial(){void refreshStatus();void loadPosts("refresh");startTimer();}
 watch(active,async value=>{if(value){initial();if(!reading.value.retainPosition){await nextTick();scroller.value?.scrollTo({top:0});}}else{rememberScroll();stopTimer();seq++;postSeq++;readingDialog.value?.close();}});
 onMounted(()=>{
     offEvent=ctx.events.on<FeedChanged>(EVENT,event=>{if(current())void invalidate(event.postsChanged);},{replay:false});
-    offEnv=ctx.env.onChange(env=>{theme.value=env.theme;});
+    offEnv=ctx.env.onChange(value=>{env.value=value;});
     document.addEventListener("click",closeMenu);
     if(active.value)initial();
 });
 onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();offEnv?.();document.removeEventListener("click",closeMenu);readingDialog.value?.close();});
 </script>
 <template>
-    <div ref="scroller" class="feed-surface flex-1 min-h-0 overflow-y-auto" :class="{'feed-dark':theme==='dark'}" data-testid="feed-page">
+    <div ref="scroller" @scroll.passive="onScroll" class="feed-surface flex-1 min-h-0 overflow-y-auto" :class="{'feed-dark':env.theme==='dark'}" data-testid="feed-page">
         <Teleport v-if="active" :to="headerReady?headerTarget!:'body'" :disabled="!headerReady">
             <div class="feed-tools" :class="{'tools-inline':!headerReady}" data-testid="feed-tools">
                 <button type="button" class="btn btn-ghost btn-circle btn-xs text-base-content" :aria-pressed="onlySaved" aria-label="收藏" :title="onlySaved?'返回全部动态':'收藏'" @click="toggleSaved"><HeartSolidIcon v-if="onlySaved" class="w-5 h-5 is-selected"/><HeartIcon v-else class="w-5 h-5"/></button>
@@ -171,6 +229,10 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
             </div>
         </Teleport>
         <div class="feed-column" :class="['font-'+reading.fontSize,{'tight':reading.spacing==='tight'}]">
+            <div v-if="tagTabs.length" ref="tagBar" class="feed-tags" role="tablist" :aria-label="t('动态标签','Feed tags')" @keydown="navigateTags">
+                <button v-for="[key,label] in tagTabs" :key="key" type="button" role="tab" :title="label" :aria-controls="panelId"
+                    :aria-selected="selectedTag===key" :tabindex="selectedTag===key?0:-1" @click="selectedTag=key">{{label}}</button>
+            </div>
             <p v-if="fail" role="alert" class="text-sm text-error mt-3">{{fail}} <button class="link" @click="refreshStatus">重试</button></p>
             <button v-if="pendingNew.length" class="btn btn-sm btn-outline my-3 w-full" @click="showNew">新动态</button>
             <div v-if="loadingPosts" class="text-center py-14"><span class="loading loading-spinner"/></div>
@@ -180,7 +242,7 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
                 <p class="text-sm mt-2 opacity-70">{{onlySaved?"收藏后可在这里查看。":canResearch(status)?"点击更新动态获取最新内容。":canManage?"请在 Feed 扩展设置中配置兴趣或订阅来源。":"等待所有者更新动态。"}}</p>
                 <button v-if="!onlySaved&&canManage&&canResearch(status)" class="btn btn-sm mt-4" :disabled="!canUpdate" @click="runNow">更新动态</button>
             </div>
-            <div v-if="posts.length" data-testid="feed-post-list">
+            <div v-if="posts.length" :id="panelId" :role="tagTabs.length?'tabpanel':undefined" :aria-label="tagTabs.length?(tags.get(selectedTag)??t('全部','All')):undefined" data-testid="feed-post-list">
                 <article v-for="{item,url,icon,color,shortened,copy} in entries" :key="item.id" class="feed-post" :data-post-id="item.id">
                     <span class="source-mark" :style="{backgroundColor:color}" aria-hidden="true"><component :is="icon" class="w-6 h-6"/></span>
                     <div class="min-w-0">
@@ -209,7 +271,10 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
                         </div>
                     </div>
                 </article>
-                <button v-if="nextCursor" class="btn btn-ghost btn-sm w-full mt-4" :disabled="loadingMore" @click="loadPosts('more')"><span v-if="loadingMore" class="loading loading-spinner loading-xs"/><ChevronDownIcon v-else class="w-4 h-4"/>加载更多</button>
+                <button v-if="nextCursor" class="btn btn-ghost btn-sm w-full mt-4" :disabled="loadingMore" aria-live="polite" @click="loadPosts('more')">
+                    <span v-if="loadingMore" class="loading loading-spinner loading-xs"/><ChevronDownIcon v-else class="w-4 h-4"/>
+                    {{moreFailed&&!loadingMore?t('加载失败，点击重试','Could not load more. Retry'):t('加载更多','Load more')}}
+                </button>
             </div>
         </div>
         <dialog ref="readingDialog" class="feed-dialog bg-base-100 text-base-content shadow-xl" @cancel.prevent="readingDialog?.close()">
@@ -217,6 +282,7 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
             <p class="text-sm opacity-60 py-2">只影响当前设备的阅读体验。</p>
             <label class="setting-row"><span class="shrink-0 whitespace-nowrap">字号</span><select v-model="readingDraft.fontSize" aria-label="字号" class="select select-sm select-bordered w-32 shrink-0"><option value="small">小</option><option value="normal">标准</option><option value="large">大</option></select></label>
             <label class="setting-row"><span class="shrink-0 whitespace-nowrap">间距</span><select v-model="readingDraft.spacing" aria-label="间距" class="select select-sm select-bordered w-32 shrink-0"><option value="normal">舒适</option><option value="tight">紧凑</option></select></label>
+            <label class="setting-row"><span>{{t('显示标签','Show tags')}}</span><input v-model="readingDraft.showTags" type="checkbox" role="switch" class="toggle toggle-sm shrink-0"/></label>
             <label class="setting-row"><span class="shrink-0 whitespace-nowrap">显示配图</span><input v-model="readingDraft.pictures" type="checkbox" class="toggle toggle-sm shrink-0"/></label>
             <label class="setting-row"><span class="shrink-0 whitespace-nowrap">返回保留阅读位置</span><input v-model="readingDraft.retainPosition" type="checkbox" class="toggle toggle-sm shrink-0"/></label>
             <div class="flex justify-end mt-4"><button class="btn btn-sm btn-primary" @click="saveReading">完成</button></div>
@@ -228,6 +294,10 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
 .feed-dark{--feed-bg:#080808;--feed-ink:#f5f5f5;--feed-pill:#202020;--feed-link:#50a5ff;}
 .feed-column{--feed-gutter:24px;width:100%;max-width:740px;margin:0 auto;padding:12px var(--feed-gutter) 34px;overflow-wrap:anywhere;}
 .feed-tools{display:contents;}
+.feed-tags{display:flex;gap:8px;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin;padding:4px 0;}
+.feed-tags button{flex:none;white-space:nowrap;max-width:90%;overflow:hidden;text-overflow:ellipsis;padding:8px 16px;border-radius:999px;background:var(--feed-pill);color:var(--feed-ink);font-size:14px;font-weight:600;cursor:pointer;}
+.feed-tags button[aria-selected=true]{background:var(--feed-ink);color:var(--feed-bg);}
+.feed-tags button:focus-visible{outline:2px solid var(--feed-link);outline-offset:-2px;}
 .tools-inline{display:flex;align-items:center;justify-content:flex-end;gap:2px;padding:8px 16px 0;}
 .post-action:disabled{opacity:.46;cursor:default;}
 .post-action:focus{outline:none;}

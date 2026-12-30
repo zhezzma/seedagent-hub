@@ -28,7 +28,7 @@ describe("Feed source batches",()=>{
         }finally{s.close();}
     });
     it("publishes a useful independently discovered resource without a fabricated publication date, once per URL",async()=>{
-        const resource={kind:"resource",title:"Rendering skill",summary:"Useful rendering skill",reason:"Fits game tools",source:"Example",url:"https://example.org/rendering-skill",eventKey:"rendering skill",proof:[{quote:"Supports Unity 6 URP rendering"}]};
+        const resource={kind:"resource",tags:["Unity","渲染"],title:"Rendering skill",summary:"Useful rendering skill",reason:"Fits game tools",source:"Example",url:"https://example.org/rendering-skill",eventKey:"rendering skill",proof:[{quote:"Supports Unity 6 URP rendering"}]};
         const read=async()=>new Response("<article>Supports Unity 6 URP rendering. Install the documented sample.</article>",{headers:{"content-type":"text/html"}});
         const check=(c:unknown)=>verifySubmission({coverage:"complete",candidates:[c]},now,8,read);
         const first=await check(resource);
@@ -40,7 +40,7 @@ describe("Feed source batches",()=>{
             expect((await check({...resource,...change})).rejected).toBe(1);
         const s=fixture();try{
             const a=claim(s,"resource-first");s.stage(a.id,first);expect(s.publish(a.id,now)?.status).toBe("success");
-            expect(s.posts(10).posts[0]).toMatchObject({kind:"resource",publishedAt:null,url:resource.url});
+            expect(s.posts(10).posts[0]).toMatchObject({kind:"resource",publishedAt:null,url:resource.url,tags:resource.tags});
             const b=claim(s,"resource-again");s.stage(b.id,await check({...resource,title:"Reworded resource",eventKey:"changed resource identity",url:resource.url+"?utm_source=test"}));
             expect(s.publish(b.id,now)?.status).toBe("no-results");
             expect(s.posts(10).posts).toHaveLength(1);
@@ -51,11 +51,11 @@ describe("Feed source batches",()=>{
             {text:"Engine with 190 stars today",links:[item.url]},
             {text:"Toolkit with 28 stars today",links:["https://example.org/tool"]},
         ]};
-        const observation={...candidate,kind:"observation",sourceItemId:"page/list",proof:[{quote:"190 stars today"}]};
+        const observation={...candidate,kind:"observation",tags:["游戏引擎"],sourceItemId:"page/list",proof:[{quote:"190 stars today"}]};
         const fetcher=vi.fn(async()=>new Response(null,{status:404}));
         const check=(c:unknown)=>verifySubmission({coverage:"complete",candidates:[c]},now,8,fetcher,undefined,[],[page]);
         const result=await check(observation);
-        expect(result.candidates[0]).toMatchObject({publishedAt:null,source:"example.org",url:item.url,kind:"observation"});
+        expect(result.candidates[0]).toMatchObject({publishedAt:null,source:"example.org",url:item.url,kind:"observation",tags:["游戏引擎"]});
         for(const change of [{sourceItemId:"page/other"},{publishedAt:"2026-12-27"},{dateQuote:"2026-12-27"},{url:"https://example.org/tool"},{url:"https://example.org/elsewhere"},{eventRevision:"not present"},{proof:[{quote:"999 stars today"}]}])expect((await check({...observation,...change})).rejected).toBe(1);
         expect(fetcher).not.toHaveBeenCalled();
         expect((await check({...observation,kind:"news"})).rejected).toBe(1);
@@ -105,6 +105,17 @@ describe("Feed source batches",()=>{
         for(const invalid of [{...candidate,sourceItemId:"invented"},{...candidate,sourceItemId:undefined},{...candidate,url:"https://example.com/elsewhere"},{...candidate,publishedAt:new Date(now).toISOString()},{...candidate,proof:[{quote:"Invented original evidence"}]}]){
             const result=await verifySubmission({coverage:"complete",candidates:[invalid]},now,8,failFetch,undefined,[item]);expect(result.rejected).toBe(1);
         }
+    });
+    it("keeps topic labels on their own verified items; bad tags never invalidate the batch or alter dedupe",async()=>{
+        const candidates=[
+            {...candidate,tags:["",null,{},"#"," ALL ","＃ 全部","x".repeat(21),"# Ｕｎｉｔｙ ","unity","Game   dev","C#","fourth"]},
+            {...candidate,tags:["Other"],proof:[{quote:"Not the verified quote"}]},
+            {...candidate,tags:["图形"]}, {...candidate,tags:"invalid"}, {...candidate,tags:["  ","##"]}, candidate,
+        ];
+        const result=await verifySubmission({coverage:"complete",candidates},now,8,failFetch,undefined,[item]);
+        expect(result.rejected).toBe(1);
+        expect(result.candidates.map(c=>c.tags)).toEqual([["Unity","Game dev","C#"],["图形"],undefined,undefined,undefined]);
+        expect(new Set(result.candidates.map(c=>c.fingerprint)).size).toBe(1);
     });
     it("does not pass off a syndicated RSS date as an external article's publication",async()=>{
         const syndicated={...item,feedUrl:"https://syndicator.example.org/feed.xml"};

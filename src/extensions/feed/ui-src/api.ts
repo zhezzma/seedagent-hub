@@ -8,7 +8,7 @@ export interface FeedRun { id:string; status:RunState; trigger:"manual"|"schedul
 export interface FeedAgent { id:string; name:string; searchAvailable?:boolean; }
 export interface RecommendationStatus { run:FeedRun|null; sources:FeedSource[]; stale:boolean; }
 export interface FeedStatus { recommendation?:RecommendationStatus; settings:FeedSettings; defaultResearchPrompt?:string; settingsVersion?:number; activeRun:FeedRun|null; lastRun:FeedRun|null; nextRunAt:number|null; lastSuccessAt:number|null; agents:FeedAgent[]; blockedReason?:string; canManage:boolean; searchAvailable:boolean; }
-export interface FeedPost { id:string; kind:FeedKind; title:string; summary:string; reason:string; url:string; source:string; publishedAt:number|null; dateOnly:boolean; collectedAt:number; favorite:boolean; images?:{credit?:string}[]; }
+export interface FeedPost { id:string; kind:FeedKind; title:string; summary:string; reason:string; url:string; source:string; publishedAt:number|null; dateOnly:boolean; collectedAt:number; favorite:boolean; tags?:string[]; images?:{credit?:string}[]; }
 export interface PostPage { posts:FeedPost[]; nextCursor:string|null; }
 export interface CleanupPreview { count:number; agents:{id:string;name:string;count:number}[]; skipped:{sessionId:string;reason:string}[]; confirmation:string; }
 export interface CleanupResult { removed:number; skipped:number; failed:number; status:FeedStatus; }

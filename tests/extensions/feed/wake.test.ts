@@ -119,7 +119,7 @@ async function open(start=true){
     installReconciliation(service,task);
     const models=createModels(),faux=fauxProvider({models:[{id:"faux-1"},{id:"faux-2"}]}),registry=createRegistry();
     models.setProvider(faux.provider);
-    const args={coverage:"complete",candidates:[{title:"Example",summary:"Measured gain",reason:"Useful source",source:"Example",url:"https://example.org/engineering",eventKey:"benchmark revision one",kind:"technical",publishedAt,dateQuote:"Published "+publishedAt,proof:[{quote}]}]};
+    const args={coverage:"complete",candidates:[{title:"Example",summary:"Measured gain",reason:"Useful source",tags:["#渲染","  GPU ","gpu",""],source:"Example",url:"https://example.org/engineering",eventKey:"benchmark revision one",kind:"technical",publishedAt,dateQuote:"Published "+publishedAt,proof:[{quote}]}]};
     faux.setResponses(Array.from({length:12},()=>[
         (_context,_options,_state,model)=>{
             modelCalls.push(model.id);
@@ -225,9 +225,16 @@ it("restores one sleeping native wake and publishes once, then sleeps at the nex
     expect(researchPrompt).toContain("Open promising original pages with feed_read");
     expect(researchPrompt.toLowerCase()).toContain("search snippets are not proof");
     expect(researchPrompt).toContain("concise Chinese title, summary and reason");
+    expect(researchPrompt).toContain("For each candidate include tags");
     expect(researchPrompt).toContain("short verbatim original quotes");
     expect(store.latest()?.status,JSON.stringify(store.latest())).toBe("success");
-    expect(store.posts(5).posts).toHaveLength(1);
+    const [post]=store.posts(5).posts;
+    expect(post.tags).toEqual(["渲染","GPU"]);
+    await close();await open();
+    const app=createFeedRoutes(service),headers={"x-fixture":"owner"};
+    expect((await (await app.request("/posts",{headers})).json()).payload.posts).toEqual([post]);
+    const saved=await app.request(`/posts/${post.id}/favorite`,{method:"PUT",headers,body:JSON.stringify({favorite:true})});
+    expect((await saved.json()).payload.post).toEqual({...post,favorite:true});
     await service.updateSettings({enabled:false});
     now+=day;
     await wait(async()=>(await tasks()).every(t=>t.state.status==="terminal"));
@@ -429,6 +436,7 @@ it("settles an already completed native receipt after restarting without another
     await wait(()=>store.latest()?.status==="success");
     expect(admissions).toEqual([]);
     expect(store.runs()).toHaveLength(1);
+    expect(store.posts(5).posts[0]?.tags).toEqual(["渲染","GPU"]);
 });
 
 it("does not consume today's daily slot while settling a previously completed manual receipt",async()=>{

@@ -6,7 +6,7 @@ import { FeedStore } from "./store.js";
 import { FeedService, FEED_CHANGED } from "./service.js";
 import { createWakeTask,installReconciliation } from "./wake.js";
 import { createFeedRoutes } from "./feed-routes.js";
-import { FEED_MAX_JSON_BYTES } from "./types.js";
+import { FEED_MAX_JSON_BYTES, type FeedSubmission } from "./types.js";
 
 export const activate = definePlugin((ctx:ExtensionContext)=>{
     const store=new FeedStore(join(ctx.paths.dataDir,"feed.sqlite"));
@@ -17,6 +17,7 @@ export const activate = definePlugin((ctx:ExtensionContext)=>{
         publishedAt:Type.Optional(Type.Union([Type.String(),Type.Null()])),dateQuote:Type.Optional(Type.String()),
         sourceItemId:Type.Optional(Type.String()),eventKey:Type.String(),eventRevision:Type.Optional(Type.String()),kind:Type.Union([Type.Literal("news"),Type.Literal("technical"),Type.Literal("observation"),Type.Literal("resource")]),
         proof:Type.Array(Type.Object({quote:Type.String()}),{minItems:1,maxItems:3}),
+        tags:Type.Optional(Type.Array(Type.String(),{description:"1-3 concise topic labels for this post, without #, up to 20 characters each."})),
         imageUrls:Type.Optional(Type.Array(Type.String(),{maxItems:8})),
     });
     const feedRead=defineTool({
@@ -30,6 +31,13 @@ export const activate = definePlugin((ctx:ExtensionContext)=>{
     const feedSubmit=defineTool({
         name:"feed_submit",deferred:true,description:"Submit one batch of Feed candidates. Each candidate quotes the original public page or its captured verified subscription record verbatim (copy sourceItemId for subscription items) and may include imageUrls: an ordered array of URLs of relevant pictures you chose from that original page (og:image, twitter:image, or main img). Submit as many as illustrate the post; the feed verifies original evidence and downloads every imageUrls entry in order. Call once per research run.",
         parameters:Type.Object({coverage:Type.Union([Type.Literal("complete"),Type.Literal("partial"),Type.Literal("failed")]),message:Type.Optional(Type.String()),candidates:Type.Array(candidate,{maxItems:16})}),
+        prepareArguments(raw){
+            // Pi validates the entire batch before execute. Ignore malformed labels without losing valid posts.
+            const batch=raw as FeedSubmission;
+            if(!Array.isArray(batch?.candidates))return batch;
+            return {...batch,candidates:batch.candidates.map(c=>c?.tags===undefined?c:{...c,
+                tags:Array.isArray(c.tags)?c.tags.filter(tag=>typeof tag==="string"):[]})};
+        },
         async execute(args,api,context):Promise<ToolExecutionResult>{
             const result=await service.submit(args,api,context.abortSignal);
             return {output:[{type:"text",text:JSON.stringify(result)}],details:result};

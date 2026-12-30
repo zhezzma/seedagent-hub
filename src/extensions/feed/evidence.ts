@@ -23,6 +23,21 @@ function row(v: unknown): Record<string, unknown> {
     if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("Invalid submission");
     return v as Record<string, unknown>;
 }
+/** Topic labels are optional presentation metadata, never evidence or event identity. */
+function parseTags(value: unknown): string[] {
+    if (!Array.isArray(value)) return [];
+    const tags = new Map<string, string>();
+    for (const raw of value) {
+        if (typeof raw !== "string") continue;
+        const tag = normal(raw.replace(/\p{Cf}/gu, "")).replace(/^[# ]+/u, "");
+        if (tag.length > 20 || !/[\p{L}\p{N}]/u.test(tag) || /\p{Cc}/u.test(tag)) continue;
+        const key = tag.toLowerCase();
+        if (key === "全部" || key === "all" || tags.has(key)) continue;
+        tags.set(key, tag);
+        if (tags.size === 3) break;
+    }
+    return [...tags.values()];
+}
 function parseCandidate(raw: unknown): FeedCandidate {
     const v = row(raw);
     if (v.kind !== "news" && v.kind !== "technical" && v.kind !== "observation" && v.kind !== "resource") throw new Error("Invalid content kind");
@@ -45,7 +60,7 @@ function parseCandidate(raw: unknown): FeedCandidate {
         ...(v.dateQuote !== undefined ? { dateQuote: text(v.dateQuote, "date proof", 200, 4) } : {}),
         eventKey: text(v.eventKey, "event identity", 240, v.kind==="observation"?1:4),
         ...(v.eventRevision !== undefined ? { eventRevision: text(v.eventRevision, "changed fact/version", 180, 3) } : {}),
-        kind: v.kind, proof,
+        kind: v.kind, proof, tags: parseTags(v.tags),
         ...(v.sourceItemId!==undefined?{sourceItemId:text(v.sourceItemId,"source item identity",300)}:{}),
         ...(imageUrls.length ? { imageUrls: [...new Set(imageUrls)] } : {}),
     };
@@ -79,6 +94,7 @@ export async function verifySubmission(raw: unknown, now: number, limit: number,
         signal?.throwIfAborted();
         try {
             const c = parseCandidate(input);
+            const description = { title: c.title, summary: c.summary, reason: c.reason, ...(c.tags?.length ? { tags: c.tags } : {}) };
             const url = publicHttpsUrl(c.url);
             const page=pages.find(item=>pageKey(item)===c.sourceItemId);
             if(c.kind==="observation"){
@@ -100,7 +116,7 @@ export async function verifySubmission(raw: unknown, now: number, limit: number,
                 // not a hash of its fluctuating counters or surrounding text.
                 const fingerprint=createHash("sha256").update(JSON.stringify(["observation",url,identity,revision])).digest("hex");
                 const images=await downloadImages(c.imageUrls);
-                candidates.push({title:c.title,summary:c.summary,reason:c.reason,source:new URL(page.url).hostname,url,
+                candidates.push({...description,source:new URL(page.url).hostname,url,
                     publishedAt:null,dateOnly:false,canonicalUrl:url,kind:c.kind,eventKey,
                     eventRevision:onPage||revision?fingerprint:null,fingerprint,...(images.length?{images}:{})});
                 continue;
@@ -119,7 +135,7 @@ export async function verifySubmission(raw: unknown, now: number, limit: number,
                 if(!original||isGitHubReleaseUrl(original.url)||c.proof.some(p=>!normal(original.text).includes(normal(p.quote))))throw new Error("Original resource quote not found");
                 const identity=createHash("sha256").update(original.url).digest("hex");
                 const images=await downloadImages(c.imageUrls);
-                candidates.push({title:c.title,summary:c.summary,reason:c.reason,source:new URL(original.url).hostname,url:original.url,
+                candidates.push({...description,source:new URL(original.url).hostname,url:original.url,
                     publishedAt:null,dateOnly:false,canonicalUrl:original.url,kind:c.kind,eventKey:"resource"+identity,
                     eventRevision:null,fingerprint:identity,...(images.length?{images}:{})});
                 continue;
@@ -175,7 +191,7 @@ export async function verifySubmission(raw: unknown, now: number, limit: number,
             if(eventKey.length<4)throw new Error("Invalid event identity");
             const fingerprint = createHash("sha256").update(sourceItem?eventKey:normKey(c.title)+"\n"+normKey(c.summary)).digest("hex");
             const images=await downloadImages(c.imageUrls);
-            candidates.push({ title: c.title, summary: c.summary, reason: c.reason, source: sourceItem?new URL(sourceItem.url).hostname:c.source, url,
+            candidates.push({ ...description, source: sourceItem?new URL(sourceItem.url).hostname:c.source, url,
                 publishedAt, canonicalUrl: url, eventKey, kind, dateOnly,
                 eventRevision: sourceItem?.eventRevision?normKey(sourceItem.eventRevision):!sourceItem&&c.eventRevision?normKey(c.eventRevision):null, fingerprint, ...(images.length ? { images } : {}) });
         } catch { /* Unverifiable candidates are never staged. */ }
