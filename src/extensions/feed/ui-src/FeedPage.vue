@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } fro
 import { ArrowPathIcon, AdjustmentsHorizontalIcon, HeartIcon, ChatBubbleOvalLeftIcon, InformationCircleIcon as InformationCircleOutlineIcon, XMarkIcon, ChevronDownIcon, EllipsisHorizontalIcon, ArrowTopRightOnSquareIcon } from "@heroicons/vue/24/outline";
 import { InformationCircleIcon as InformationCircleSolidIcon, HeartIcon as HeartSolidIcon } from "@heroicons/vue/24/solid";
 import { pickLocaleText, useHostContext } from "@seedagent/sdk/ui";
-import { useFeedTags } from "./tags";
+import { tagBarEdges, useFeedTags, wheelToTagScroll } from "./tags";
 import FeedImage from "./FeedImage.vue";
 import { presentPosts } from "./presentation";
 import { appendPosts, approachingFeedEnd, reloadPostRange, partitionRefresh } from "./paging";
@@ -63,6 +63,31 @@ watch([selectedTag,today,newestDay],()=>{pageView++;});
 const entries=computed(()=>presentPosts(visiblePosts.value,expanded.value));
 const panelId=useId(),tagBar=ref<HTMLElement>();
 const tagTabs=computed<[string,string][]>(()=>tags.value.size?[["",t("全部","All")],...tags.value]:[]);
+// "left" | "right" | "both": ends of the single-row bar that still hide tabs behind an edge fade.
+const tagMore=ref("");
+let tagObserver:ResizeObserver|undefined;
+function updateTagEdges(){
+    const el=tagBar.value;
+    if(!el)return;
+    const {left,right}=tagBarEdges(el.scrollLeft,el.scrollWidth,el.clientWidth);
+    tagMore.value=left?(right?"both":"left"):right?"right":"";
+}
+// A mouse wheel over the bar travels sideways while it can; otherwise the browser keeps scrolling the page.
+function onTagWheel(event:WheelEvent){
+    const el=tagBar.value;
+    if(!el)return;
+    const next=wheelToTagScroll(event.deltaY,event.deltaX,el.scrollLeft,el.scrollWidth,el.clientWidth);
+    if(!next.preventDefault)return;
+    event.preventDefault();
+    el.scrollLeft=next.scrollLeft;
+}
+// The bar's own width follows the window; its content can outgrow it without changing that width.
+watch(tagTabs,updateTagEdges,{flush:"post"});
+watch(tagBar,(el,previous)=>{
+    if(previous)tagObserver?.unobserve(previous);
+    if(el)tagObserver?.observe(el);
+    updateTagEdges();
+},{flush:"post"});
 watch(selectedTag,()=>{
     scroller.value?.scrollTo({top:0});
     tagBar.value?.querySelector('[aria-selected="true"]')?.scrollIntoView({block:"nearest",inline:"nearest"});
@@ -215,9 +240,10 @@ onMounted(()=>{
     offEvent=ctx.events.on<FeedChanged>(EVENT,event=>{if(current())void invalidate(event.postsChanged);},{replay:false});
     offEnv=ctx.env.onChange(value=>{env.value=value;});
     document.addEventListener("click",closeMenu);
+    if(typeof ResizeObserver!=="undefined"){tagObserver=new ResizeObserver(updateTagEdges);if(tagBar.value)tagObserver.observe(tagBar.value);}
     if(active.value)initial();
 });
-onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();offEnv?.();document.removeEventListener("click",closeMenu);readingDialog.value?.close();});
+onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();offEnv?.();tagObserver?.disconnect();document.removeEventListener("click",closeMenu);readingDialog.value?.close();});
 </script>
 <template>
     <div ref="scroller" @scroll.passive="onScroll" class="feed-surface flex-1 min-h-0 overflow-y-auto" :class="{'feed-dark':env.theme==='dark'}" data-testid="feed-page">
@@ -229,7 +255,7 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
             </div>
         </Teleport>
         <div class="feed-column" :class="['font-'+reading.fontSize,{'tight':reading.spacing==='tight'}]">
-            <div v-if="tagTabs.length" ref="tagBar" class="feed-tags" role="tablist" :aria-label="t('动态标签','Feed tags')" @keydown="navigateTags">
+            <div v-if="tagTabs.length" ref="tagBar" class="feed-tags" role="tablist" :data-more="tagMore||undefined" :aria-label="t('动态标签','Feed tags')" @keydown="navigateTags" @wheel="onTagWheel" @scroll.passive="updateTagEdges">
                 <button v-for="[key,label] in tagTabs" :key="key" type="button" role="tab" :title="label" :aria-controls="panelId"
                     :aria-selected="selectedTag===key" :tabindex="selectedTag===key?0:-1" @click="selectedTag=key">{{label}}</button>
             </div>
@@ -294,7 +320,12 @@ onBeforeUnmount(()=>{rememberScroll();disposed=true;stopTimer();offEvent?.();off
 .feed-dark{--feed-bg:#080808;--feed-ink:#f5f5f5;--feed-pill:#202020;--feed-link:#50a5ff;}
 .feed-column{--feed-gutter:24px;width:100%;max-width:740px;margin:0 auto;padding:12px var(--feed-gutter) 34px;overflow-wrap:anywhere;}
 .feed-tools{display:contents;}
-.feed-tags{display:flex;gap:8px;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin;padding:4px 0;}
+.feed-tags{display:flex;gap:8px;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none;-webkit-overflow-scrolling:touch;padding:4px 0;}
+.feed-tags::-webkit-scrollbar{display:none;}
+/* Edge fades hint at tabs beyond the visible strip; the mask stays put while the pills travel under it. */
+.feed-tags[data-more=right]{-webkit-mask-image:linear-gradient(90deg,#000 calc(100% - 40px),transparent);mask-image:linear-gradient(90deg,#000 calc(100% - 40px),transparent);}
+.feed-tags[data-more=left]{-webkit-mask-image:linear-gradient(90deg,transparent,#000 40px);mask-image:linear-gradient(90deg,transparent,#000 40px);}
+.feed-tags[data-more=both]{-webkit-mask-image:linear-gradient(90deg,transparent,#000 40px,#000 calc(100% - 40px),transparent);mask-image:linear-gradient(90deg,transparent,#000 40px,#000 calc(100% - 40px),transparent);}
 .feed-tags button{flex:none;white-space:nowrap;max-width:90%;overflow:hidden;text-overflow:ellipsis;padding:8px 16px;border-radius:999px;background:var(--feed-pill);color:var(--feed-ink);font-size:14px;font-weight:600;cursor:pointer;}
 .feed-tags button[aria-selected=true]{background:var(--feed-ink);color:var(--feed-bg);}
 .feed-tags button:focus-visible{outline:2px solid var(--feed-link);outline-offset:-2px;}
